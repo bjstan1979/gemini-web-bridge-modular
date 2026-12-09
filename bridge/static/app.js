@@ -67,14 +67,11 @@
       optExtraAlways: '附加提示: 始终',
       phExtraPrefix: '可选附加指令前缀...',
       secUpload: '文件拖拽 / 粘贴速传',
-      chkInjectGemini: '直接注入网页输入框',
       dropTitle: '拖入图片或任意文件、点击选择，或直接按 Ctrl+V 粘贴截图',
       dropSub: '自动保存至 media\\ 并复制 @img: / @attach: 指令到剪贴板（供 agy CLI 使用）；支持 zip/pdf/docx/xlsx/csv 等任意文件',
       uploading: '正在上传 ',
       savedFile: '已保存',
-      injectedOk: '已注入 Gemini 输入框！',
-      toastInjected: '已注入 Gemini 并复制指令',
-      toastSavedCopy: '已保存并复制指令',
+      toastQueued: '已加入待发送附件',
       secSendPanel: '连同附件发送给 Gemini',
       pendingEmpty: '暂无待发送附件（先上传文件）',
       phSendPrompt: '输入要发给 Gemini 的内容，例如：请审核这个项目的代码并直接修复...',
@@ -179,14 +176,11 @@
       optExtraAlways: 'Extra: Always',
       phExtraPrefix: 'Optional extra instruction prefix...',
       secUpload: 'Quick File Upload / Paste',
-      chkInjectGemini: 'Inject to Gemini',
       dropTitle: 'Drop image or any file here, click to pick, or press Ctrl+V',
       dropSub: 'Saves to media\\ and copies @img: / @attach: for agy CLI; supports zip/pdf/docx/xlsx/csv and any file',
       uploading: 'Uploading ',
       savedFile: 'Saved',
-      injectedOk: 'Injected into Gemini!',
-      toastInjected: 'Injected into Gemini & copied directive',
-      toastSavedCopy: 'Saved & copied directive',
+      toastQueued: 'Queued for sending',
       secSendPanel: 'Send to Gemini with attachments',
       pendingEmpty: 'No attachments queued (upload a file first)',
       phSendPrompt: 'Type what to send, e.g. review this project and fix it directly...',
@@ -629,37 +623,26 @@
 
     const fd = new FormData();
     fd.append('file', file, file.name || 'pasted.png');
-    fd.append('inject', $('chkInjectComposer').checked ? 'true' : 'false');
+    // Same model as the CLI: uploading only stores the file. The attachment is
+    // attached at send time by /api/chat/send, so it exists exactly once. Staging
+    // it here as well is what produced two copies of the same file.
+    fd.append('inject', 'false');
 
     try {
       const res = await api('/api/media/upload', { method: 'POST', body: fd });
-      const dir = res.directive || res.img_directive || '';
+      const item = res.item || {};
       fb.textContent = '';
       fb.appendChild(document.createTextNode(tr('savedFile') + ' '));
       const codeName = document.createElement('code');
-      codeName.textContent = String((res.item && res.item.filename) || '');
+      // Show the user's own filename; the on-disk name is an internal timestamp.
+      codeName.textContent = String(item.alt || item.filename || (file && file.name) || '');
       fb.appendChild(codeName);
-      if (res.injected) {
-        fb.appendChild(document.createTextNode(' · '));
-        const strongOk = document.createElement('strong');
-        strongOk.textContent = tr('injectedOk');
-        fb.appendChild(strongOk);
-      } else if (res.inject_error) {
-        fb.appendChild(document.createTextNode(' · (' + String(res.inject_error) + ')'));
+      // Queue it for the send panel. Nothing is staged in the Gemini composer:
+      // the attachment is attached once, at send time.
+      if (item.filename) {
+        addPendingAttachment(item.filename, item.alt || (file && file.name) || '');
       }
-      fb.appendChild(document.createElement('br'));
-      const codeDir = document.createElement('code');
-      codeDir.textContent = String(dir);
-      fb.appendChild(codeDir);
-      if (dir && navigator.clipboard) {
-        navigator.clipboard.writeText(dir).catch(() => {});
-      }
-      // Stage it for the send panel regardless of inject: injecting alone never
-      // submits, so the pending list is what actually gets delivered.
-      if (res.item && res.item.filename) {
-        addPendingAttachment(res.item.filename, res.item.alt || (file && file.name) || '');
-      }
-      showToast(res.injected ? tr('toastInjected') : tr('toastSavedCopy'));
+      showToast(tr('toastQueued'));
       loadMedia();
       return res;
     } catch (err) {

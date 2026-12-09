@@ -188,3 +188,35 @@ def test_upload_stages_original_filename_for_composer(client: TestClient, monkey
         "the composer must show the user's filename; the internal disk name made "
         "the model report that the upload never arrived"
     )
+
+
+def test_ui_upload_does_not_stage_attachments(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Uploading through the Companion must only store the file.
+
+    Mirroring the CLI: the attachment is attached once, at send time, by
+    /api/chat/send. Staging it into the composer during upload as well produced
+    two copies of the same file in a single turn.
+    """
+    injected: List[Dict[str, Any]] = []
+
+    async def fake_ext_request(ext, message, timeout_s=25.0):
+        injected.extend(message.get("images") or [])
+        return {"ok": True}
+
+    monkeypatch.setattr(srv.state, "send_ext_request", fake_ext_request)
+
+    resp = client.post(
+        "/api/media/upload",
+        files={"file": ("pkg.zip", b"PKtest", "application/zip")},
+        data={"inject": "false"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["injected"] is False
+    assert injected == [], "upload must not push the file into the composer"
+
+    # And a later send carries it exactly once.
+    stored = resp.json()["item"]["filename"]
+    sent = client.post("/api/chat/send", json={"text": "go", "attachments": [stored]})
+    assert sent.status_code == 200, sent.text
+    assert sent.json()["attachments_sent"] == [stored]
+    assert sent.json()["answer"].count("pkg.zip") == 1
