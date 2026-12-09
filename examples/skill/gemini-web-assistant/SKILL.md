@@ -1,6 +1,6 @@
 ---
 name: gemini-web-assistant
-description: Delegate advisory queries, Google web research, second-opinion code reviews, log analysis, or image inspection to a locally running Gemini Web Bridge CLI instance (127.0.0.1:18765) at zero API cost. Use when the user asks to consult Gemini Web, get a second opinion, run a quick Google Search via Gemini Web, or offload a long-context read-only analysis. Do not use if the local bridge is offline unless the user asks to start it.
+description: Delegate advisory queries, Google web research, second-opinion code reviews, log analysis, or image inspection to a locally running Gemini Web Bridge CLI instance (127.0.0.1:18765) at zero API cost. Use when the user asks to consult Gemini Web, get a second opinion, run a quick Google Search via Gemini Web, or offload a long-context read-only analysis. If the local bridge is offline, you may auto-start the headless off-screen engine using the existing logged-in browser profile (never automate Google sign-in).
 ---
 
 # Gemini Web Assistant (Local Second-Brain Skill)
@@ -18,7 +18,7 @@ curl --noproxy '*' -fsS http://127.0.0.1:18765/api/health
 ```
 
 Expected: `"ok": true` and `"extension_connected": true`.
-If unreachable or disconnected, stop and ask the user to launch Gemini Web Bridge CLI first — never log into Google automatically. (On WSL/Linux when the user explicitly asks to start headlessly: `cd "$GWB_ROOT" && venv/bin/python -m bridge.wsl_launcher start-engine --off-screen --wait-extension 20`, which detaches `bridge.server` into an independent `systemd --user` unit; never run `python -m bridge.server` directly in a foreground shell with `timeout: 0`.)
+If unreachable or disconnected on WSL/Linux, you may automatically start the headless off-screen engine using the user's already-signed-in browser profile: `cd "$GWB_ROOT" && venv/bin/python -m bridge.wsl_launcher start-engine --off-screen --wait-extension 20` (detaches `bridge.server` via `systemd --user`; never run `python -m bridge.server` directly in a foreground shell with `timeout: 0`). Only stop and ask the user if the extension still fails to connect or Gemini Web requires manual login — **never automate Google sign-in**.
 
 ## Step 2: Invoke via Headless CLI / Wrapper
 
