@@ -458,6 +458,117 @@
     return run;
   }
 
+  /**
+   * Snapshot existing download ids, then wait for a download that is not in
+   * that snapshot. Needed because chrome.downloads is only visible to the
+   * service worker, while the export click happens in the page.
+   */
+  async function snapshotDownloadIds() {
+    try {
+      const items = await chrome.downloads.search({ limit: 200, orderBy: ['-startTime'] });
+      return new Set((items || []).map(function (d) { return d.id; }));
+    } catch (e) {
+      return new Set();
+    }
+  }
+
+  /**
+   * Only downloads originating from Gemini may be attributed to a Canvas
+   * export. Without this, any unrelated download started by the user inside
+   * the wait window (or a stale entry from another origin) would be read and
+   * shipped back as if Gemini produced it.
+   */
+  function isGeminiOriginatedDownload(item) {
+    if (!item) return false;
+    const hay = [item.url, item.finalUrl, item.referrer]
+      .filter(function (v) { return !!v; })
+      .join(' ');
+    if (!hay) return false;
+    // blob:/data: downloads originated in the Gemini tab (referrer proves it).
+    if (/^(blob:|data:)/i.test(String(item.url || '')) && /gemini\.google\.com/i.test(String(item.referrer || ''))) {
+      return true;
+    }
+    return /gemini\.google\.com|googleusercontent\.com|usercontent\.google\.com/i.test(hay);
+  }
+
+  async function waitForNewDownload(baseline, timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    const rejected = [];
+    while (Date.now() < deadline) {
+      let items = [];
+      try {
+        items = await chrome.downloads.search({ limit: 100, orderBy: ['-startTime'] });
+      } catch (e) {
+        items = [];
+      }
+      for (const d of items || []) {
+        if (baseline && baseline.has(d.id)) continue;
+        if (isGeminiOriginatedDownload(d)) return d;
+        if (rejected.indexOf(d.id) === -1) rejected.push(d.id);
+      }
+      await new Promise(function (r) { setTimeout(r, 400); });
+    }
+    if (rejected.length) {
+      const err = new Error('a download appeared but was not from Gemini');
+      err.code = 'foreign_download';
+      throw err;
+    }
+    return null;
+  }
+
+  /**
+   * Canvas exports land in Chrome's download manager. Wait for the item to
+   * finish, then read the file bytes via chrome.downloads + fetch(file://)
+   * (the only path available once the page hands off to the downloader).
+   */
+  async function readChromeDownloadAsBase64(item, fallbackName) {
+    const id = item && item.id;
+    if (id === undefined || id === null) throw new Error('missing download id');
+    let file = item;
+    // Poll chrome.downloads.search until the download leaves "in_progress".
+    const deadline = Date.now() + 30000;
+    while (Date.now() < deadline) {
+      let hits = [];
+      try {
+        hits = await chrome.downloads.search({ id: id });
+      } catch (e) {
+        throw new Error('downloads.search failed: ' + String(e && e.message || e));
+      }
+      if (hits && hits.length) {
+        file = hits[0];
+        if (file.state === 'complete') break;
+        if (file.state === 'interrupted') {
+          throw new Error('download interrupted: ' + String(file.error || 'unknown'));
+        }
+      }
+      await new Promise(function (r) { setTimeout(r, 400); });
+    }
+    if (!file || file.state !== 'complete' || !file.filename) {
+      throw new Error('download did not complete');
+    }
+    if (Number(file.fileSize || file.bytesReceived || 0) > MAX_GENERATED_FILE_BYTES) {
+      throw new Error('File exceeds 50MB limit');
+    }
+    const url = 'file://' + String(file.filename).replace(/\\/g, '/').replace(/^\//, '/');
+    const resp = await fetch(url);
+    if (!resp.ok) throw new Error('cannot read downloaded file: HTTP ' + resp.status);
+    const buf = await resp.arrayBuffer();
+    if (buf.byteLength > MAX_GENERATED_FILE_BYTES) throw new Error('File exceeds 50MB limit');
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    const base = String(file.filename).split(/[\\/]/).pop();
+    return {
+      filename: base || fallbackName || 'gemini_canvas_file',
+      mimeType: String(file.mime || 'application/octet-stream'),
+      dataBase64: btoa(bin),
+      sizeBytes: bytes.length
+    };
+  }
+
   async function _captureGeneratedFilesInTabUnlocked(tabId, targets) {
     if (!Array.isArray(targets) || !targets.length) {
       return { files: [], errors: [] };
@@ -468,7 +579,11 @@
       if (t && t.kind === 'anchor' && /^https?:\/\//i.test(t.href || '')) {
         directAnchors.push(t);
       } else if (t && t.id) {
-        pageTargets.push({ id: String(t.id), filename: String(t.filename || 'gemini_file') });
+        pageTargets.push({
+          id: String(t.id),
+          filename: String(t.filename || 'gemini_file'),
+          kind: String(t.kind || 'generated-file')
+        });
       }
     }
 
@@ -486,6 +601,8 @@
     }
 
     if (pageTargets.length) {
+      // Snapshot BEFORE clicking so a newly created download is detectable.
+      const baselineDownloadIds = await snapshotDownloadIds();
       const execRes = await chrome.scripting.executeScript({
         target: { tabId: tabId },
         world: 'MAIN',
@@ -544,7 +661,75 @@
                 results.push({ id: item.id, filename: item.filename, error: 'Element no longer on page' });
                 continue;
               }
-              if (el.tagName && el.tagName.toLowerCase() === 'a' && el.getAttribute('href')) {
+              if (item.kind === 'canvas-file') {
+                // Canvas artifacts expose no download anchor: the only export path
+                // is the panel's "导出" (Export) dropdown. Open it, pick the local
+                // file-format item (skipping Drive upload), and capture whatever
+                // download the page then triggers.
+                const exportBtn = el.querySelector('button[aria-label*="导出"], button[aria-label*="Export" i]')
+                  || el.querySelector('gem-button button');
+                if (!exportBtn) {
+                  results.push({ id: item.id, filename: item.filename, error: 'Canvas export button not found' });
+                  continue;
+                }
+                const er = exportBtn.getBoundingClientRect();
+                const eopts = {
+                  bubbles: true, cancelable: true, composed: true, view: window,
+                  clientX: er.left + er.width / 2, clientY: er.top + er.height / 2, button: 0
+                };
+                ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(function (evType) {
+                  try { exportBtn.dispatchEvent(new MouseEvent(evType, eopts)); } catch (e) {}
+                });
+                await sleep(900);
+                // Export items are <gem-menu-item role="menuitem" value="download_txt">.
+                // Prefer the item that downloads locally (value starts with
+                // "download_") and skip the Drive upload entry.
+                let fmtItem = null;
+                const menuSels = '.cdk-overlay-pane [role="menuitem"], .mat-mdc-menu-panel [role="menuitem"], [role="menu"] [role="menuitem"], .cdk-overlay-pane gem-menu-item';
+                for (const mi of document.querySelectorAll(menuSels)) {
+                  if (!mi.isConnected) continue;
+                  const value = String(mi.getAttribute('value') || '');
+                  const arial = String(mi.getAttribute('aria-label') || '');
+                  const mtxt = String(mi.innerText || mi.textContent || '').trim();
+                  if (/云端硬盘|Google Drive|Drive|upload/i.test(mtxt + ' ' + value + ' ' + arial)) continue;
+                  if (/^download_/i.test(value) || /下载.*文件|Download/i.test(arial)) {
+                    fmtItem = mi;
+                    break;
+                  }
+                  if (!fmtItem && mtxt) fmtItem = mi;
+                }
+                if (!fmtItem) {
+                  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+                  results.push({ id: item.id, filename: item.filename, error: 'Canvas export menu item not found' });
+                  continue;
+                }
+                // Angular listens on the inner content, so hit the label/container too.
+                const clickTargets = [fmtItem];
+                const innerLabel = fmtItem.querySelector('.label, .label-container, gem-menu-item-content');
+                if (innerLabel) clickTargets.push(innerLabel);
+                for (const target of clickTargets) {
+                  const mr = target.getBoundingClientRect();
+                  const mopts = {
+                    bubbles: true, cancelable: true, composed: true, view: window,
+                    clientX: mr.left + mr.width / 2, clientY: mr.top + mr.height / 2, button: 0
+                  };
+                  for (const evType of ['pointerover', 'pointerenter', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+                    const Ctor = evType.indexOf('pointer') === 0 && typeof PointerEvent === 'function' ? PointerEvent : MouseEvent;
+                    try { target.dispatchEvent(new Ctor(evType, mopts)); } catch (e) {}
+                  }
+                  await sleep(200);
+                  if (pending && pending.url) break;
+                }
+                // The export goes through chrome.downloads, which page JS (this
+                // injected function) cannot observe. Mark the item and let the
+                // service worker resolve the created download right after.
+                if (pending && pending.url) {
+                  // Rare: some canvases still emit a blob/anchor. Use it.
+                } else {
+                  results.push({ id: item.id, filename: item.filename, canvasExportTriggered: true });
+                  continue;
+                }
+              } else if (el.tagName && el.tagName.toLowerCase() === 'a' && el.getAttribute('href')) {
                 pending = { url: el.href, downloadAttr: el.getAttribute('download') || '' };
               } else {
                 const btn = el.querySelector('gem-icon-button.download-icon-button button')
@@ -659,6 +844,20 @@
             const fetched = await fetchGeneratedFileAsBase64(r.downloadUrl, r.downloadAttr || r.filename);
             fetched.id = r.id;
             files.push(fetched);
+          } catch (e) {
+            errors.push((r.filename || r.id) + ': ' + String(e && e.message || e));
+          }
+          continue;
+        }
+        if (r.canvasExportTriggered) {
+          try {
+            const item = await waitForNewDownload(baselineDownloadIds, 15000);
+            if (!item) throw new Error('no download appeared');
+            const rec = await readChromeDownloadAsBase64(item, r.filename);
+            rec.id = r.id;
+            // rec.filename already comes from the file Chrome actually saved,
+            // which is more accurate than the panel title collected from DOM.
+            files.push(rec);
           } catch (e) {
             errors.push((r.filename || r.id) + ': ' + String(e && e.message || e));
           }

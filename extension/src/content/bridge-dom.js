@@ -1720,10 +1720,17 @@
     return true;
   }
 
-  function ensureGeneratedFileId(el) {
+  // Extension reloads reset the in-page counter while data-gwb-file-id
+  // attributes survive on the DOM, so number ids per page load session.
+  const GENERATED_FILE_ID_NS = Date.now().toString(36).slice(-4);
+
+  function ensureGeneratedFileId(el, prefix) {
+    const want = (prefix || 'gwb_gf_') + GENERATED_FILE_ID_NS + '_';
     let id = el.getAttribute('data-gwb-file-id');
-    if (!id) {
-      id = 'gwb_gf_' + (nextGeneratedFileSeq++);
+    // Re-tag when the id was minted by a previous extension session, otherwise
+    // stale ids collide with fresh ones after an extension reload.
+    if (!id || id.indexOf(want) !== 0) {
+      id = want + (nextGeneratedFileSeq++);
       el.setAttribute('data-gwb-file-id', id);
     }
     return id;
@@ -1771,6 +1778,86 @@
     };
   }
 
+  // Canvas / inline-preview artifacts: rendered in a panel whose only download
+  // path is the "导出" (Export) menu. These never appear as <generated-file>
+  // cards or plain download anchors, so they need their own collector.
+  function extractCanvasFileMeta(el) {
+    let filename = '';
+    const tc = el.querySelector('.title-container');
+    if (tc) {
+      // The panel header bundles the file title together with the "导出"
+      // button and its menu labels; keep only the leading title text.
+      for (const n of tc.childNodes) {
+        if (n.nodeType !== 1) continue;
+        const t = normText(n.textContent || '');
+        if (!t) continue;
+        if (/导出|Export|云端硬盘|Google Drive/i.test(t)) continue;
+        filename = t;
+        break;
+      }
+    }
+    if (!filename) {
+      const titleEl = el.querySelector('.title-container .title, .title-container [class*="title" i], .file-title');
+      if (titleEl) filename = normText(titleEl.textContent || '');
+    }
+    if (!filename) {
+      const attrEl = el.querySelector('[title]');
+      if (attrEl) filename = normText(attrEl.getAttribute('title') || '');
+    }
+    if (!filename) filename = normText(el.getAttribute('title') || '');
+    if (!filename) {
+      const lines = normText(el.innerText || '').split('\n');
+      for (let i = 0; i < lines.length && i < 6; i++) {
+        if (/\.(txt|md|mdx|csv|json|xml|yaml|yml|html|css|js|ts|tsx|jsx|py|go|rs|java|c|cpp|h|sh|sql|zip|tar|gz|pdf|docx?|xlsx?|pptx?|png|jpe?g|webp|gif|svg|mp4|mp3|wav)$/i.test(lines[i])) {
+          filename = lines[i];
+          break;
+        }
+      }
+    }
+    return {
+      kind: 'canvas-file',
+      filename: filename || 'gemini_canvas_file',
+      fileType: '',
+      href: ''
+    };
+  }
+
+  function collectCanvasFilesInRoot(rootEl) {
+    if (!rootEl || typeof rootEl.querySelectorAll !== 'function') return [];
+    const allResps = getResponseContainers();
+    const seenEls = new Set();
+    const items = [];
+    const hosts = [];
+    const inlinePreviews = rootEl.querySelectorAll('inline-preview, immersive-entry-chip');
+    for (const el of inlinePreviews) {
+      const container = el.closest ? el.closest('.attachment-container') : null;
+      if (container && seenEls.has(container)) continue;
+      const host = container || el;
+      if (seenEls.has(host)) continue;
+      if (!isDomNodeVisibleCss(host) || isInsideThoughtNode(host)) continue;
+      // Only treat as Canvas when the panel exposes an export control.
+      const exportBtn = host.querySelector('button[aria-label*="导出"], button[aria-label*="Export" i]');
+      if (!exportBtn) continue;
+      seenEls.add(host);
+      hosts.push(host);
+    }
+    for (const host of hosts) {
+      const meta = extractCanvasFileMeta(host);
+      const resp = host.closest ? host.closest('model-response') : null;
+      const turnIndex = resp ? (allResps.indexOf(resp) + 1) : 0;
+      items.push({
+        id: ensureGeneratedFileId(host, 'gwb_cv_'),
+        index: items.length + 1,
+        kind: meta.kind,
+        filename: meta.filename,
+        fileType: meta.fileType,
+        href: meta.href,
+        turnIndex: turnIndex
+      });
+    }
+    return items;
+  }
+
   function collectGeneratedFilesInRoot(rootEl) {
     if (!rootEl || typeof rootEl.querySelectorAll !== 'function') return [];
     const allResps = getResponseContainers();
@@ -1811,6 +1898,19 @@
         continue;
       }
       pushCandidate(a);
+    }
+
+    for (const cv of collectCanvasFilesInRoot(rootEl)) {
+      items.push(cv);
+    }
+    // Canvas and card collectors number independently; renumber the merged
+    // list so /download <index> is unambiguous.
+    items.sort(function (a, b) {
+      if (a.turnIndex !== b.turnIndex) return a.turnIndex - b.turnIndex;
+      return a.index - b.index;
+    });
+    for (let i = 0; i < items.length; i++) {
+      items[i].index = i + 1;
     }
 
     return items;
