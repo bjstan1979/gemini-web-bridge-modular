@@ -60,6 +60,166 @@
   };
   let urlSyncTimer = 0;
   const tempInspectTabIds = new Set();
+  // Independent background window pool for concurrent named sessions (1 window = 1 active tab).
+  const slotTabs = new Map(); // slotId -> { windowId, tabId }
+  const slotTabIds = new Set();
+
+  function unregisterSlotTab(tabId) {
+    if (!tabId) return;
+    slotTabIds.delete(tabId);
+    for (const entry of slotTabs.entries()) {
+      if (entry[1] && entry[1].tabId === tabId) {
+        slotTabs.delete(entry[0]);
+      }
+    }
+  }
+
+  async function getTabByIdSafe(tabId) {
+    if (!tabId) return null;
+    try {
+      return await new Promise(function (resolve) {
+        chrome.tabs.get(tabId, function (t) {
+          if (chrome.runtime && chrome.runtime.lastError) return resolve(null);
+          resolve(t || null);
+        });
+      });
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function waitForEditorReadyInTab(tabId, timeoutMs) {
+    const deadline = Date.now() + (timeoutMs || 15000);
+    while (Date.now() < deadline) {
+      const cur = await getTabByIdSafe(tabId);
+      if (!cur) return null;
+      try {
+        const st = await ensureContentScriptAndSend(cur, { type: 'BRIDGE_DOM_STATUS' });
+        if (st && st.editorReady) return cur;
+      } catch (e) { /* wait for page hydration */ }
+      await new Promise(function (r) { setTimeout(r, 350); });
+    }
+    return await getTabByIdSafe(tabId);
+  }
+
+  async function ensureSlotWindow(msg) {
+    const slotId = String((msg && msg.slotId) || '').trim();
+    if (!slotId || slotId === 'slot_0') {
+      const primary = await findGeminiTab(true);
+      return {
+        ok: !!(primary && primary.id),
+        slotId: 'slot_0',
+        windowId: (primary && primary.windowId) || null,
+        tabId: (primary && primary.id) || null,
+        created: false,
+        url: (primary && primary.url) || ''
+      };
+    }
+
+    const primaryTab = await findGeminiTab(false);
+    const accountPrefix = resolveTabAccountPrefix(primaryTab);
+    const freshAppUrl = 'https://gemini.google.com' + accountPrefix + '/app';
+
+    const existing = slotTabs.get(slotId);
+    if (existing && existing.tabId) {
+      const liveTab = await getTabByIdSafe(existing.tabId);
+      if (liveTab && liveTab.id) {
+        if (msg && msg.newChat) {
+          try {
+            await chrome.tabs.update(liveTab.id, { url: freshAppUrl });
+            await waitForTabComplete(liveTab.id, 18000);
+            await waitForEditorReadyInTab(liveTab.id, 12000);
+          } catch (e) { /* best effort */ }
+        }
+        const refreshed = (await getTabByIdSafe(liveTab.id)) || liveTab;
+        return {
+          ok: true,
+          slotId: slotId,
+          windowId: refreshed.windowId || existing.windowId || null,
+          tabId: refreshed.id,
+          created: false,
+          url: refreshed.url || freshAppUrl
+        };
+      }
+      unregisterSlotTab(existing.tabId);
+    }
+
+    if (!chrome.windows || typeof chrome.windows.create !== 'function') {
+      return { ok: false, slotId: slotId, error: 'chrome.windows.create API is unavailable.' };
+    }
+
+    let win = null;
+    try {
+      win = await chrome.windows.create({
+        url: freshAppUrl,
+        type: 'normal',
+        focused: false,
+        width: 1280,
+        height: 900,
+        left: -2400,
+        top: -2400
+      });
+    } catch (e) {
+      // Some Chrome versions reject negative coordinates on create; retry without coords (Win32 hides it right after).
+      win = await chrome.windows.create({
+        url: freshAppUrl,
+        type: 'normal',
+        focused: false,
+        width: 1280,
+        height: 900
+      });
+    }
+    const createdTab = (win && Array.isArray(win.tabs) && win.tabs[0]) ? win.tabs[0] : null;
+    if (!win || !createdTab || !createdTab.id) {
+      return { ok: false, slotId: slotId, error: 'Failed to create dedicated Chrome window for slot ' + slotId };
+    }
+
+    slotTabs.set(slotId, { windowId: win.id, tabId: createdTab.id });
+    slotTabIds.add(createdTab.id);
+    await waitForTabComplete(createdTab.id, 20000);
+    const readyTab = (await waitForEditorReadyInTab(createdTab.id, 15000)) || createdTab;
+    return {
+      ok: true,
+      slotId: slotId,
+      windowId: win.id,
+      tabId: createdTab.id,
+      created: true,
+      url: (readyTab && readyTab.url) || freshAppUrl
+    };
+  }
+
+  async function closeSlotWindow(msg) {
+    const slotId = String((msg && msg.slotId) || '').trim();
+    const entry = slotId ? slotTabs.get(slotId) : null;
+    const targetWinId = (entry && entry.windowId) || (msg && msg.windowId) || null;
+    const targetTabId = (entry && entry.tabId) || (msg && msg.tabId) || null;
+    if (slotId) slotTabs.delete(slotId);
+    if (targetTabId) slotTabIds.delete(targetTabId);
+    try {
+      if (targetWinId && chrome.windows && typeof chrome.windows.remove === 'function') {
+        await chrome.windows.remove(targetWinId);
+      } else if (targetTabId && chrome.tabs && typeof chrome.tabs.remove === 'function') {
+        await chrome.tabs.remove(targetTabId);
+      }
+    } catch (e) { /* already closed */ }
+    return { ok: true, slotId: slotId };
+  }
+
+  async function resolveCommandTab(msg, openIfMissing) {
+    if (msg && msg.tabId) {
+      const explicit = await getTabByIdSafe(Number(msg.tabId));
+      if (explicit && explicit.id) return explicit;
+    }
+    if (msg && msg.slotId && msg.slotId !== 'slot_0') {
+      const entry = slotTabs.get(String(msg.slotId));
+      if (entry && entry.tabId) {
+        const slotTab = await getTabByIdSafe(entry.tabId);
+        if (slotTab && slotTab.id) return slotTab;
+      }
+      return null;
+    }
+    return await findGeminiTab(openIfMissing);
+  }
 
   function isGenericConvTitle(title) {
     const t = String(title || '').trim();
@@ -128,7 +288,7 @@
       });
       // Usage/settings pages can be open too, but only /app tabs have a composer.
       const appTabs = (tabs || []).filter(function (t) {
-        return !tempInspectTabIds.has(t.id) && /^https:\/\/([^/]+\.)?gemini\.google\.com(?:\/u\/\d+)?\/app(?:[/?#]|$)/i.test(t.url || '');
+        return !tempInspectTabIds.has(t.id) && !slotTabIds.has(t.id) && /^https:\/\/([^/]+\.)?gemini\.google\.com(?:\/u\/\d+)?\/app(?:[/?#]|$)/i.test(t.url || '');
       });
       if (appTabs.length) {
         // Prefer active tab in current window, then any active tab, then /app tab, then most recently accessed
@@ -1529,7 +1689,36 @@
       return;
     }
 
-    const tab = await findGeminiTab(type === 'NEW_CHAT' || type === 'SEND_PROMPT');
+    if (type === 'ENSURE_SLOT_WINDOW') {
+      try {
+        const res = await ensureSlotWindow(msg);
+        wsSend(Object.assign({
+          type: 'SLOT_WINDOW_READY',
+          requestId: msg.requestId || null
+        }, res));
+      } catch (err) {
+        wsSend({
+          type: 'SLOT_WINDOW_READY',
+          requestId: msg.requestId || null,
+          ok: false,
+          slotId: String((msg && msg.slotId) || ''),
+          error: String((err && err.message) || err)
+        });
+      }
+      return;
+    }
+
+    if (type === 'CLOSE_SLOT_WINDOW') {
+      const res = await closeSlotWindow(msg);
+      wsSend(Object.assign({
+        type: 'SLOT_WINDOW_CLOSED',
+        requestId: msg.requestId || null
+      }, res));
+      return;
+    }
+
+    const tab = await resolveCommandTab(msg, type === 'NEW_CHAT' || type === 'SEND_PROMPT');
+    const isSecondarySlotTab = !!(tab && tab.id && slotTabIds.has(tab.id));
     if (!tab || !tab.id) {
       if (msg.turnId) {
         wsSend({
@@ -1583,7 +1772,9 @@
         // navigate directly to /app and wait until the fresh editor is ready.
         if (!resp || !resp.ok) {
           try {
-            await chrome.tabs.update(tab.id, { url: 'https://gemini.google.com/app' });
+            const acctPrefix = resolveTabAccountPrefix(tab);
+            const appUrl = 'https://gemini.google.com' + acctPrefix + '/app';
+            await chrome.tabs.update(tab.id, { url: appUrl });
             await waitForTabComplete(tab.id, 20000);
             const deadline = Date.now() + 20000;
             while (Date.now() < deadline) {
@@ -1601,8 +1792,8 @@
             }
           } catch (e) { /* report the original failure */ }
         }
-        if (resp && resp.ok) {
-          lastTabInfo.url = resp.url || 'https://gemini.google.com/app';
+        if (resp && resp.ok && !isSecondarySlotTab) {
+          lastTabInfo.url = resp.url || ('https://gemini.google.com' + resolveTabAccountPrefix(tab) + '/app');
           lastTabInfo.conversationId = '';
           lastTabInfo.conversationTitle = 'New Chat';
           lastTabInfo.isNewChat = true;
@@ -2204,21 +2395,25 @@
 
     if (msg.type === 'BRIDGE_EVENT' && msg.event) {
       const ev = msg.event;
-      if (sender && sender.tab) {
+      const senderTabId = (sender && sender.tab) ? sender.tab.id : null;
+      const isSecondarySender = !!(senderTabId && slotTabIds.has(senderTabId));
+      if (sender && sender.tab && !isSecondarySender) {
         lastTabInfo.tabId = sender.tab.id;
         if (sender.tab.url) lastTabInfo.url = sender.tab.url;
       }
       if (ev.type === 'TAB_READY') {
-        if (ev.activeModel) lastTabInfo.activeModel = ev.activeModel;
-        if (ev.conversationId !== undefined) lastTabInfo.conversationId = String(ev.conversationId || '');
-        if (ev.conversationTitle) lastTabInfo.conversationTitle = String(ev.conversationTitle);
-        if (typeof ev.isNewChat === 'boolean') lastTabInfo.isNewChat = ev.isNewChat;
-        if (Array.isArray(ev.availableModels) && ev.availableModels.length) {
-          lastTabInfo.availableModels = ev.availableModels;
+        if (!isSecondarySender) {
+          if (ev.activeModel) lastTabInfo.activeModel = ev.activeModel;
+          if (ev.conversationId !== undefined) lastTabInfo.conversationId = String(ev.conversationId || '');
+          if (ev.conversationTitle) lastTabInfo.conversationTitle = String(ev.conversationTitle);
+          if (typeof ev.isNewChat === 'boolean') lastTabInfo.isNewChat = ev.isNewChat;
+          if (Array.isArray(ev.availableModels) && ev.availableModels.length) {
+            lastTabInfo.availableModels = ev.availableModels;
+          }
+          sendHello();
         }
-        sendHello();
       } else {
-        if (ev.type === 'TURN_DONE') {
+        if (ev.type === 'TURN_DONE' && !isSecondarySender) {
           if (ev.url) lastTabInfo.url = String(ev.url);
           if (ev.conversationId !== undefined) lastTabInfo.conversationId = String(ev.conversationId || '');
           if (ev.conversationTitle && (!isGenericConvTitle(ev.conversationTitle) || !lastTabInfo.conversationTitle || isGenericConvTitle(lastTabInfo.conversationTitle))) {
@@ -2327,6 +2522,13 @@
   // Immediate cold-start connect
   ensureKeepaliveAlarm();
   connect();
+
+  if (chrome.tabs && chrome.tabs.onRemoved && typeof chrome.tabs.onRemoved.addListener === 'function') {
+    chrome.tabs.onRemoved.addListener(function (tabId) {
+      unregisterSlotTab(tabId);
+      tempInspectTabIds.delete(tabId);
+    });
+  }
 
   root.GeminiBridgeWS = {
     connect: connect,

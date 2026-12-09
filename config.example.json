@@ -23,6 +23,10 @@
     "settle_ms": 1000,
     "turn_timeout_s": 3600
   },
+  "pool": {
+    "max_slots": 3,
+    "idle_ttl_s": 600
+  },
   "extra_prefix": {
     "text": "",
     "scope": "first_turn"

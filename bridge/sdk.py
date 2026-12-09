@@ -76,10 +76,14 @@ class GeminiBridgeClient:
         base_url: Optional[str] = None,
         token: Optional[str] = None,
         *,
+        session_id: Optional[str] = None,
         timeout: float = 180.0,
         http_client: Optional[Any] = None,
     ) -> None:
         self.base_url, self.token = load_connection_settings(base_url, token)
+        self.session_id = (
+            session_id if session_id is not None else os.environ.get("GWB_SESSION") or ""
+        ).strip()
         self.timeout = float(timeout)
         self._owns_client = http_client is None
         if http_client is not None:
@@ -95,6 +99,8 @@ class GeminiBridgeClient:
         headers: Dict[str, str] = {}
         if self.token:
             headers["x-goog-api-key"] = self.token
+        if self.session_id:
+            headers["X-Bridge-Session"] = self.session_id
         return headers
 
     def close(self) -> None:
@@ -155,6 +161,12 @@ class GeminiBridgeClient:
 
     def state(self) -> Dict[str, Any]:
         return self._request("GET", "/api/state").json()
+
+    def slots(self) -> Dict[str, Any]:
+        return self._request("GET", "/api/slots").json()
+
+    def close_slot(self, slot_id: str) -> Dict[str, Any]:
+        return self._request("POST", f"/api/slots/{slot_id}/close").json()
 
     def stop_turn(self) -> Dict[str, Any]:
         return self._request("POST", "/api/turn/stop").json()
@@ -356,11 +368,13 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--base-url", default=None, help="Bridge base URL (default: from config.json / GWB_BASE_URL)")
     p.add_argument("--token", default=None, help="Bridge API token (default: from secrets.json / GWB_TOKEN)")
+    p.add_argument("--session", default=None, help="Sticky session key for isolated concurrent slot (or GWB_SESSION)")
     p.add_argument("--timeout", type=float, default=180.0, help="HTTP request timeout in seconds")
 
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("health", help="Check bridge health JSON")
     sub.add_parser("state", help="Fetch full bridge & extension state JSON")
+    sub.add_parser("slots", help="List concurrent background window slots JSON")
     sub.add_parser("new", help="Start a new Gemini chat")
     sub.add_parser("stop", help="Stop the active generation turn")
 
@@ -394,6 +408,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         with GeminiBridgeClient(
             base_url=args.base_url,
             token=args.token,
+            session_id=args.session,
             timeout=args.timeout,
         ) as client:
             if args.cmd == "health":
@@ -402,6 +417,10 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             if args.cmd == "state":
                 print(json.dumps(client.state(), ensure_ascii=False))
+                return EXIT_OK
+
+            if args.cmd == "slots":
+                print(json.dumps(client.slots(), ensure_ascii=False))
                 return EXIT_OK
 
             if args.cmd == "new":

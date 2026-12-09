@@ -528,12 +528,149 @@ async function testBridgeWsAccountPrefix400RetryAndReadOnlyFallbackSafety() {
   }
 }
 
+async function testBridgeWsIndependentSlotWindowIsolation() {
+  const wsCode = fs.readFileSync(path.join(ROOT, 'extension', 'src', 'background', 'bridge-ws.js'), 'utf8');
+  const sentMsgs = [];
+  const activeIntervals = [];
+  const activeTimeouts = [];
+  const onMessageListeners = [];
+  const promptRoutedTabs = [];
+  const createdWindows = [];
+  const removedWindows = [];
+  let wsSock = null;
+
+  function FakeWebSocket(url) {
+    this.url = url;
+    this.readyState = 1;
+    this.send = (raw) => sentMsgs.push(JSON.parse(raw));
+    this.close = () => { this.readyState = 3; };
+    wsSock = this;
+    const self = this;
+    activeTimeouts.push(setTimeout(() => { if (self.onopen) self.onopen(); }, 5));
+  }
+  FakeWebSocket.CONNECTING = 0;
+  FakeWebSocket.OPEN = 1;
+  FakeWebSocket.CLOSED = 3;
+
+  const tabsMap = new Map([
+    [10, { id: 10, windowId: 1, active: true, status: 'complete', url: 'https://gemini.google.com/u/1/app/primary_conv' }],
+  ]);
+
+  const sandbox = {
+    console,
+    URL,
+    URLSearchParams,
+    WebSocket: FakeWebSocket,
+    GWB_RPC_PARSER: rpcParser,
+    setTimeout: (fn, ms) => { const id = setTimeout(fn, ms); activeTimeouts.push(id); return id; },
+    clearTimeout,
+    setInterval: (fn, ms) => { const id = setInterval(fn, ms); activeIntervals.push(id); return id; },
+    clearInterval,
+    GEMINI_BRIDGE_BOOTSTRAP: { wsUrl: 'ws://127.0.0.1:18765/ws/extension', token: 'tok', profileId: 'default' },
+    chrome: {
+      storage: { local: { get: async () => ({}), set: async () => {} }, session: { get: async () => ({}), set: async () => {} } },
+      alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+      runtime: {
+        lastError: null,
+        getManifest: () => ({ version: '1.5.0' }),
+        onMessage: { addListener: (fn) => onMessageListeners.push(fn) },
+        onStartup: { addListener: () => {} },
+        onInstalled: { addListener: () => {} },
+      },
+      windows: {
+        create: async (opts) => {
+          createdWindows.push(opts);
+          const tab = { id: 201, windowId: 51, active: true, status: 'complete', url: opts.url };
+          tabsMap.set(tab.id, tab);
+          return { id: 51, tabs: [tab] };
+        },
+        remove: async (winId) => {
+          removedWindows.push(winId);
+        },
+      },
+      tabs: {
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
+        onRemoved: { addListener: () => {} },
+        query: async () => Array.from(tabsMap.values()),
+        get: (id, cb) => cb(tabsMap.get(id) || null),
+        update: async (id, patch) => {
+          const cur = tabsMap.get(id) || { id };
+          Object.assign(cur, patch);
+          tabsMap.set(id, cur);
+          return cur;
+        },
+        sendMessage: (tabId, msg, cb) => {
+          if (msg.type === 'BRIDGE_DOM_STATUS') {
+            return cb({ ok: true, editorReady: true, url: (tabsMap.get(tabId) || {}).url || '', conversationId: tabId === 10 ? 'primary_conv' : '', conversationTitle: tabId === 10 ? 'Primary Chat' : 'New Chat', isNewChat: tabId !== 10 });
+          }
+          if (msg.type === 'BRIDGE_SEND_PROMPT') {
+            promptRoutedTabs.push({ tabId, turnId: msg.payload.turnId });
+            return cb({ ok: true });
+          }
+          return cb({ ok: true });
+        },
+      },
+      scripting: { executeScript: async () => [] },
+    },
+  };
+  sandbox.self = sandbox;
+  sandbox.globalThis = sandbox;
+
+  try {
+    vm.runInNewContext(wsCode, sandbox, { filename: 'bridge-ws.js' });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 1) Provision secondary slot_1 -> creates independent Chrome window with /u/1/app prefix
+    wsSock.onmessage({ data: JSON.stringify({ type: 'ENSURE_SLOT_WINDOW', slotId: 'slot_1', requestId: 'req_slot_1' }) });
+    const d1 = Date.now() + 2000;
+    while (Date.now() < d1 && !sentMsgs.some((m) => m.requestId === 'req_slot_1')) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const slotReady = sentMsgs.find((m) => m.requestId === 'req_slot_1');
+    assert.ok(slotReady && slotReady.ok === true && slotReady.created === true);
+    assert.equal(slotReady.tabId, 201);
+    assert.equal(slotReady.windowId, 51);
+    assert.equal(createdWindows[0].url, 'https://gemini.google.com/u/1/app');
+    assert.equal(createdWindows[0].focused, false);
+
+    // 2) SEND_PROMPT with tabId=201 routes to slot_1; default SEND_PROMPT still routes to primary tab 10
+    wsSock.onmessage({ data: JSON.stringify({ type: 'SEND_PROMPT', turnId: 'turn_sec', tabId: 201, slotId: 'slot_1', text: 'hi sec' }) });
+    wsSock.onmessage({ data: JSON.stringify({ type: 'SEND_PROMPT', turnId: 'turn_pri', text: 'hi pri' }) });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.ok(promptRoutedTabs.some((x) => x.turnId === 'turn_sec' && x.tabId === 201));
+    assert.ok(promptRoutedTabs.some((x) => x.turnId === 'turn_pri' && x.tabId === 10));
+
+    // 3) Secondary slot TURN_DONE forwards event over WS without overwriting primary HELLO metadata
+    const listener = onMessageListeners[0];
+    const helloCountBefore = sentMsgs.filter((m) => m.type === 'HELLO').length;
+    listener(
+      { type: 'BRIDGE_EVENT', event: { type: 'TAB_READY', conversationId: 'sec_conv', conversationTitle: 'Secondary Chat' } },
+      { tab: { id: 201, url: 'https://gemini.google.com/u/1/app/sec_conv' } },
+      () => {}
+    );
+    assert.equal(sentMsgs.filter((m) => m.type === 'HELLO').length, helloCountBefore, 'secondary TAB_READY must not emit primary HELLO');
+
+    // 4) CLOSE_SLOT_WINDOW removes the dedicated Chrome window cleanly
+    wsSock.onmessage({ data: JSON.stringify({ type: 'CLOSE_SLOT_WINDOW', slotId: 'slot_1', requestId: 'req_close_1' }) });
+    const d2 = Date.now() + 2000;
+    while (Date.now() < d2 && !sentMsgs.some((m) => m.requestId === 'req_close_1')) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.deepEqual(removedWindows, [51]);
+  } finally {
+    for (const id of activeIntervals) clearInterval(id);
+    for (const id of activeTimeouts) clearTimeout(id);
+    if (wsSock) wsSock.close();
+  }
+}
+
 (async () => {
   await testRpcParserStreamAndBatch();
   await testTurnFsmFastNetSettleAndAlwaysAllowGuard();
   await testNetObserverParsesFetchStream();
   await testBridgeWsRpcHistoryDoesNotDisturbTaskTab();
   await testBridgeWsAccountPrefix400RetryAndReadOnlyFallbackSafety();
+  await testBridgeWsIndependentSlotWindowIsolation();
   console.log('test_net_stream_and_rpc.cjs: ALL PASSED');
 })().catch((err) => {
   console.error(err);

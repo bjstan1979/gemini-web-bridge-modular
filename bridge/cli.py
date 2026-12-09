@@ -100,6 +100,7 @@ SLASH_COMMANDS: list[Tuple[str, str]] = [
     ("/raw", "仅本轮跳过附加指令前缀"),
     ("/attach", "附加本地文件 (/attach 路径 [问题] | clear；也可直接把文件拖进终端)"),
     ("/status", "查看桥接、模型、思考深度、配额与 Always Allow 状态"),
+    ("/slots", "查看或关闭并发后台窗口槽位 (/slots · /slots close slot_1)"),
     ("/clear", "清屏并重绘顶部标题"),
     ("/help", "显示全部快捷键与命令帮助"),
     ("/exit", "退出 CLI 并自动关闭桥接与后台浏览器进程"),
@@ -2461,6 +2462,48 @@ def run_tui(client: httpx.Client, base_url: str, token: str) -> int:
                     arg = "toggle"
                 toggle_browser_window(console, client, base_url, arg)
                 continue
+            if low == "/slots" or low.startswith("/slots "):
+                arg = user_in[len("/slots") :].strip()
+                parts = arg.split()
+                if len(parts) == 2 and parts[0].lower() in {"close", "rm", "del"}:
+                    sid = parts[1]
+                    try:
+                        r = client.post(f"{base_url}/api/slots/{sid}/close", timeout=15.0)
+                        data = r.json() if r.content else {}
+                        if r.status_code == 200 and data.get("ok"):
+                            console.print(f"[#22c55e]已关闭后台槽位:[/] {sid}")
+                        else:
+                            console.print(f"[bold #ef4444]关闭槽位失败:[/] {data.get('error') or r.text}")
+                    except Exception as exc:
+                        console.print(f"[bold #ef4444]关闭槽位失败:[/] {exc}")
+                else:
+                    try:
+                        r = client.get(f"{base_url}/api/slots", timeout=8.0)
+                        data = r.json() if r.status_code == 200 else {}
+                        slots_list = data.get("slots") or []
+                        tbl = Table(
+                            title=f"并发窗口槽位 ({data.get('busy_count', 0)}/{data.get('active_count', 0)} 忙 · 上限 {data.get('max_slots', 3)})",
+                            border_style="#334155",
+                            header_style="bold #93c5fd",
+                        )
+                        tbl.add_column("Slot", style="bold #60a5fa", no_wrap=True)
+                        tbl.add_column("Session", style="#cbd5e1", no_wrap=True)
+                        tbl.add_column("Status", no_wrap=True)
+                        tbl.add_column("Turns", justify="right", style="#94a3b8")
+                        tbl.add_column("Conversation", style="#e2e8f0")
+                        for s in slots_list:
+                            st_lbl = "[bold #eab308]● 运行中[/]" if s.get("busy") else "[#22c55e]● 空闲[/]"
+                            tbl.add_row(
+                                str(s.get("slot_id") or ""),
+                                str(s.get("session_key") or "default"),
+                                st_lbl,
+                                str(s.get("turn_count") or 0),
+                                str(s.get("conversation_title") or s.get("conversation_id") or "-"),
+                            )
+                        console.print(tbl)
+                    except Exception as exc:
+                        console.print(f"[bold #ef4444]获取槽位状态失败:[/] {exc}")
+                continue
             if low in {"/help", "help", "?"}:
                 print_help(console)
                 continue
@@ -2576,6 +2619,12 @@ def main() -> int:
         action="store_true",
         help="Include extended thought and answer text when inspecting --progress",
     )
+    parser.add_argument(
+        "--session",
+        dest="session_id",
+        default=None,
+        help="Bind this CLI/headless call to an isolated concurrent session slot (e.g. --session agent-a; or GWB_SESSION)",
+    )
     args = parser.parse_args()
 
     base_url, token = load_connection()
@@ -2583,7 +2632,10 @@ def main() -> int:
         print(f"Missing bridge_token in {SECRETS_PATH}. Start the bridge first.", file=sys.stderr)
         return 1
 
+    session_key = (args.session_id if args.session_id is not None else os.environ.get("GWB_SESSION") or "").strip()
     cli_headers = {"x-goog-api-key": token} if token else {}
+    if session_key:
+        cli_headers["X-Bridge-Session"] = session_key
     with httpx.Client(trust_env=False, headers=cli_headers) as client:
         if args.progress_target is not None:
             return _emit_progress_plain(

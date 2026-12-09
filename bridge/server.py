@@ -60,6 +60,7 @@ from bridge.core.models import (
 )
 from bridge.media_store import MediaStore
 from bridge.routes.media_stream import build_media_stream_router
+from bridge.slot_pool import SlotPool, SlotState, normalize_session_key
 from bridge.features.updater import (
     APP_VERSION as BRIDGE_VERSION,
     MIN_EXTENSION_VERSION,
@@ -181,6 +182,15 @@ class BridgeState:
         self.active_turn: Optional[Dict[str, Any]] = None
         self.last_turn_summary: Optional[Dict[str, Any]] = None
         self.started_at: float = time.time()
+        self.browser_windows_visible: bool = False
+        pool_cfg = self.config.get("pool") or {}
+        self.slot_pool = SlotPool(
+            primary_lock=self.turn_lock,
+            primary_session=self.session,
+            session_factory=SessionMetrics,
+            max_slots=int(pool_cfg.get("max_slots") or 3),
+            idle_ttl_s=float(pool_cfg.get("idle_ttl_s") or 600.0),
+        )
 
     def active_turn_snapshot(self) -> Optional[Dict[str, Any]]:
         cur = self.active_turn
@@ -364,6 +374,7 @@ class BridgeState:
                 "last_handoff_path": self.session.last_handoff_path,
                 "busy": self.turn_lock.locked(),
             },
+            "slots": (self.slot_pool.sync_primary_refs(self.turn_lock, self.session) or self.slot_pool.snapshot()),
             "active_turn": self.active_turn_snapshot(),
             "last_turn_summary": dict(self.last_turn_summary) if self.last_turn_summary else None,
             "usage": self.summarize_usage(),
@@ -467,7 +478,35 @@ async def _app_lifespan(_app: FastAPI):
             except Exception as exc:
                 logger.debug("Periodic auto usage sync skipped: %s", exc)
 
+    async def _periodic_slot_reap_loop() -> None:
+        while True:
+            await asyncio.sleep(60)
+            idle_slots = state.slot_pool.find_idle_secondary_slots()
+            if not idle_slots:
+                continue
+            ext = state.get_active_extension()
+            for slot in idle_slots:
+                if slot.busy:
+                    continue
+                if ext is not None and (slot.window_id or slot.tab_id):
+                    try:
+                        await state.send_ext_request(
+                            ext,
+                            {
+                                "type": "CLOSE_SLOT_WINDOW",
+                                "slotId": slot.slot_id,
+                                "windowId": slot.window_id,
+                                "tabId": slot.tab_id,
+                            },
+                            timeout_s=10.0,
+                        )
+                    except Exception as exc:
+                        logger.debug("Idle slot %s close skipped: %s", slot.slot_id, exc)
+                state.slot_pool.release_secondary_slot(slot.slot_id)
+                logger.info("Reclaimed idle background slot %s (session=%s)", slot.slot_id, slot.session_key)
+
     usage_task = asyncio.create_task(_periodic_usage_loop())
+    reap_task = asyncio.create_task(_periodic_slot_reap_loop())
     from bridge import wsl_proc
     if wsl_proc.is_wsl():
         wsl_proc.get_win_worker().warm_up_async()
@@ -475,8 +514,11 @@ async def _app_lifespan(_app: FastAPI):
         yield
     finally:
         usage_task.cancel()
+        reap_task.cancel()
         with suppress(asyncio.CancelledError):
             await usage_task
+        with suppress(asyncio.CancelledError):
+            await reap_task
 
 
 app = FastAPI(title="Gemini Web Local Bridge", version="1.0.0", lifespan=_app_lifespan)
@@ -832,6 +874,67 @@ def _progress_matches_turn(
     return norm_prog_prompt == norm_submitted or norm_submitted in norm_prog_prompt or norm_prog_prompt in norm_submitted
 
 
+async def _ensure_slot_window(
+    ext: ExtensionConnection,
+    slot: SlotState,
+    *,
+    new_chat: bool = False,
+) -> Tuple[bool, str]:
+    """Provision (or reset) an independent Chrome window for a secondary pool slot."""
+    if slot.is_primary:
+        return True, ""
+    try:
+        resp = await state.send_ext_request(
+            ext,
+            {
+                "type": "ENSURE_SLOT_WINDOW",
+                "slotId": slot.slot_id,
+                "newChat": bool(new_chat),
+            },
+            timeout_s=45.0,
+        )
+    except Exception as exc:
+        state.slot_pool.clear_window_binding(slot.slot_id)
+        return False, str(exc)
+
+    if not isinstance(resp, dict) or not resp.get("ok") or not resp.get("tabId"):
+        state.slot_pool.clear_window_binding(slot.slot_id)
+        return False, str((resp or {}).get("error") or f"Failed to open window for {slot.slot_id}")
+
+    slot.tab_id = int(resp["tabId"])
+    slot.window_id = int(resp["windowId"]) if resp.get("windowId") is not None else slot.window_id
+    slot.url = str(resp.get("url") or slot.url)
+
+    # On WSL/Windows, Chrome clamps negative create coordinates onto the primary monitor;
+    # immediately tuck the new pool window off-screen unless the user explicitly showed windows.
+    if resp.get("created") and not state.browser_windows_visible and not os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            from bridge import wsl_proc
+
+            if wsl_proc.is_wsl():
+                profiles_cfg = state.config.get("profiles") or {}
+                active_profile = state.active_profile_id()
+                configured_root = str(profiles_cfg.get("root_dir") or "").strip()
+                win_profile_dir = wsl_proc.resolve_wsl_windows_profile_dir(
+                    PROJECT_ROOT, active_profile, configured_root
+                )
+                if win_profile_dir:
+                    await asyncio.to_thread(wsl_proc.control_wsl_browser_visibility, win_profile_dir, "hide")
+        except Exception as exc:
+            logger.debug("Best-effort off-screen hide for %s skipped: %s", slot.slot_id, exc)
+    return True, ""
+
+
+def _extract_request_session_key(request: Request) -> str:
+    raw = (
+        request.headers.get("x-bridge-session")
+        or request.headers.get("x-bridge-slot")
+        or request.query_params.get("session")
+        or ""
+    )
+    return normalize_session_key(raw)
+
+
 async def execute_web_turn(
     ext: ExtensionConnection,
     prompt_text: str,
@@ -841,8 +944,11 @@ async def execute_web_turn(
     new_chat: bool = False,
     model_alias: str = "gemini-web",
     count_in_session: bool = True,
+    slot: Optional[SlotState] = None,
 ) -> AsyncGenerator[Dict[str, Any], None]:
     """Send a prompt to Gemini Web via extension WS and yield typed events."""
+    active_slot = slot or state.slot_pool.primary
+    slot_session = active_slot.session
     turn_id = "turn_" + uuid.uuid4().hex[:12]
     q: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
     state.active_turn_queues[turn_id] = q
@@ -855,7 +961,7 @@ async def execute_web_turn(
     # like a failure and strands the finished answer. Keep this generous.
     timeout_s = float(stream_cfg.get("turn_timeout_s") or 3600)
 
-    payload = {
+    payload: Dict[str, Any] = {
         "type": "SEND_PROMPT",
         "turnId": turn_id,
         "text": prompt_text,
@@ -872,6 +978,9 @@ async def execute_web_turn(
             "extra_prefix_scope": mcp.get("scope", "first_turn"),
         },
     }
+    if not active_slot.is_primary and active_slot.tab_id:
+        payload["tabId"] = active_slot.tab_id
+        payload["slotId"] = active_slot.slot_id
 
     in_tokens = estimate_tokens(prompt_text) + len(images) * 258
     out_text_acc = ""
@@ -886,6 +995,8 @@ async def execute_web_turn(
 
     turn_tracker: Dict[str, Any] = {
         "turn_id": turn_id,
+        "slot_id": active_slot.slot_id,
+        "session_key": active_slot.session_key or ("default" if active_slot.is_primary else ""),
         "started_at": started_at,
         "stage": "sending",
         "stage_detail": "",
@@ -898,9 +1009,11 @@ async def execute_web_turn(
         "tool_cards": 0,
         "saved_images": 0,
         "saved_files": 0,
-        "target_url": str(ext.url or ""),
+        "target_url": str(active_slot.url or ext.url or ""),
     }
-    state.active_turn = turn_tracker
+    active_slot.active_turn = turn_tracker
+    if active_slot.is_primary:
+        state.active_turn = turn_tracker
 
     def _record_terminal(status: str, *, text_len: int = 0, tool_cards: int = 0, error: str = "") -> None:
         nonlocal turn_terminal_recorded
@@ -1085,8 +1198,8 @@ async def execute_web_turn(
             elif ev_type == "TURN_ERROR":
                 code = ev.get("code") or "turn_error"
                 err_msg = ev.get("error") or "Unknown Gemini Web error"
-                state.session.last_failed_prompt = prompt_text
-                state.session.last_error = f"[{code}] {err_msg}"
+                slot_session.last_failed_prompt = prompt_text
+                slot_session.last_error = f"[{code}] {err_msg}"
                 _record_terminal("error", error=f"[{code}] {err_msg}")
                 yield {"kind": "error", "code": code, "error": err_msg}
                 return
@@ -1096,7 +1209,13 @@ async def execute_web_turn(
                 turn_tool_cards = tool_cards
                 if ev.get("activeModel"):
                     ext.active_model = str(ev["activeModel"])
-                if (
+                if ev.get("url"):
+                    active_slot.url = str(ev["url"])
+                if ev.get("conversationId"):
+                    active_slot.conversation_id = str(ev["conversationId"])
+                if ev.get("conversationTitle"):
+                    active_slot.conversation_title = str(ev["conversationTitle"])
+                if active_slot.is_primary and (
                     ev.get("url") is not None
                     or ev.get("conversationId") is not None
                     or ev.get("conversationTitle") is not None
@@ -1147,11 +1266,11 @@ async def execute_web_turn(
 
                 out_tokens = estimate_tokens(final_text)
                 if count_in_session:
-                    state.session.turn_count += 1
-                    state.session.tool_card_count += tool_cards
-                    state.session.est_input_tokens += in_tokens
-                    state.session.est_output_tokens += out_tokens
-                    state.session.last_error = ""
+                    slot_session.turn_count += 1
+                    slot_session.tool_card_count += tool_cards
+                    slot_session.est_input_tokens += in_tokens
+                    slot_session.est_output_tokens += out_tokens
+                    slot_session.last_error = ""
                     state.record_usage_event(
                         profile_id=ext.profile_id or state.active_profile_id(),
                         model_label=ext.active_model or model_alias,
@@ -1178,6 +1297,9 @@ async def execute_web_turn(
                 tool_cards=turn_tool_cards,
                 error="Turn interrupted or caller disconnected before completion.",
             )
+        if active_slot.active_turn and active_slot.active_turn.get("turn_id") == turn_id:
+            active_slot.active_turn = None
+        active_slot.last_used_at = time.time()
         if state.active_turn and state.active_turn.get("turn_id") == turn_id:
             state.active_turn = None
 
@@ -1272,8 +1394,11 @@ async def apply_default_mode_to_new_chat(ext: ExtensionConnection) -> str:
 async def stream_turn_chunks(
     body: Dict[str, Any],
     model_alias: str,
+    *,
+    session_key: Optional[str] = None,
 ) -> AsyncGenerator[Dict[str, Any], None]:
     """Core turn processor yielding Gemini GenerateContentResponse chunks."""
+    state.slot_pool.sync_primary_refs(state.turn_lock, state.session)
     parsed = extract_latest_user_turn(body)
     if parsed.dropped_bytes:
         logger.info("Dropped %d bytes of agy tools/systemInstruction for model=%s", parsed.dropped_bytes, model_alias)
@@ -1681,17 +1806,35 @@ async def stream_turn_chunks(
             yield build_gemini_chunk(f"下载生成文件失败: `{exc}`", finish_reason="STOP", model_version=model_alias)
         return
 
-    # Serialize actual chat mutations / generations with turn_lock
+    # Serialize chat mutations / generations per slot (primary slot_0 uses state.turn_lock;
+    # named sessions get independent background window slots so multiple headless agents run in parallel).
     # Never raise HTTPException inside an already-started StreamingResponse generator!
-    if state.turn_lock.locked():
+    reservation = state.slot_pool.reserve(session_key)
+    if reservation.slot is None:
+        if reservation.busy_reason.startswith("session_busy:"):
+            skey = reservation.busy_reason.split(":", 1)[1]
+            busy_msg = (
+                f"**Session `{skey}` is busy generating another response.** "
+                "Please wait for it to finish or pass a different `--session`."
+            )
+        elif reservation.busy_reason.startswith("pool_exhausted:"):
+            cap = reservation.busy_reason.split(":", 1)[1]
+            busy_msg = (
+                f"**All Gemini Web window slots (max {cap}) are currently busy.** "
+                "Please wait for a running turn to finish or raise `pool.max_slots` in config.json."
+            )
+        else:
+            busy_msg = "**Gemini Web tab is busy generating another response.** Please wait a moment and try again."
         yield build_gemini_chunk(
-            "**Gemini Web tab is busy generating another response.** Please wait a moment and try again.",
+            busy_msg,
             finish_reason="STOP",
             model_version=model_alias,
         )
         return
 
-    async with state.turn_lock:
+    slot = reservation.slot
+    slot_session = slot.session
+    async with slot.lock:
         ext = state.get_active_extension()
         if ext is None:
             yield build_gemini_chunk(
@@ -1700,10 +1843,25 @@ async def stream_turn_chunks(
                 model_version=model_alias,
             )
             return
+
+        if reservation.needs_window and not slot.is_primary:
+            win_ok, win_err = await _ensure_slot_window(ext, slot, new_chat=reservation.needs_new_chat)
+            if not win_ok:
+                yield build_gemini_chunk(
+                    f"**Failed to open background slot `{slot.slot_id}`:** {win_err}",
+                    finish_reason="STOP",
+                    model_version=model_alias,
+                )
+                return
+
         # 4) /new or /new <prompt>
         if directive.command == "new":
             try:
-                opened = await state.send_ext_request(ext, {"type": "NEW_CHAT"}, timeout_s=45.0)
+                new_payload: Dict[str, Any] = {"type": "NEW_CHAT"}
+                if not slot.is_primary and slot.tab_id:
+                    new_payload["tabId"] = slot.tab_id
+                    new_payload["slotId"] = slot.slot_id
+                opened = await state.send_ext_request(ext, new_payload, timeout_s=45.0)
                 if opened.get("type") != "NEW_CHAT_DONE" or not opened.get("ok"):
                     detail = str(opened.get("error") or "Could not open a fresh Gemini Web conversation.")[:200]
                     yield build_gemini_chunk(f"Failed to open new chat: {detail}", finish_reason="STOP", model_version=model_alias)
@@ -1711,12 +1869,17 @@ async def stream_turn_chunks(
             except Exception as exc:
                 yield build_gemini_chunk(f"Failed to open new chat: `{exc}`", finish_reason="STOP", model_version=model_alias)
                 return
-            _reset_extension_to_new_chat(ext, str(opened.get("url") or ""))
-            state.session.reset()
-            state.session.pending_handoff_brief = ""
+            if slot.is_primary:
+                _reset_extension_to_new_chat(ext, str(opened.get("url") or ""))
+            else:
+                slot.url = str(opened.get("url") or "")
+                slot.conversation_id = ""
+                slot.conversation_title = "New Chat"
+            slot_session.reset()
+            slot_session.pending_handoff_brief = ""
             # Re-apply the configured default Chat/Task mode immediately on the
             # fresh chat (Gemini's pill toggle falls back to Chat otherwise).
-            applied_mode = await apply_default_mode_to_new_chat(ext)
+            applied_mode = await apply_default_mode_to_new_chat(ext) if slot.is_primary else ""
             mode_note = f" Default mode set to **{applied_mode}**." if applied_mode else ""
             await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
             if not directive.arg and not parsed.images:
@@ -1751,8 +1914,8 @@ async def stream_turn_chunks(
                 f"> [Handoff saved to [{Path(handoff_path).name}]({file_link}); continuing in fresh chat...]\n\n",
                 model_version=model_alias,
             )
-            brief = state.session.pending_handoff_brief
-            state.session.pending_handoff_brief = ""
+            brief = slot_session.pending_handoff_brief
+            slot_session.pending_handoff_brief = ""
             prompt_to_send = f"[Session Handoff Brief]\n{brief}\n\n[User Request]\n{directive.arg}"
             apply_prefix = _should_apply_prefix(None)
         else:
@@ -1778,9 +1941,9 @@ async def stream_turn_chunks(
             context_blocks: List[str] = []
             need_history = bool(
                 parsed.history_text
-                and (state.session.turn_count == 0 or parsed.history_turns > state.session.turn_count * 2 + 1)
+                and (slot_session.turn_count == 0 or parsed.history_turns > slot_session.turn_count * 2 + 1)
             )
-            if parsed.system_text and (state.session.turn_count == 0 or need_history):
+            if parsed.system_text and (slot_session.turn_count == 0 or need_history):
                 context_blocks.append(f"[System Context]\n{parsed.system_text}")
             if need_history:
                 context_blocks.append(f"[Previous Conversation Context]\n{parsed.history_text}")
@@ -1788,9 +1951,9 @@ async def stream_turn_chunks(
                 prompt_to_send = "\n\n".join(context_blocks) + f"\n\n[Current User Request]\n{prompt_to_send}"
 
             # If a previous /handoff queued a brief, prepend it once on the fresh chat
-            if state.session.pending_handoff_brief:
-                brief = state.session.pending_handoff_brief
-                state.session.pending_handoff_brief = ""
+            if slot_session.pending_handoff_brief:
+                brief = slot_session.pending_handoff_brief
+                slot_session.pending_handoff_brief = ""
                 prompt_to_send = f"[Session Handoff Brief]\n{brief}\n\n[User Request]\n{prompt_to_send}"
 
         # Execute the turn on Gemini Web
@@ -1802,6 +1965,7 @@ async def stream_turn_chunks(
             apply_prefix=apply_prefix,
             new_chat=False,
             model_alias=model_alias,
+            slot=slot,
         ):
             if ev["kind"] == "thought":
                 yield build_gemini_chunk(ev["text"], thought=True, model_version=model_alias)
@@ -1909,6 +2073,7 @@ async def openai_chat_completions(request: Request):
     include_usage = bool(isinstance(stream_opts, dict) and stream_opts.get("include_usage"))
 
     gemini_body = openai_chat_to_gemini_body(body)
+    session_key = _extract_request_session_key(request)
     completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created = int(time.time())
 
@@ -1916,7 +2081,7 @@ async def openai_chat_completions(request: Request):
         async def openai_sse_gen() -> AsyncGenerator[str, None]:
             sent_role = False
             last_usage: Optional[Dict[str, int]] = None
-            async for chunk in _iter_with_keepalive(stream_turn_chunks(gemini_body, model_name)):
+            async for chunk in _iter_with_keepalive(stream_turn_chunks(gemini_body, model_name, session_key=session_key)):
                 if chunk is _SSE_KEEPALIVE:
                     yield ": keepalive\n\n"
                     continue
@@ -1972,7 +2137,7 @@ async def openai_chat_completions(request: Request):
     answer_parts: List[str] = []
     thought_parts: List[str] = []
     last_usage: Optional[Dict[str, int]] = None
-    async for chunk in stream_turn_chunks(gemini_body, model_name):
+    async for chunk in stream_turn_chunks(gemini_body, model_name, session_key=session_key):
         if chunk.get("usageMetadata"):
             last_usage = chunk["usageMetadata"]
         cands = chunk.get("candidates") or []
@@ -2028,6 +2193,7 @@ async def handle_gemini_model_action(model_action: str, request: Request):
         raise HTTPException(status_code=404, detail="Unsupported model endpoint.")
     model_name, action = model_action.rsplit(":", 1)
     body = await request.json()
+    session_key = _extract_request_session_key(request)
 
     if action == "countTokens":
         parsed = extract_latest_user_turn(body)
@@ -2037,7 +2203,7 @@ async def handle_gemini_model_action(model_action: str, request: Request):
         alt = (request.query_params.get("alt") or "").lower()
         if alt == "sse":
             async def sse_gen() -> AsyncGenerator[str, None]:
-                async for chunk in _iter_with_keepalive(stream_turn_chunks(body, model_name)):
+                async for chunk in _iter_with_keepalive(stream_turn_chunks(body, model_name, session_key=session_key)):
                     if chunk is _SSE_KEEPALIVE:
                         yield ": keepalive\n\n"
                         continue
@@ -2053,7 +2219,7 @@ async def handle_gemini_model_action(model_action: str, request: Request):
             async def json_arr_gen() -> AsyncGenerator[str, None]:
                 yield "["
                 first = True
-                async for chunk in stream_turn_chunks(body, model_name):
+                async for chunk in stream_turn_chunks(body, model_name, session_key=session_key):
                     if not first:
                         yield ",\n"
                     first = False
@@ -2065,7 +2231,7 @@ async def handle_gemini_model_action(model_action: str, request: Request):
     if action == "generateContent":
         texts: List[str] = []
         last_usage: Optional[Dict[str, int]] = None
-        async for chunk in stream_turn_chunks(body, model_name):
+        async for chunk in stream_turn_chunks(body, model_name, session_key=session_key):
             cands = chunk.get("candidates") or []
             if cands:
                 parts = (cands[0].get("content") or {}).get("parts") or []
@@ -2831,6 +2997,8 @@ async def api_browser_visibility(request: Request) -> JSONResponse:
                 {"op": "visibility", "profile_dir": profile_dir, "action": action},
             )
             if wresp is not None:
+                if wresp.get("ok"):
+                    state.browser_windows_visible = not bool(wresp.get("hidden"))
                 return JSONResponse({
                     "ok": bool(wresp.get("ok")),
                     "windows": int(wresp.get("windows") or 0),
@@ -3095,24 +3263,81 @@ async def api_wsl_win_op(request: Request) -> JSONResponse:
     return JSONResponse(resp)
 
 
-@app.post("/api/turn/stop")
-async def api_stop_turn() -> JSONResponse:
-    """Force-abort the active Gemini Web generation (clicks Stop button + unblocks active turn)."""
+@app.get("/api/slots")
+async def api_list_slots(request: Request) -> JSONResponse:
+    verify_api_auth(request)
+    state.slot_pool.sync_primary_refs(state.turn_lock, state.session)
+    return JSONResponse({"ok": True, **state.slot_pool.snapshot()})
+
+
+@app.post("/api/slots/{slot_id}/close")
+async def api_close_slot(slot_id: str, request: Request) -> JSONResponse:
+    verify_api_auth(request)
+    slot = state.slot_pool.get_slot(slot_id)
+    if slot is None:
+        return JSONResponse({"ok": False, "error": f"Unknown slot: {slot_id}"}, status_code=404)
+    if slot.is_primary:
+        return JSONResponse({"ok": False, "error": "Cannot close primary slot_0."}, status_code=400)
+    if slot.busy:
+        return JSONResponse({"ok": False, "error": f"Slot {slot_id} is currently busy."}, status_code=409)
     ext = state.get_active_extension()
-    # Immediately wake any waiting turn queue with TURN_ERROR so turn_lock releases cleanly
-    for tid, q in list(state.active_turn_queues.items()):
+    if ext is not None and (slot.window_id or slot.tab_id):
         try:
-            await q.put({"type": "TURN_ERROR", "turnId": tid, "code": "interrupted", "error": "Interrupted by user"})
+            await state.send_ext_request(
+                ext,
+                {
+                    "type": "CLOSE_SLOT_WINDOW",
+                    "slotId": slot.slot_id,
+                    "windowId": slot.window_id,
+                    "tabId": slot.tab_id,
+                },
+                timeout_s=10.0,
+            )
         except Exception:
             pass
+    state.slot_pool.release_secondary_slot(slot_id)
+    await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+    return JSONResponse({"ok": True, "closed": slot_id, "slots": state.slot_pool.snapshot()})
+
+
+@app.post("/api/turn/stop")
+async def api_stop_turn(request: Request) -> JSONResponse:
+    """Force-abort an active Gemini Web generation (optionally scoped to a specific slot/session)."""
+    ext = state.get_active_extension()
+    body = await _read_optional_json(request)
+    req_slot_id = str(body.get("slot_id") or "").strip()
+    req_session = normalize_session_key(body.get("session_key") or _extract_request_session_key(request))
+    target_slot: Optional[SlotState] = None
+    if req_slot_id:
+        target_slot = state.slot_pool.get_slot(req_slot_id)
+    elif req_session:
+        target_slot = state.slot_pool.find_by_session_key(req_session)
+
+    if target_slot is not None:
+        target_tid = (target_slot.active_turn or {}).get("turn_id")
+        if target_tid and target_tid in state.active_turn_queues:
+            with suppress(Exception):
+                await state.active_turn_queues[target_tid].put(
+                    {"type": "TURN_ERROR", "turnId": target_tid, "code": "interrupted", "error": "Interrupted by user"}
+                )
+    else:
+        # Backward-compatible default: wake waiting queues
+        for tid, q in list(state.active_turn_queues.items()):
+            with suppress(Exception):
+                await q.put({"type": "TURN_ERROR", "turnId": tid, "code": "interrupted", "error": "Interrupted by user"})
+
     clicked = False
     if ext is not None:
         try:
-            resp = await state.send_ext_request(ext, {"type": "STOP_TURN"}, timeout_s=5.0)
+            stop_payload: Dict[str, Any] = {"type": "STOP_TURN"}
+            if target_slot is not None and not target_slot.is_primary and target_slot.tab_id:
+                stop_payload["tabId"] = target_slot.tab_id
+                stop_payload["slotId"] = target_slot.slot_id
+            resp = await state.send_ext_request(ext, stop_payload, timeout_s=5.0)
             clicked = bool(resp.get("clickedStop"))
         except Exception:
             pass
-    return JSONResponse({"ok": True, "clicked_stop": clicked})
+    return JSONResponse({"ok": True, "clicked_stop": clicked, "slot_id": target_slot.slot_id if target_slot else "all"})
 
 
 @app.post("/api/debug/dom")

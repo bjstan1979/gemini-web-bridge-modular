@@ -1,0 +1,253 @@
+"""Unit and integration tests for the on-demand independent window SlotPool."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from dataclasses import dataclass
+
+from bridge.slot_pool import SlotPool, normalize_session_key
+
+
+@dataclass
+class _FakeSession:
+    turn_count: int = 0
+
+
+def test_normalize_session_key_maps_default_aliases_to_empty() -> None:
+    assert normalize_session_key(None) == ""
+    assert normalize_session_key("") == ""
+    assert normalize_session_key("default") == ""
+    assert normalize_session_key("slot_0") == ""
+    assert normalize_session_key("agent-a") == "agent-a"
+    assert normalize_session_key("  research / 1  ") == "research-/-1"
+
+
+def test_slot_pool_isolates_named_sessions_from_primary_slot() -> None:
+    pool = SlotPool(
+        primary_lock=asyncio.Lock(),
+        primary_session=_FakeSession(turn_count=2),
+        session_factory=_FakeSession,
+        max_slots=3,
+    )
+
+    # Named session never hijacks interactive primary slot_0
+    r_a = pool.reserve("agent-a")
+    assert r_a.slot is not None
+    assert r_a.slot.slot_id == "slot_1"
+    assert r_a.needs_window is True
+    assert r_a.needs_new_chat is False
+
+    # Second concurrent named session allocates slot_2
+    r_b = pool.reserve("agent-b")
+    assert r_b.slot is not None
+    assert r_b.slot.slot_id == "slot_2"
+    assert r_b.needs_window is True
+
+    # Default interactive caller still gets slot_0 cleanly
+    r_def = pool.reserve(None)
+    assert r_def.slot is pool.primary
+    assert r_def.needs_window is False
+
+
+def test_slot_pool_sticky_routing_and_lru_eviction_with_new_chat() -> None:
+    async def _run() -> None:
+        pool = SlotPool(
+            primary_lock=asyncio.Lock(),
+            primary_session=_FakeSession(),
+            session_factory=_FakeSession,
+            max_slots=3,
+        )
+        r1 = pool.reserve("agent-a")
+        assert r1.slot is not None
+        r1.slot.tab_id = 101
+        r1.slot.window_id = 11
+        r1.slot.last_used_at = 100.0
+
+        r2 = pool.reserve("agent-b")
+        assert r2.slot is not None
+        r2.slot.tab_id = 102
+        r2.slot.window_id = 12
+        r2.slot.last_used_at = 200.0
+
+        # Repeat request for agent-a sticks to slot_1 without recreating window
+        r1_again = pool.reserve("agent-a")
+        assert r1_again.slot is r1.slot
+        assert r1_again.needs_window is False
+        assert r1_again.needs_new_chat is False
+
+        # While agent-a holds lock, duplicate request for agent-a reports busy
+        async with r1.slot.lock:
+            r1_busy = pool.reserve("agent-a")
+            assert r1_busy.slot is None
+            assert r1_busy.busy_reason == "session_busy:agent-a"
+
+            # Meanwhile agent-c evicts idle slot_2 (agent-b) and forces needs_new_chat=True
+            r3 = pool.reserve("agent-c")
+            assert r3.slot is r2.slot
+            assert r3.slot.session_key == "agent-c"
+            assert r3.needs_new_chat is True
+
+            # When both secondary slots are busy, agent-d sees pool_exhausted
+            async with r3.slot.lock:
+                r4 = pool.reserve("agent-d")
+                assert r4.slot is None
+                assert r4.busy_reason == "pool_exhausted:3"
+
+    asyncio.run(_run())
+
+
+def test_slot_pool_reclaims_only_idle_secondary_slots() -> None:
+    async def _run() -> None:
+        pool = SlotPool(
+            primary_lock=asyncio.Lock(),
+            primary_session=_FakeSession(),
+            session_factory=_FakeSession,
+            max_slots=3,
+            idle_ttl_s=120.0,
+        )
+        r1 = pool.reserve("agent-old")
+        assert r1.slot is not None
+        r1.slot.last_used_at = 1000.0
+
+        r2 = pool.reserve("agent-fresh")
+        assert r2.slot is not None
+        r2.slot.last_used_at = 1200.0
+
+        # Primary slot_0 is never reclaimed even if old
+        pool.primary.last_used_at = 1.0
+
+        idle = pool.find_idle_secondary_slots(now=1250.0)
+        assert [s.slot_id for s in idle] == ["slot_1"]
+
+        # Busy slot is never reclaimed even if old
+        async with r1.slot.lock:
+            assert pool.find_idle_secondary_slots(now=2000.0) == [r2.slot]
+
+        removed = pool.release_secondary_slot("slot_1")
+        assert removed is r1.slot
+        assert pool.get_slot("slot_1") is None
+        assert pool.release_secondary_slot("slot_0") is None
+
+    asyncio.run(_run())
+
+
+def test_server_runs_two_named_headless_sessions_in_parallel(monkeypatch) -> None:
+    """Two concurrent X-Bridge-Session callers must execute in parallel on separate slots."""
+    import json
+    import bridge.server as srv
+
+    sent_ws_cmds: list[dict] = []
+
+    class DummyWS:
+        async def send_text(self, raw: str) -> None:
+            msg = json.loads(raw)
+            sent_ws_cmds.append(msg)
+            mtype = msg.get("type")
+            if mtype == "ENSURE_SLOT_WINDOW":
+                req_id = msg["requestId"]
+                slot_id = msg["slotId"]
+                idx = int(slot_id.split("_")[1])
+                fut = srv.state.pending_requests.get(req_id)
+                if fut and not fut.done():
+                    fut.set_result(
+                        {
+                            "type": "SLOT_WINDOW_READY",
+                            "requestId": req_id,
+                            "ok": True,
+                            "slotId": slot_id,
+                            "windowId": 500 + idx,
+                            "tabId": 900 + idx,
+                            "created": True,
+                            "url": "https://gemini.google.com/app",
+                        }
+                    )
+            elif mtype == "SEND_PROMPT":
+                turn_id = msg["turnId"]
+                prompt_text = msg["text"]
+                tab_id = msg.get("tabId")
+
+                async def _finish_soon() -> None:
+                    await asyncio.sleep(0.08)
+                    q = srv.state.active_turn_queues.get(turn_id)
+                    if q is not None:
+                        await q.put(
+                            {
+                                "type": "TURN_DONE",
+                                "turnId": turn_id,
+                                "finalText": f"reply({prompt_text},tab={tab_id})",
+                                "conversationId": f"conv_{tab_id}",
+                                "conversationTitle": f"Chat {tab_id}",
+                            }
+                        )
+
+                asyncio.create_task(_finish_soon())
+
+    async def _run() -> tuple[str, str]:
+        ext = srv.ExtensionConnection(
+            ws=DummyWS(),
+            client_id="ext_pool_test",
+            profile_id="default",
+            url="https://gemini.google.com/app/main_conv",
+            conversation_id="main_conv",
+            conversation_title="Main Interactive Chat",
+            is_new_chat=False,
+        )
+        monkeypatch.setattr(srv.state, "extensions", {"ext_pool_test": ext})
+        monkeypatch.setattr(srv.state, "turn_lock", asyncio.Lock())
+        monkeypatch.setattr(srv.state, "session", srv.SessionMetrics(turn_count=5))
+        monkeypatch.setattr(
+            srv.state,
+            "slot_pool",
+            SlotPool(
+                primary_lock=srv.state.turn_lock,
+                primary_session=srv.state.session,
+                session_factory=srv.SessionMetrics,
+                max_slots=3,
+            ),
+        )
+
+        async def _consume(session_key: str, prompt: str) -> str:
+            parts: list[str] = []
+            async for chunk in srv.stream_turn_chunks(
+                {"contents": [{"role": "user", "parts": [{"text": prompt}]}]},
+                "gemini-web",
+                session_key=session_key,
+            ):
+                for p in ((chunk.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []:
+                    if isinstance(p, dict) and p.get("text") and not p.get("thought"):
+                        parts.append(str(p["text"]))
+            return "".join(parts)
+
+        # Hold primary turn_lock to prove interactive CLI being busy does NOT block headless slots!
+        async with srv.state.turn_lock:
+            t0 = time.monotonic()
+            out_a, out_b = await asyncio.gather(
+                _consume("agent-a", "task-A"),
+                _consume("agent-b", "task-B"),
+            )
+            elapsed = time.monotonic() - t0
+
+        assert elapsed < 0.35, "both named sessions must run concurrently"
+        # Primary interactive conversation metadata & turn count must remain completely untouched!
+        assert ext.conversation_id == "main_conv"
+        assert srv.state.session.turn_count == 5
+        snap = srv.state.slot_pool.snapshot()
+        assert snap["active_count"] == 3
+        return out_a, out_b
+
+    out_a, out_b = asyncio.run(_run())
+    assert out_a == "reply(task-A,tab=901)"
+    assert out_b == "reply(task-B,tab=902)"
+
+
+def test_sdk_client_propagates_session_header() -> None:
+    from bridge.sdk import GeminiBridgeClient
+
+    cli = GeminiBridgeClient(base_url="http://127.0.0.1:18765", token="tok", session_id="agent-alpha")
+    try:
+        headers = cli._default_headers()
+        assert headers["x-goog-api-key"] == "tok"
+        assert headers["X-Bridge-Session"] == "agent-alpha"
+    finally:
+        cli.close()
