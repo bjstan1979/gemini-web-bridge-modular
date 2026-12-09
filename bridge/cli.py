@@ -597,6 +597,7 @@ def stream_plain(
     prompt: str,
     *,
     json_output: bool = False,
+    timeout_s: Optional[float] = None,
 ) -> int:
     """Plain stdout streaming (or structured --json) for non-interactive -p mode."""
     prog_cmd = _parse_progress_cli_command(prompt)
@@ -627,9 +628,23 @@ def stream_plain(
     expanded = expand_prompt_mentions(prompt, Path.cwd())
     url = f"{base_url}/v1beta/models/gemini-web:streamGenerateContent?alt=sse"
     headers = {"x-goog-api-key": token, "Content-Type": "application/json"}
+    eff_timeout: Optional[float] = float(timeout_s) if (timeout_s is not None and float(timeout_s) > 0) else None
+    if eff_timeout is not None:
+        headers["X-Bridge-Timeout"] = f"{eff_timeout:g}"
     payload = {"contents": [{"role": "user", "parts": [{"text": expanded.prompt}]}]}
     answer_chunks: list[str] = []
     thought_chunks: list[str] = []
+    wall_deadline: Optional[float] = (time.monotonic() + eff_timeout) if eff_timeout is not None else None
+    req_timeout: Any = (
+        httpx.Timeout(
+            connect=min(10.0, max(1.0, eff_timeout)),
+            read=min(25.0, max(0.05, eff_timeout)),
+            write=min(30.0, max(5.0, eff_timeout)),
+            pool=10.0,
+        )
+        if eff_timeout is not None
+        else None
+    )
     transient_errors = (
         httpx.ConnectError,
         httpx.RemoteProtocolError,
@@ -638,11 +653,36 @@ def stream_plain(
         httpx.ConnectTimeout,
     )
     retry_delays = (0.6, 1.5)
+
+    def _emit_timeout(err_msg: str) -> int:
+        # Best-effort stop scoped to this client's X-Bridge-Session so the slot is released cleanly.
+        try:
+            client.post(f"{base_url}/api/turn/stop", timeout=3.0)
+        except Exception:
+            pass
+        if json_output:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "timeout": True,
+                        "timeout_s": eff_timeout,
+                        "error": err_msg,
+                        "answer": "".join(answer_chunks),
+                        "thoughts": "".join(thought_chunks),
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(f"\nRequest timed out: {err_msg}", file=sys.stderr)
+        return 124
+
     try:
         for attempt in range(len(retry_delays) + 1):
             headers_received = False
             try:
-                with client.stream("POST", url, headers=headers, json=payload, timeout=None) as resp:
+                with client.stream("POST", url, headers=headers, json=payload, timeout=req_timeout) as resp:
                     headers_received = True
                     if resp.status_code != 200:
                         err_txt = resp.read().decode("utf-8", errors="replace")
@@ -652,6 +692,8 @@ def stream_plain(
                             print(f"HTTP {resp.status_code}: {err_txt}", file=sys.stderr)
                         return 1
                     for line in resp.iter_lines():
+                        if wall_deadline is not None and time.monotonic() >= wall_deadline:
+                            raise TimeoutError(f"Request timed out after {eff_timeout:g}s")
                         if not line or not line.startswith("data: "):
                             continue
                         try:
@@ -671,19 +713,46 @@ def stream_plain(
                                         sys.stdout.write(txt)
                                         sys.stdout.flush()
                 break
-            except transient_errors:
+            except (httpx.ReadTimeout, httpx.PoolTimeout, TimeoutError) as exc:
+                return _emit_timeout(f"Request timed out after {eff_timeout:g}s" if eff_timeout is not None else str(exc))
+            except transient_errors as exc:
+                if wall_deadline is not None and time.monotonic() >= wall_deadline:
+                    return _emit_timeout(f"Request timed out after {eff_timeout:g}s")
                 # Only retry before the server accepts the request; retrying after HTTP 200 could duplicate a turn.
                 if not headers_received and not answer_chunks and not thought_chunks and attempt < len(retry_delays):
                     time.sleep(retry_delays[attempt])
                     continue
+                if isinstance(exc, httpx.ConnectTimeout):
+                    return _emit_timeout(f"Connection timed out after {eff_timeout:g}s" if eff_timeout is not None else str(exc))
                 raise
+        full_answer = "".join(answer_chunks)
+        full_thoughts = "".join(thought_chunks)
+        if "**Gemini Web Error (`timeout`):**" in full_answer:
+            err_line = full_answer.split("**Gemini Web Error (`timeout`):**", 1)[-1].strip()
+            if json_output:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "timeout": True,
+                            "timeout_s": eff_timeout,
+                            "error": err_line or "Gemini Web turn timed out",
+                            "answer": full_answer,
+                            "thoughts": full_thoughts,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                print()
+            return 124
         if json_output:
             print(
                 json.dumps(
                     {
                         "ok": True,
-                        "answer": "".join(answer_chunks),
-                        "thoughts": "".join(thought_chunks),
+                        "answer": full_answer,
+                        "thoughts": full_thoughts,
                     },
                     ensure_ascii=False,
                 )
@@ -3522,12 +3591,32 @@ def main() -> int:
         help="Bind this CLI/headless call to an isolated concurrent session slot (e.g. --session agent-a; or GWB_SESSION)",
     )
     parser.add_argument(
+        "--timeout",
+        dest="timeout_s",
+        type=float,
+        default=None,
+        help="Per-call timeout in seconds for headless -p mode (also forwarded via X-Bridge-Timeout; or GWB_TIMEOUT)",
+    )
+    parser.add_argument(
         "--fresh",
         dest="fresh_workspace",
         action="store_true",
         help="Start interactive CLI with a clean window instead of restoring the previous saved session state",
     )
     args = parser.parse_args()
+
+    timeout_s: Optional[float] = args.timeout_s
+    if timeout_s is None:
+        env_timeout = (os.environ.get("GWB_TIMEOUT") or "").strip()
+        if env_timeout:
+            try:
+                timeout_s = float(env_timeout)
+            except ValueError:
+                print(f"Invalid GWB_TIMEOUT value: {env_timeout!r}", file=sys.stderr)
+                return 2
+    if timeout_s is not None and (timeout_s <= 0 or timeout_s != timeout_s):
+        print(f"--timeout must be a positive number of seconds (got {timeout_s!r})", file=sys.stderr)
+        return 2
 
     base_url, token = load_connection()
     if not token:
@@ -3553,7 +3642,14 @@ def main() -> int:
         non_interactive_prompt = _resolve_non_interactive_prompt(args.prompt, stdin_is_tty, stdin_text)
 
         if non_interactive_prompt is not None:
-            return stream_plain(client, base_url, token, non_interactive_prompt, json_output=args.json_output)
+            return stream_plain(
+                client,
+                base_url,
+                token,
+                non_interactive_prompt,
+                json_output=args.json_output,
+                timeout_s=timeout_s,
+            )
         return run_tui(client, base_url, token, session_key=session_key, fresh=args.fresh_workspace)
 
 

@@ -6,6 +6,7 @@
 #   ask-gemini-web.sh --raw "question"        # pass /raw prefix (skip MCP connectors)
 #   ask-gemini-web.sh --web "search query"    # pass /web prefix (native Google Search)
 #   ask-gemini-web.sh --session agent-a "question"  # run in an isolated concurrent Chrome window slot
+#   ask-gemini-web.sh --timeout 180 "question"      # custom per-call timeout in seconds (exit 124 on timeout)
 #   ask-gemini-web.sh --progress [target] [--full]  # inspect live conversation progress (active tab or target)
 #   ask-gemini-web.sh --session agent-a --progress  # inspect live progress for a named concurrent session
 set -euo pipefail
@@ -39,6 +40,7 @@ mode="ask"
 prefix=""
 full_flag=""
 session_id=""
+timeout_s=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --raw)
@@ -59,6 +61,18 @@ while [[ $# -gt 0 ]]; do
       ;;
     --session=*)
       session_id="${1#--session=}"
+      shift
+      ;;
+    --timeout)
+      if [[ $# -lt 2 ]]; then
+        echo "ERROR: --timeout requires seconds." >&2
+        exit 2
+      fi
+      timeout_s="$2"
+      shift 2
+      ;;
+    --timeout=*)
+      timeout_s="${1#--timeout=}"
       shift
       ;;
     --progress|--live)
@@ -129,7 +143,7 @@ if [[ "$mode" == "progress" ]]; then
 fi
 
 if [[ $# -lt 1 ]]; then
-  echo "Usage: $0 [--session <id>] [--raw|--web] <question> | [--session <id>] --progress [target] [--full]" >&2
+  echo "Usage: $0 [--session <id>] [--timeout <sec>] [--raw|--web] <question> | [--session <id>] --progress [target] [--full]" >&2
   exit 2
 fi
 
@@ -142,6 +156,9 @@ fi
 cmd=("$PY" "$ROOT/bridge/cli.py")
 if [[ -n "$session_id" ]]; then
   cmd+=(--session "$session_id")
+fi
+if [[ -n "$timeout_s" ]]; then
+  cmd+=(--timeout "$timeout_s")
 fi
 cmd+=(-p "$question" --json)
 "${cmd[@]}"

@@ -861,7 +861,7 @@ def test_wsl_launcher_includes_disable_native_win_occlusion_flag(tmp_path: Path,
 
 
 def test_ask_gemini_web_sh_supports_session_flag() -> None:
-    """scripts/wsl/ask-gemini-web.sh must have valid bash syntax and parse --session."""
+    """scripts/wsl/ask-gemini-web.sh must have valid bash syntax and parse --session & --timeout."""
     script = Path(__file__).resolve().parents[1] / "scripts" / "wsl" / "ask-gemini-web.sh"
     res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
@@ -869,3 +869,6 @@ def test_ask_gemini_web_sh_supports_session_flag() -> None:
     assert "--session)" in content
     assert "--session=*)" in content
     assert 'cmd+=(--session "$session_id")' in content
+    assert "--timeout)" in content
+    assert "--timeout=*)" in content
+    assert 'cmd+=(--timeout "$timeout_s")' in content

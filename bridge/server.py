@@ -1114,6 +1114,24 @@ def _extract_request_session_key(request: Request) -> str:
     return normalize_session_key(raw)
 
 
+def _extract_request_timeout_s(request: Request) -> Optional[float]:
+    """Parse optional per-request timeout in seconds from X-Bridge-Timeout header or ?timeout=."""
+    raw = (
+        request.headers.get("x-bridge-timeout")
+        or request.query_params.get("timeout")
+        or ""
+    ).strip()
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+    except ValueError:
+        return None
+    if val <= 0 or not (val == val):  # reject <=0 and NaN
+        return None
+    return max(5.0, min(7200.0, val))
+
+
 async def execute_web_turn(
     ext: ExtensionConnection,
     prompt_text: str,
@@ -1124,6 +1142,7 @@ async def execute_web_turn(
     model_alias: str = "gemini-web",
     count_in_session: bool = True,
     slot: Optional[SlotState] = None,
+    turn_timeout_s: Optional[float] = None,
 ) -> AsyncGenerator[Dict[str, Any], None]:
     """Send a prompt to Gemini Web via extension WS and yield typed events."""
     active_slot = slot or state.slot_pool.primary
@@ -1135,10 +1154,13 @@ async def execute_web_turn(
     mcp = state.resolve_prefix_settings()
     stream_cfg = state.config.get("stream") or {}
     media_cfg = state.config.get("media") or {}
-    # 3600s: long review/repo-wide turns legitimately exceed 10 minutes.
-    # A shorter cap aborts the CLI wait while Gemini keeps working, which looks
-    # like a failure and strands the finished answer. Keep this generous.
-    timeout_s = float(stream_cfg.get("turn_timeout_s") or 3600)
+    # 3600s default: long review/repo-wide turns legitimately exceed 10 minutes.
+    # Callers (e.g. headless subagents via --timeout / X-Bridge-Timeout) may supply
+    # a per-request turn_timeout_s tailored to the specific task type.
+    if turn_timeout_s is not None and turn_timeout_s > 0:
+        timeout_s = max(5.0, min(7200.0, float(turn_timeout_s)))
+    else:
+        timeout_s = float(stream_cfg.get("turn_timeout_s") or 3600)
 
     payload: Dict[str, Any] = {
         "type": "SEND_PROMPT",
@@ -1147,7 +1169,7 @@ async def execute_web_turn(
         "images": images,
         "newChat": new_chat,
         "settleMs": max(800, int(stream_cfg.get("settle_ms") or 1000)),
-        "turnTimeoutS": int(timeout_s),
+        "turnTimeoutS": max(5, int(round(timeout_s))),
         "minCapturePx": int(media_cfg.get("min_capture_px") or 128),
         "autoDownloadFiles": bool(media_cfg.get("auto_download_files", True)),
         "preferredMode": str(state.config.get("gemini_mode") or "task").lower(),
@@ -1215,7 +1237,8 @@ async def execute_web_turn(
 
     try:
         await ext.ws.send_text(json.dumps(payload, ensure_ascii=False))
-        deadline = time.monotonic() + timeout_s + 15.0
+        grace_s = 5.0 if (turn_timeout_s is not None and turn_timeout_s > 0) else 15.0
+        deadline = time.monotonic() + timeout_s + grace_s
         ws_reconnect_grace_s = max(0.0, float(stream_cfg.get("ws_reconnect_grace_s", 30.0)))
         expected_profile = ext.profile_id
         disconnected_since: Optional[float] = None
@@ -1224,8 +1247,14 @@ async def execute_web_turn(
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                state.session.last_failed_prompt = prompt_text
-                err_txt = f"Bridge timed out after {int(timeout_s)}s."
+                slot_session.last_failed_prompt = prompt_text
+                err_txt = f"Bridge timed out after {int(round(timeout_s))}s."
+                cancel_msg: Dict[str, Any] = {"type": "CANCEL_TURN", "turnId": turn_id}
+                if not active_slot.is_primary and active_slot.tab_id:
+                    cancel_msg["tabId"] = active_slot.tab_id
+                    cancel_msg["slotId"] = active_slot.slot_id
+                with suppress(Exception):
+                    await ext.ws.send_text(json.dumps(cancel_msg, ensure_ascii=False))
                 _record_terminal("timeout", error=err_txt)
                 yield {"kind": "error", "code": "timeout", "error": err_txt}
                 return
@@ -1571,6 +1600,7 @@ async def stream_turn_chunks(
     model_alias: str,
     *,
     session_key: Optional[str] = None,
+    turn_timeout_s: Optional[float] = None,
 ) -> AsyncGenerator[Dict[str, Any], None]:
     """Core turn processor yielding Gemini GenerateContentResponse chunks."""
     state.slot_pool.sync_primary_refs(state.turn_lock, state.session)
@@ -2148,6 +2178,7 @@ async def stream_turn_chunks(
             new_chat=False,
             model_alias=model_alias,
             slot=slot,
+            turn_timeout_s=turn_timeout_s,
         ):
             if ev["kind"] == "thought":
                 yield build_gemini_chunk(ev["text"], thought=True, model_version=model_alias)
@@ -2256,6 +2287,7 @@ async def openai_chat_completions(request: Request):
 
     gemini_body = openai_chat_to_gemini_body(body)
     session_key = _extract_request_session_key(request)
+    turn_timeout_s = _extract_request_timeout_s(request)
     completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created = int(time.time())
 
@@ -2263,7 +2295,9 @@ async def openai_chat_completions(request: Request):
         async def openai_sse_gen() -> AsyncGenerator[str, None]:
             sent_role = False
             last_usage: Optional[Dict[str, int]] = None
-            async for chunk in _iter_with_keepalive(stream_turn_chunks(gemini_body, model_name, session_key=session_key)):
+            async for chunk in _iter_with_keepalive(
+                stream_turn_chunks(gemini_body, model_name, session_key=session_key, turn_timeout_s=turn_timeout_s)
+            ):
                 if chunk is _SSE_KEEPALIVE:
                     yield ": keepalive\n\n"
                     continue
@@ -2319,7 +2353,7 @@ async def openai_chat_completions(request: Request):
     answer_parts: List[str] = []
     thought_parts: List[str] = []
     last_usage: Optional[Dict[str, int]] = None
-    async for chunk in stream_turn_chunks(gemini_body, model_name, session_key=session_key):
+    async for chunk in stream_turn_chunks(gemini_body, model_name, session_key=session_key, turn_timeout_s=turn_timeout_s):
         if chunk.get("usageMetadata"):
             last_usage = chunk["usageMetadata"]
         cands = chunk.get("candidates") or []
@@ -2376,6 +2410,7 @@ async def handle_gemini_model_action(model_action: str, request: Request):
     model_name, action = model_action.rsplit(":", 1)
     body = await request.json()
     session_key = _extract_request_session_key(request)
+    turn_timeout_s = _extract_request_timeout_s(request)
 
     if action == "countTokens":
         parsed = extract_latest_user_turn(body)
@@ -2385,7 +2420,9 @@ async def handle_gemini_model_action(model_action: str, request: Request):
         alt = (request.query_params.get("alt") or "").lower()
         if alt == "sse":
             async def sse_gen() -> AsyncGenerator[str, None]:
-                async for chunk in _iter_with_keepalive(stream_turn_chunks(body, model_name, session_key=session_key)):
+                async for chunk in _iter_with_keepalive(
+                    stream_turn_chunks(body, model_name, session_key=session_key, turn_timeout_s=turn_timeout_s)
+                ):
                     if chunk is _SSE_KEEPALIVE:
                         yield ": keepalive\n\n"
                         continue
@@ -2401,7 +2438,7 @@ async def handle_gemini_model_action(model_action: str, request: Request):
             async def json_arr_gen() -> AsyncGenerator[str, None]:
                 yield "["
                 first = True
-                async for chunk in stream_turn_chunks(body, model_name, session_key=session_key):
+                async for chunk in stream_turn_chunks(body, model_name, session_key=session_key, turn_timeout_s=turn_timeout_s):
                     if not first:
                         yield ",\n"
                     first = False
@@ -2413,7 +2450,7 @@ async def handle_gemini_model_action(model_action: str, request: Request):
     if action == "generateContent":
         texts: List[str] = []
         last_usage: Optional[Dict[str, int]] = None
-        async for chunk in stream_turn_chunks(body, model_name, session_key=session_key):
+        async for chunk in stream_turn_chunks(body, model_name, session_key=session_key, turn_timeout_s=turn_timeout_s):
             cands = chunk.get("candidates") or []
             if cands:
                 parts = (cands[0].get("content") or {}).get("parts") or []

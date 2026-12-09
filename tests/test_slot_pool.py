@@ -472,3 +472,145 @@ def test_api_progress_routes_by_session_header(monkeypatch: pytest.MonkeyPatch) 
         assert d2["source"] == "unbound_session"
         assert d2["phase"] == "idle"
         assert len(sent_payloads) == 1  # did NOT call extension for slot_0!
+
+
+def test_per_request_timeout_header_propagates_to_send_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """X-Bridge-Timeout overrides default turn_timeout_s and forwards turnTimeoutS to extension SEND_PROMPT."""
+    import threading
+    import time
+    from fastapi.testclient import TestClient
+    from bridge import server as srv
+
+    token = "test-timeout-token"
+    monkeypatch.setattr(srv.state, "token", token)
+    monkeypatch.setattr(srv.state, "extensions", {})
+    monkeypatch.setattr(
+        srv.state,
+        "slot_pool",
+        SlotPool(
+            primary_lock=srv.state.turn_lock,
+            primary_session=srv.state.session,
+            session_factory=srv.SessionMetrics,
+            max_slots=3,
+        ),
+    )
+
+    seen_send_prompts: List[Dict[str, Any]] = []
+    connected = threading.Event()
+    done = threading.Event()
+
+    with TestClient(srv.app) as client:
+        def _mock_ext() -> None:
+            with client.websocket_connect(f"/ws/extension?token={token}&profileId=default") as ws:
+                ws.send_json(
+                    {
+                        "type": "HELLO",
+                        "clientId": "ext_to_test",
+                        "profileId": "default",
+                        "version": srv.MIN_EXTENSION_VERSION,
+                        "editorReady": True,
+                        "url": "https://gemini.google.com/app",
+                    }
+                )
+                connected.set()
+                while not done.is_set():
+                    msg = ws.receive_json()
+                    mtype = msg.get("type")
+                    if mtype == "ENSURE_SLOT_WINDOW":
+                        ws.send_json(
+                            {
+                                "type": "SLOT_WINDOW_READY",
+                                "requestId": msg.get("requestId"),
+                                "ok": True,
+                                "slotId": msg.get("slotId"),
+                                "tabId": 301,
+                                "windowId": 61,
+                                "url": "https://gemini.google.com/app",
+                            }
+                        )
+                    elif mtype == "SEND_PROMPT":
+                        seen_send_prompts.append(msg)
+                        ws.send_json(
+                            {
+                                "type": "TURN_DONE",
+                                "turnId": msg.get("turnId"),
+                                "finalText": "timeout-ok",
+                            }
+                        )
+                        break
+
+        t = threading.Thread(target=_mock_ext, daemon=True)
+        t.start()
+        assert connected.wait(timeout=3.0)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and srv.state.get_active_extension() is None:
+            time.sleep(0.02)
+        assert srv.state.get_active_extension() is not None
+
+        resp = client.post(
+            "/v1beta/models/gemini-web:streamGenerateContent?alt=sse",
+            headers={
+                "x-goog-api-key": token,
+                "X-Bridge-Session": "quick-agent",
+                "X-Bridge-Timeout": "45",
+            },
+            json={"contents": [{"role": "user", "parts": [{"text": "quick check"}]}]},
+            timeout=10.0,
+        )
+        assert resp.status_code == 200
+        assert "timeout-ok" in resp.text
+
+        done.set()
+        t.join(timeout=3.0)
+
+    assert len(seen_send_prompts) == 1
+    assert seen_send_prompts[0].get("turnTimeoutS") == 45
+
+
+def test_cli_stream_plain_timeout_stops_session_and_exits_124(capsys: pytest.CaptureFixture[str]) -> None:
+    """Headless stream_plain with timeout_s stops the session slot, emits structured timeout JSON, and exits 124."""
+    import json
+    import httpx
+    from bridge import cli as cli_mod
+
+    stop_calls: List[str] = []
+    seen_headers: Dict[str, str] = {}
+
+    class _HangingResp:
+        status_code = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def iter_lines(self):
+            yield 'data: {"candidates":[{"content":{"parts":[{"text":"partial "}]}}]}'
+            raise httpx.ReadTimeout("timed out")
+
+    class _FakeClient:
+        def stream(self, method, url, *, headers=None, json=None, timeout=None):
+            seen_headers.update(headers or {})
+            return _HangingResp()
+
+        def post(self, url, *, timeout=None):
+            stop_calls.append(url)
+            return None
+
+    rc = cli_mod.stream_plain(
+        _FakeClient(),  # type: ignore[arg-type]
+        "http://127.0.0.1:18765",
+        "tok",
+        "slow task",
+        json_output=True,
+        timeout_s=12.0,
+    )
+    assert rc == 124
+    assert seen_headers.get("X-Bridge-Timeout") == "12"
+    assert stop_calls == ["http://127.0.0.1:18765/api/turn/stop"]
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out["ok"] is False
+    assert out["timeout"] is True
+    assert out["timeout_s"] == 12.0
+    assert out["answer"] == "partial "

@@ -101,6 +101,8 @@ class GeminiBridgeClient:
             headers["x-goog-api-key"] = self.token
         if self.session_id:
             headers["X-Bridge-Session"] = self.session_id
+        if self.timeout and self.timeout > 0:
+            headers["X-Bridge-Timeout"] = str(int(round(self.timeout)))
         return headers
 
     def close(self) -> None:
