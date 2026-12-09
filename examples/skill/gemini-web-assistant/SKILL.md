@@ -1,11 +1,17 @@
 ---
 name: gemini-web-assistant
-description: Delegate advisory queries, Google web research, second-opinion code reviews, log analysis, or image inspection to a locally running Gemini Web Bridge CLI instance (127.0.0.1:18765) at zero API cost. Use when the user asks to consult Gemini Web, get a second opinion, run a quick Google Search via Gemini Web, or offload a long-context read-only analysis. If the local bridge is offline, you may auto-start the headless off-screen engine using the existing logged-in browser profile (never automate Google sign-in).
+description: Delegate complex coding/execution tasks (via Gemini Agent's networked cloud computer with auto-downloaded ZIP/file deliverables), Google web research, advisory/code reviews, log/archive analysis, or image inspection to a locally running Gemini Web Bridge CLI instance (127.0.0.1:18765) at zero API cost. Use when the user asks to offload coding/prototyping/packaging work to Gemini Agent, consult Gemini Web, get a second opinion, run a quick Google Search via Gemini Web, or offload long-context analysis. If the local bridge is offline, you may auto-start the headless off-screen engine using the existing logged-in browser profile (never automate Google sign-in).
 ---
 
-# Gemini Web Assistant (Local Second-Brain Skill)
+# Gemini Web Assistant (Local Second-Brain & Cloud Coding Agent Skill)
 
-Use a locally running **Gemini Web Bridge CLI** (`http://127.0.0.1:18765`) as a zero-API-cost external assistant from Antigravity, Claude Code, Codex, or any shell-capable coding agent. Ask it a question, read the returned `answer` (and optional `thoughts`), and relay the useful part to the user. Output is advisory — verify anything you act on locally.
+Use a locally running **Gemini Web Bridge CLI** (`http://127.0.0.1:18765`) as a zero-API-cost external assistant and **cloud coding subagent** from Antigravity, Pi, Claude Code, Codex, or any shell-capable coding agent. Ask it a question or delegate a coding/packaging task, read the returned `answer` (and optional `thoughts`), and verify any generated code, files, or claims locally before integrating them.
+
+## What Gemini Agent (`Task` mode) can do
+- **Networked Cloud Computer (default `Task` mode)**: Unless you pass `--raw` or `--web`, prompts run in Gemini Web's **`Task` (Gemini Agent) mode**, which provides an **internet-connected cloud computer (Linux sandbox with shell, Python/Node, browser, and filesystem)**.
+- **Complex Coding & ZIP Deliverables**: Gemini Agent can unpack an uploaded project archive (`@attach:"/abs/path/input.zip"`), search/install packages online, implement and test complex multi-file code in its cloud sandbox, and **package outputs into a downloadable `.zip` (or PDF/DOCX/CSV/PNG/code) file**.
+- **Automatic Local Download**: Generated files (such as `.zip` deliverables) are **automatically downloaded** by the bridge into `$GWB_ROOT/media/` with local paths appended to `answer`, or can be saved to a custom directory via `cli.py -p "/download --to /path/to/dir" --json`.
+- **Mode Selection**: Default (no flag) = Gemini Agent `Task` mode (`--timeout 600–1800`); `--raw` = fast pure chat (`--timeout 60–120`); `--web` = native Google Search with citations (`--timeout 120–180`).
 
 ## Configuration
 
@@ -36,6 +42,10 @@ git diff | "$GWB_ROOT/scripts/wsl/ask-gemini-web.sh" "Review this diff for edge 
 
 # Pure advisory chat, skip MCP connectors
 "$GWB_ROOT/scripts/wsl/ask-gemini-web.sh" --raw "Your question here"
+
+# Delegate complex coding/build work to Gemini Agent's cloud computer & auto-download output .zip
+"$GWB_ROOT/scripts/wsl/ask-gemini-web.sh" --session coder-1 --timeout 900 \
+  "Unpack @attach:\"/tmp/project-src.zip\", implement feature X with unit tests in your cloud environment, run tests, and package the updated project as a downloadable result.zip."
 
 # Run concurrent isolated subagents in parallel background Chrome windows with per-task --timeout
 "$GWB_ROOT/scripts/wsl/ask-gemini-web.sh" --session agent-a --timeout 120 --raw "Review architecture edge cases"
