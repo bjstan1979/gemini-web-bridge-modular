@@ -40,6 +40,7 @@ from bridge.core.auth import (
     derive_companion_session_token,
     enforce_api_write_guard,
     has_valid_bridge_credentials,
+    is_strict_local_auth_enabled,
     verify_bridge_auth,
 )
 from bridge.core.formatting import (
@@ -58,7 +59,7 @@ from bridge.core.models import (
     _reset_extension_to_new_chat,
     _update_extension_conversation_meta,
 )
-from bridge.media_store import MediaStore
+from bridge.media_store import IMAGE_EXTS, MediaStore
 from bridge.routes.media_stream import build_media_stream_router
 from bridge.slot_pool import SlotPool, SlotState, normalize_session_key
 from bridge.features.updater import (
@@ -1501,6 +1502,18 @@ async def execute_web_turn(
                 tool_cards=turn_tool_cards,
                 error="Turn interrupted or caller disconnected before completion.",
             )
+            # Best-effort notify the extension to stop generating in this slot's tab
+            # when the caller disconnects or times out before the server deadline.
+            if ext.client_id in state.extensions:
+                cancel_msg: Dict[str, Any] = {"type": "CANCEL_TURN", "turnId": turn_id}
+                if not active_slot.is_primary and active_slot.tab_id:
+                    cancel_msg["tabId"] = active_slot.tab_id
+                    cancel_msg["slotId"] = active_slot.slot_id
+                async def _send_bg_cancel(ws_obj: Any = ext.ws, msg: Dict[str, Any] = cancel_msg) -> None:
+                    with suppress(Exception):
+                        await ws_obj.send_text(json.dumps(msg, ensure_ascii=False))
+                with suppress(RuntimeError):
+                    asyncio.get_running_loop().create_task(_send_bg_cancel())
         if active_slot.active_turn and active_slot.active_turn.get("turn_id") == turn_id:
             active_slot.active_turn = None
         active_slot.last_used_at = time.time()
@@ -1989,10 +2002,15 @@ async def stream_turn_chunks(
             return
 
         try:
+            dl_payload: Dict[str, Any] = {"type": "DOWNLOAD_GENERATED_FILES", "selector": selector}
+            dl_slot = state.slot_pool.find_by_session_key(session_key) if session_key else None
+            if dl_slot is not None and not dl_slot.is_primary and dl_slot.tab_id:
+                dl_payload["tabId"] = dl_slot.tab_id
+                dl_payload["slotId"] = dl_slot.slot_id
             async with state.download_lock:
                 resp = await state.send_ext_request(
                     ext,
-                    {"type": "DOWNLOAD_GENERATED_FILES", "selector": selector},
+                    dl_payload,
                     timeout_s=90.0,
                 )
             saved_recs = await _save_extension_files(resp.get("files") or [])
@@ -2694,11 +2712,35 @@ async def companion_index() -> FileResponse:
 
 
 @app.get("/media/{filename}")
-async def serve_media(filename: str) -> FileResponse:
+async def serve_media(filename: str, request: Request) -> FileResponse:
+    if is_strict_local_auth_enabled(state.config):
+        verify_api_auth(request)
     target = state.media_store.resolve_safe_path(filename)
     if not target:
         raise HTTPException(status_code=404, detail="Media file not found.")
-    return FileResponse(str(target))
+    if target.suffix.lower() in IMAGE_EXTS:
+        return FileResponse(
+            str(target),
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
+    # Non-image files (e.g. .html, .svg, .xml) must never render inline on the
+    # Companion UI origin where the gwb_session cookie is scoped.
+    from urllib.parse import quote as _url_quote
+
+    ascii_name = (
+        target.name.encode("ascii", "ignore").decode("ascii").replace('"', "_").replace("\\", "_")
+        or "download"
+    )
+    utf8_name = _url_quote(target.name, safe="")
+    return FileResponse(
+        str(target),
+        media_type="application/octet-stream",
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox",
+            "Content-Disposition": f'attachment; filename="{ascii_name}"; filename*=UTF-8''{utf8_name}',
+        },
+    )
 
 
 @app.websocket("/ws/companion")
@@ -3606,32 +3648,41 @@ async def api_close_slot(slot_id: str, request: Request) -> JSONResponse:
 
 @app.post("/api/turn/stop")
 async def api_stop_turn(request: Request) -> JSONResponse:
-    """Force-abort an active Gemini Web generation (optionally scoped to a specific slot/session)."""
+    """Force-abort an active Gemini Web generation (scoped to target slot, or slot_0 by default)."""
     ext = state.get_active_extension()
     body = await _read_optional_json(request)
+    stop_all = bool(body.get("all"))
     req_slot_id = str(body.get("slot_id") or "").strip()
     req_session = normalize_session_key(body.get("session_key") or _extract_request_session_key(request))
-    target_slot: Optional[SlotState] = None
-    if req_slot_id:
-        target_slot = state.slot_pool.get_slot(req_slot_id)
-    elif req_session:
-        target_slot = state.slot_pool.find_by_session_key(req_session)
 
-    if target_slot is not None:
+    explicit_target = bool(req_slot_id or req_session)
+    target_slot: Optional[SlotState] = None
+    if not stop_all:
+        if req_slot_id:
+            target_slot = state.slot_pool.get_slot(req_slot_id)
+        elif req_session:
+            target_slot = state.slot_pool.find_by_session_key(req_session)
+        else:
+            # Default unscoped /api/turn/stop targets primary slot_0 so stopping the
+            # interactive CLI never aborts concurrent --session background subagents.
+            target_slot = state.slot_pool.primary
+
+    if stop_all:
+        for tid, q in list(state.active_turn_queues.items()):
+            with suppress(Exception):
+                await q.put({"type": "TURN_ERROR", "turnId": tid, "code": "interrupted", "error": "Interrupted by user"})
+    elif target_slot is not None:
         target_tid = (target_slot.active_turn or {}).get("turn_id")
+        if not target_tid and target_slot.is_primary:
+            target_tid = (state.active_turn or {}).get("turn_id")
         if target_tid and target_tid in state.active_turn_queues:
             with suppress(Exception):
                 await state.active_turn_queues[target_tid].put(
                     {"type": "TURN_ERROR", "turnId": target_tid, "code": "interrupted", "error": "Interrupted by user"}
                 )
-    else:
-        # Backward-compatible default: wake waiting queues
-        for tid, q in list(state.active_turn_queues.items()):
-            with suppress(Exception):
-                await q.put({"type": "TURN_ERROR", "turnId": tid, "code": "interrupted", "error": "Interrupted by user"})
 
     clicked = False
-    if ext is not None:
+    if ext is not None and (stop_all or target_slot is not None):
         try:
             stop_payload: Dict[str, Any] = {"type": "STOP_TURN"}
             if target_slot is not None and not target_slot.is_primary and target_slot.tab_id:
@@ -3641,7 +3692,16 @@ async def api_stop_turn(request: Request) -> JSONResponse:
             clicked = bool(resp.get("clickedStop"))
         except Exception:
             pass
-    return JSONResponse({"ok": True, "clicked_stop": clicked, "slot_id": target_slot.slot_id if target_slot else "all"})
+
+    if stop_all:
+        out_slot_id = "all"
+    elif target_slot is not None:
+        out_slot_id = target_slot.slot_id
+    elif explicit_target:
+        out_slot_id = req_slot_id or req_session
+    else:
+        out_slot_id = "slot_0"
+    return JSONResponse({"ok": True, "clicked_stop": clicked, "slot_id": out_slot_id})
 
 
 @app.post("/api/debug/dom")
@@ -3726,11 +3786,17 @@ async def api_conversation_progress(
 
 
 @app.get("/api/files/remote")
-async def api_list_remote_files() -> JSONResponse:
+async def api_list_remote_files(request: Request, session: str = "") -> JSONResponse:
     ext = state.get_active_extension()
     if not ext:
         raise HTTPException(status_code=503, detail="Extension not connected.")
-    resp = await state.send_ext_request(ext, {"type": "LIST_GENERATED_FILES"}, timeout_s=20.0)
+    req_session = normalize_session_key(session or _extract_request_session_key(request))
+    target_slot = state.slot_pool.find_by_session_key(req_session) if req_session else None
+    list_payload: Dict[str, Any] = {"type": "LIST_GENERATED_FILES"}
+    if target_slot is not None and not target_slot.is_primary and target_slot.tab_id:
+        list_payload["tabId"] = target_slot.tab_id
+        list_payload["slotId"] = target_slot.slot_id
+    resp = await state.send_ext_request(ext, list_payload, timeout_s=20.0)
     return JSONResponse(
         {
             "ok": bool(resp.get("ok", True)),
@@ -3751,10 +3817,16 @@ async def api_download_remote_files(request: Request) -> JSONResponse:
         target = str(body.get("target") or "latest").strip()
         op, parsed_sel = _parse_download_selector(target)
         selector = {"mode": "latest"} if op == "list" else parsed_sel
+    req_session = normalize_session_key(body.get("session_key") or _extract_request_session_key(request))
+    target_slot = state.slot_pool.find_by_session_key(req_session) if req_session else None
+    dl_payload: Dict[str, Any] = {"type": "DOWNLOAD_GENERATED_FILES", "selector": selector}
+    if target_slot is not None and not target_slot.is_primary and target_slot.tab_id:
+        dl_payload["tabId"] = target_slot.tab_id
+        dl_payload["slotId"] = target_slot.slot_id
     async with state.download_lock:
         resp = await state.send_ext_request(
             ext,
-            {"type": "DOWNLOAD_GENERATED_FILES", "selector": selector},
+            dl_payload,
             timeout_s=90.0,
         )
     saved_recs = await _save_extension_files(resp.get("files") or [])

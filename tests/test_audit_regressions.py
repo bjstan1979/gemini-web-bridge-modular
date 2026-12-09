@@ -378,3 +378,246 @@ def test_app_js_uses_show_toast_and_bridge_ws_guards_image_fetch() -> None:
         timeout=5,
     )
     assert res_node.returncode == 0, res_node.stderr
+
+
+# ---------------------------------------------------------------------------
+# 6. Modular audit regressions (media XSS, CANCEL_TURN, stop isolation, slot files, Go callback)
+# ---------------------------------------------------------------------------
+
+
+def test_serve_media_sandboxes_non_image_files_and_honors_strict_auth(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = srv.MediaStore(tmp_path)
+    html_rec = store.save_downloaded_file(
+        b"<script>fetch('/api/config',{method:'POST'})</script>",
+        filename="report.html",
+        mime_type="text/html",
+    )
+    svg_rec = store.save_downloaded_file(
+        b"<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'/>",
+        filename="diagram.svg",
+        mime_type="image/svg+xml",
+    )
+    png_rec = store.save_downloaded_file(
+        b"\x89PNG\r\n\x1a\n" + b"0" * 16,
+        filename="shot.png",
+        mime_type="image/png",
+    )
+    monkeypatch.setattr(srv.state, "media_store", store)
+    monkeypatch.setattr(srv.state, "config", {**srv.state.config, "host": "127.0.0.1", "strict_local_api_auth": False})
+
+    with TestClient(srv.app) as client:
+        # Non-image active content must be forced to attachment + sandbox + nosniff
+        for rec in (html_rec, svg_rec):
+            r = client.get(f"/media/{rec['filename']}")
+            assert r.status_code == 200
+            assert r.headers.get("x-content-type-options") == "nosniff"
+            assert r.headers.get("content-security-policy") == "sandbox"
+            assert "attachment;" in (r.headers.get("content-disposition") or "")
+            assert r.headers.get("content-type", "").startswith("application/octet-stream")
+
+        # Safe raster images remain inline for Companion UI gallery previews
+        r_png = client.get(f"/media/{png_rec['filename']}")
+        assert r_png.status_code == 200
+        assert r_png.headers.get("x-content-type-options") == "nosniff"
+        assert "attachment" not in (r_png.headers.get("content-disposition") or "")
+
+        # Strict local auth mode requires credentials on /media/{filename}
+        monkeypatch.setattr(srv.state, "config", {**srv.state.config, "host": "127.0.0.1", "strict_local_api_auth": True})
+        r_unauth = client.get(f"/media/{png_rec['filename']}")
+        assert r_unauth.status_code == 401
+        r_auth = client.get(f"/media/{png_rec['filename']}", headers={"x-goog-api-key": srv.state.token})
+        assert r_auth.status_code == 200
+
+
+def test_api_stop_turn_isolates_primary_slot_from_secondary_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ext = SimpleNamespace(
+        client_id="ext_1",
+        profile_id="default",
+        editor_ready=True,
+        url="https://gemini.google.com/app",
+        last_seen=1,
+        active_model="Pro",
+        thinking_level="Medium",
+        chat_mode="Task",
+        available_models=[],
+        available_thinking_levels=[],
+        aa_stats={},
+        version="1.4.0-bridge",
+        tab_id=10,
+    )
+    pool = srv.SlotPool(
+        primary_lock=asyncio.Lock(),
+        primary_session=srv.SessionMetrics(),
+        session_factory=srv.SessionMetrics,
+        max_slots=3,
+    )
+    res_w1 = pool.reserve("worker1")
+    assert res_w1.slot is not None
+    res_w1.slot.tab_id = 202
+    res_w1.slot.window_id = 303
+
+    q0: asyncio.Queue = asyncio.Queue()
+    q1: asyncio.Queue = asyncio.Queue()
+    pool.primary.active_turn = {"turn_id": "turn_primary"}
+    res_w1.slot.active_turn = {"turn_id": "turn_worker1"}
+
+    monkeypatch.setattr(srv.state, "slot_pool", pool)
+    monkeypatch.setattr(srv.state, "active_turn_queues", {"turn_primary": q0, "turn_worker1": q1})
+    monkeypatch.setattr(srv.state, "extensions", {"ext_1": ext})
+    monkeypatch.setattr(srv.state, "config", {**srv.state.config, "profiles": {"active": "default", "items": {"default": {}}}})
+    sent_reqs: list[dict] = []
+
+    async def _fake_send_ext(_ext, payload, timeout_s=5.0):
+        sent_reqs.append(payload)
+        return {"ok": True, "clickedStop": True}
+
+    monkeypatch.setattr(srv.state, "send_ext_request", _fake_send_ext)
+
+    with TestClient(srv.app) as client:
+        # Unscoped /api/turn/stop must ONLY stop slot_0, leaving worker1 untouched
+        r = client.post("/api/turn/stop")
+        assert r.status_code == 200
+        assert r.json()["slot_id"] == "slot_0"
+        assert not q0.empty()
+        assert q1.empty()
+        assert sent_reqs[-1] == {"type": "STOP_TURN"}
+
+        # Scoped X-Bridge-Session: worker1 stops worker1 with its tabId/slotId
+        r2 = client.post("/api/turn/stop", headers={"X-Bridge-Session": "worker1"})
+        assert r2.status_code == 200
+        assert r2.json()["slot_id"] == res_w1.slot.slot_id
+        assert not q1.empty()
+        assert sent_reqs[-1]["tabId"] == 202
+        assert sent_reqs[-1]["slotId"] == res_w1.slot.slot_id
+
+
+def test_execute_web_turn_sends_cancel_turn_on_caller_disconnect() -> None:
+    async def _run() -> list[dict]:
+        sent: list[dict] = []
+
+        class _FakeWS:
+            async def send_text(self, text: str) -> None:
+                sent.append(json.loads(text))
+
+        ext = SimpleNamespace(
+            client_id="ext_cancel_test",
+            profile_id="default",
+            ws=_FakeWS(),
+            url="https://gemini.google.com/app",
+            active_model="Pro",
+        )
+        pool = srv.SlotPool(
+            primary_lock=asyncio.Lock(),
+            primary_session=srv.SessionMetrics(),
+            session_factory=srv.SessionMetrics,
+            max_slots=3,
+        )
+        res = pool.reserve("sub_cancel")
+        assert res.slot is not None
+        res.slot.tab_id = 404
+
+        orig_exts = srv.state.extensions
+        orig_pool = srv.state.slot_pool
+        srv.state.extensions = {"ext_cancel_test": ext}
+        srv.state.slot_pool = pool
+        try:
+            agen = srv.execute_web_turn(
+                ext,
+                "hello",
+                [],
+                apply_prefix=False,
+                slot=res.slot,
+                turn_timeout_s=60.0,
+            )
+            task = asyncio.create_task(agen.__anext__())
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await agen.aclose()
+            await asyncio.sleep(0.05)
+        finally:
+            srv.state.extensions = orig_exts
+            srv.state.slot_pool = orig_pool
+        return sent
+
+    msgs = asyncio.run(_run())
+    types = [m.get("type") for m in msgs]
+    assert "SEND_PROMPT" in types
+    assert "CANCEL_TURN" in types
+    cancel_msg = next(m for m in msgs if m.get("type") == "CANCEL_TURN")
+    assert cancel_msg.get("tabId") == 404
+    assert cancel_msg.get("slotId") == "slot_1"
+
+
+def test_remote_files_endpoints_forward_secondary_slot_tab_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ext = SimpleNamespace(
+        client_id="ext_files",
+        profile_id="default",
+        editor_ready=True,
+        url="https://gemini.google.com/app",
+        last_seen=1,
+        active_model="Pro",
+        thinking_level="Medium",
+        chat_mode="Task",
+        available_models=[],
+        available_thinking_levels=[],
+        aa_stats={},
+        version="1.4.0-bridge",
+        tab_id=10,
+    )
+    pool = srv.SlotPool(
+        primary_lock=asyncio.Lock(),
+        primary_session=srv.SessionMetrics(),
+        session_factory=srv.SessionMetrics,
+        max_slots=3,
+    )
+    res = pool.reserve("dl_worker")
+    assert res.slot is not None
+    res.slot.tab_id = 505
+
+    sent_reqs: list[dict] = []
+
+    async def _fake_send_ext(_ext, payload, timeout_s=20.0):
+        sent_reqs.append(payload)
+        return {"ok": True, "files": [], "errors": []}
+
+    monkeypatch.setattr(srv.state, "slot_pool", pool)
+    monkeypatch.setattr(srv.state, "extensions", {"ext_files": ext})
+    monkeypatch.setattr(srv.state, "config", {**srv.state.config, "profiles": {"active": "default", "items": {"default": {}}}})
+    monkeypatch.setattr(srv.state, "send_ext_request", _fake_send_ext)
+
+    with TestClient(srv.app) as client:
+        r_list = client.get("/api/files/remote", headers={"X-Bridge-Session": "dl_worker"})
+        assert r_list.status_code == 200
+        assert sent_reqs[-1]["type"] == "LIST_GENERATED_FILES"
+        assert sent_reqs[-1]["tabId"] == 505
+        assert sent_reqs[-1]["slotId"] == res.slot.slot_id
+
+        r_dl = client.post("/api/files/download", json={"target": "latest"}, headers={"X-Bridge-Session": "dl_worker"})
+        assert r_dl.status_code == 200
+        assert sent_reqs[-1]["type"] == "DOWNLOAD_GENERATED_FILES"
+        assert sent_reqs[-1]["tabId"] == 505
+        assert sent_reqs[-1]["slotId"] == res.slot.slot_id
+
+
+def test_bridge_ws_handles_cancel_turn_and_go_helper_avoids_per_call_callback() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+
+    ws_js = (repo_root / "extension" / "src" / "background" / "bridge-ws.js").read_text(encoding="utf-8")
+    assert "type === 'STOP_TURN' || type === 'CANCEL_TURN'" in ws_js
+
+    go_src = (repo_root / "win-helper" / "main.go").read_text(encoding="utf-8")
+    # syscall.NewCallback must be registered once at package level, never inside findWindowsForPIDs
+    assert go_src.count("syscall.NewCallback(") == 1
+    m_fn = re.search(r"func findWindowsForPIDs\b[\s\S]*?\n\}", go_src)
+    assert m_fn is not None
+    assert "NewCallback" not in m_fn.group(0)
+    assert "cmdUS.Length < 2" in go_src

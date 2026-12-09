@@ -168,7 +168,7 @@ func readProcessCommandLine(pid uint32) string {
 		unsafe.Sizeof(cmdUS),
 		uintptr(unsafe.Pointer(&readBytes)),
 	)
-	if r2 == 0 || cmdUS.Length == 0 || cmdUS.Buffer == 0 || cmdUS.Length > 32768 {
+	if r2 == 0 || cmdUS.Length < 2 || cmdUS.Buffer == 0 || cmdUS.Length > 32768 {
 		return ""
 	}
 
@@ -313,6 +313,47 @@ func getClassName(hwnd uintptr) string {
 	return syscall.UTF16ToString(buf[:n])
 }
 
+// Package-level EnumWindows callback registered once for the lifetime of the
+// resident helper. Go's Windows runtime allocates syscall.NewCallback entries
+// from a fixed-size (~2000) global table that is never freed; allocating a new
+// callback per call would panic with "runtime: too many callback functions".
+// main() processes stdin requests synchronously on one goroutine, so sharing
+// enumPidSet / enumHwnds during procEnumWindows.Call is race-free.
+var (
+	enumPidSet map[uint32]struct{}
+	enumHwnds  []uintptr
+	enumWinCB  = syscall.NewCallback(enumWindowsProc)
+)
+
+func enumWindowsProc(hwnd, _ uintptr) uintptr {
+	var pid uint32
+	procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	if _, ok := enumPidSet[pid]; !ok {
+		return 1
+	}
+	owner, _, _ := procGetWindow.Call(hwnd, gwOwner)
+	if owner != 0 {
+		return 1
+	}
+	if getClassName(hwnd) != "Chrome_WidgetWin_1" {
+		return 1
+	}
+	style, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlStyle)
+	if (style & wsCaption) != wsCaption {
+		return 1
+	}
+	title := getWindowText(hwnd)
+	if title == "" {
+		return 1
+	}
+	low := strings.ToLower(title)
+	if strings.Contains(low, "uiproxy") || strings.Contains(low, "default ime") || strings.Contains(low, "msctfime") {
+		return 1
+	}
+	enumHwnds = append(enumHwnds, hwnd)
+	return 1
+}
+
 func findWindowsForPIDs(pids []uint32) []uintptr {
 	if len(pids) == 0 {
 		return nil
@@ -321,37 +362,19 @@ func findWindowsForPIDs(pids []uint32) []uintptr {
 	for _, p := range pids {
 		pidSet[p] = struct{}{}
 	}
-	var hwnds []uintptr
-	cb := syscall.NewCallback(func(hwnd, _ uintptr) uintptr {
-		var pid uint32
-		procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
-		if _, ok := pidSet[pid]; !ok {
-			return 1
-		}
-		owner, _, _ := procGetWindow.Call(hwnd, gwOwner)
-		if owner != 0 {
-			return 1
-		}
-		if getClassName(hwnd) != "Chrome_WidgetWin_1" {
-			return 1
-		}
-		style, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlStyle)
-		if (style & wsCaption) != wsCaption {
-			return 1
-		}
-		title := getWindowText(hwnd)
-		if title == "" {
-			return 1
-		}
-		low := strings.ToLower(title)
-		if strings.Contains(low, "uiproxy") || strings.Contains(low, "default ime") || strings.Contains(low, "msctfime") {
-			return 1
-		}
-		hwnds = append(hwnds, hwnd)
-		return 1
-	})
-	procEnumWindows.Call(cb, 0)
-	return hwnds
+	enumPidSet = pidSet
+	enumHwnds = nil
+	defer func() {
+		enumPidSet = nil
+		enumHwnds = nil
+	}()
+	procEnumWindows.Call(enumWinCB, 0)
+	if len(enumHwnds) == 0 {
+		return nil
+	}
+	out := make([]uintptr, len(enumHwnds))
+	copy(out, enumHwnds)
+	return out
 }
 
 func setTaskbarVisible(hwnd uintptr, showOnTaskbar bool) {

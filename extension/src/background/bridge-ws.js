@@ -2173,14 +2173,16 @@
             error: (clickRes && clickRes.error) || ''
           });
         }
-      } else if (type === 'STOP_TURN') {
+      } else if (type === 'STOP_TURN' || type === 'CANCEL_TURN') {
         const resp = await ensureContentScriptAndSend(tab, { type: 'BRIDGE_STOP_TURN' });
-        wsSend({
-          type: 'STOP_TURN_RESULT',
-          requestId: msg.requestId || null,
-          ok: !!(resp && resp.ok),
-          clickedStop: !!(resp && resp.clickedStop)
-        });
+        if (type === 'STOP_TURN' || msg.requestId) {
+          wsSend({
+            type: 'STOP_TURN_RESULT',
+            requestId: msg.requestId || null,
+            ok: !!(resp && resp.ok),
+            clickedStop: !!(resp && resp.clickedStop)
+          });
+        }
       } else if (type === 'LIST_GENERATED_FILES') {
         // Default to including collapsed turns: Gemini hides earlier answers
         // behind display:none, and their artifacts are still downloadable.
