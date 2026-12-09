@@ -1560,9 +1560,10 @@ async def stream_turn_chunks(
                     phase = str(resp.get("phase") or "").strip()
                     if not last_reply and phase != "empty" and ("lastReply" not in resp or int(resp.get("responseCount") or 0) > 0):
                         try:
+                            inspect_target = str(item.get("id") or target_chat) if read_only_mode else ""
                             prog_resp = await state.send_ext_request(
                                 ext,
-                                {"type": "INSPECT_CONVERSATION_PROGRESS", "target": "", "full": True, "exact": True},
+                                {"type": "INSPECT_CONVERSATION_PROGRESS", "target": inspect_target, "full": True, "exact": True},
                                 timeout_s=10.0,
                             )
                             prog = (prog_resp.get("progress") if isinstance(prog_resp, dict) else None) or {}
@@ -1605,7 +1606,10 @@ async def stream_turn_chunks(
                     if has_images_in_last_turn > 0:
                         out_parts.append(f"\n> **该回复包含图片：** {has_images_in_last_turn} 张")
 
-                    out_parts.append("\n\n---\n接下来直接输入消息即可在该历史会话中继续对话。")
+                    if read_only_mode:
+                        out_parts.append("\n\n---\n当前仍有 Task 运行中，本次仅只读查看历史内容；如需切换会话，请等待当前 Task 完成。")
+                    else:
+                        out_parts.append("\n\n---\n接下来直接输入消息即可在该历史会话中继续对话。")
                     yield build_gemini_chunk(
                         "\n".join(out_parts),
                         finish_reason="STOP",

@@ -28,9 +28,12 @@
 
   function emit(event, extra) {
     try {
-      const targetOrigin = (root.location && root.location.origin && root.location.origin !== 'null')
+      const origin = (root.location && root.location.origin && root.location.origin !== 'null')
         ? root.location.origin
-        : '*';
+        : '';
+      // Never broadcast session metadata (SNlM0e) to wildcard '*'
+      if (!origin && event === 'net_session_meta') return;
+      const targetOrigin = origin || '*';
       root.postMessage(Object.assign({
         source: SOURCE_TAG,
         event: event,
@@ -84,6 +87,7 @@
   if (typeof root.addEventListener === 'function') {
     root.addEventListener('message', function (ev) {
       if (!ev || ev.source !== root || !ev.data) return;
+      if (root.location && root.location.origin && root.location.origin !== 'null' && ev.origin && ev.origin !== root.location.origin) return;
       if (ev.data.source === 'gwb-bridge-dom' && ev.data.type === 'gwb-net-rpc-meta-req') {
         const meta = readWizSessionMeta();
         emit('net_session_meta', { meta: meta, requestId: ev.data.requestId || '' });

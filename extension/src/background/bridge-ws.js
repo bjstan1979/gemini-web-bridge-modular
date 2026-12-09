@@ -128,7 +128,7 @@
       });
       // Usage/settings pages can be open too, but only /app tabs have a composer.
       const appTabs = (tabs || []).filter(function (t) {
-        return !tempInspectTabIds.has(t.id) && /^https:\/\/([^/]+\.)?gemini\.google\.com\/app(?:[/?#]|$)/i.test(t.url || '');
+        return !tempInspectTabIds.has(t.id) && /^https:\/\/([^/]+\.)?gemini\.google\.com(?:\/u\/\d+)?\/app(?:[/?#]|$)/i.test(t.url || '');
       });
       if (appTabs.length) {
         // Prefer active tab in current window, then any active tab, then /app tab, then most recently accessed
@@ -252,7 +252,7 @@
       if (nextUrlConvId !== prevConvId) {
         lastTabInfo.conversationId = nextUrlConvId;
         lastTabInfo.conversationTitle = '';
-        lastTabInfo.isNewChat = !nextUrlConvId && /^https:\/\/gemini\.google\.com\/app\/?(?:[?#]|$)/i.test(nextTabUrl);
+        lastTabInfo.isNewChat = !nextUrlConvId && /^https:\/\/gemini\.google\.com(?:\/u\/\d+)?\/app\/?(?:[?#]|$)/i.test(nextTabUrl);
       }
       lastTabInfo.tabId = tab.id;
       lastTabInfo.url = nextTabUrl;
@@ -1020,12 +1020,28 @@
     return lastConversations;
   }
 
-  let cachedRpcMeta = { at: '', bl: '', fSid: '', fetchedAt: 0 };
+  let cachedRpcMeta = { at: '', bl: '', fSid: '', accountPrefix: '', fetchedAt: 0 };
   const RPC_META_TTL_MS = 10 * 60 * 1000;
 
-  async function getGeminiRpcMeta(tab) {
+  function resolveTabAccountPrefix(tab) {
+    const parser = root.GWB_RPC_PARSER;
+    const urlStr = (tab && tab.url) || lastTabInfo.url || '';
+    if (parser && typeof parser.extractAccountPrefix === 'function') {
+      return parser.extractAccountPrefix(urlStr);
+    }
+    const m = String(urlStr).match(/^https?:\/\/(?:[^/]+\.)?gemini\.google\.com(\/u\/\d+)(?:\/|$)/i);
+    return m ? m[1] : '';
+  }
+
+  async function getGeminiRpcMeta(tab, forceRefresh) {
     const now = Date.now();
-    if (cachedRpcMeta.at && (now - cachedRpcMeta.fetchedAt < RPC_META_TTL_MS)) {
+    const accountPrefix = resolveTabAccountPrefix(tab);
+    if (
+      !forceRefresh &&
+      cachedRpcMeta.at &&
+      cachedRpcMeta.accountPrefix === accountPrefix &&
+      (now - cachedRpcMeta.fetchedAt < RPC_META_TTL_MS)
+    ) {
       return cachedRpcMeta;
     }
     if (tab && tab.id) {
@@ -1036,6 +1052,7 @@
             at: String(res.meta.at),
             bl: String(res.meta.bl || ''),
             fSid: String(res.meta.fSid || ''),
+            accountPrefix: accountPrefix,
             fetchedAt: now
           };
           return cachedRpcMeta;
@@ -1045,7 +1062,7 @@
     const parser = root.GWB_RPC_PARSER;
     if (parser && typeof parser.extractSessionMetaFromHtml === 'function' && typeof fetch === 'function') {
       try {
-        const resp = await fetch('https://gemini.google.com/app', { credentials: 'include' });
+        const resp = await fetch('https://gemini.google.com' + accountPrefix + '/app', { credentials: 'include' });
         if (resp && resp.ok) {
           const html = await resp.text();
           const parsed = parser.extractSessionMetaFromHtml(html);
@@ -1054,6 +1071,7 @@
               at: parsed.at,
               bl: parsed.bl || '',
               fSid: parsed.fSid || '',
+              accountPrefix: accountPrefix,
               fetchedAt: now
             };
             return cachedRpcMeta;
@@ -1067,37 +1085,47 @@
   async function callGeminiBatchExecute(rpcId, payloadArray, tab) {
     const parser = root.GWB_RPC_PARSER;
     if (!parser || typeof fetch !== 'function') return null;
-    const meta = await getGeminiRpcMeta(tab);
-    if (!meta || !meta.at) return null;
+    const accountPrefix = resolveTabAccountPrefix(tab);
 
-    const qs = new URLSearchParams({
-      rpcids: rpcId,
-      'source-path': '/app',
-      rt: 'c'
-    });
-    if (meta.bl) qs.set('bl', meta.bl);
-    if (meta.fSid) qs.set('f.sid', meta.fSid);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const meta = await getGeminiRpcMeta(tab, attempt > 0);
+      if (!meta || !meta.at) return null;
 
-    const freq = JSON.stringify([[[rpcId, JSON.stringify(payloadArray), null, 'generic']]]);
-    const body = 'f.req=' + encodeURIComponent(freq) + '&at=' + encodeURIComponent(meta.at) + '&';
-
-    try {
-      const resp = await fetch('https://gemini.google.com/_/BardChatUi/data/batchexecute?' + qs.toString(), {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-        body: body
+      const qs = new URLSearchParams({
+        rpcids: rpcId,
+        'source-path': accountPrefix + '/app',
+        rt: 'c'
       });
-      if (!resp || !resp.ok) {
-        if (resp && (resp.status === 401 || resp.status === 403)) {
-          cachedRpcMeta = { at: '', bl: '', fSid: '', fetchedAt: 0 };
+      if (meta.bl) qs.set('bl', meta.bl);
+      if (meta.fSid) qs.set('f.sid', meta.fSid);
+
+      const freq = JSON.stringify([[[rpcId, JSON.stringify(payloadArray), null, 'generic']]]);
+      const body = 'f.req=' + encodeURIComponent(freq) + '&at=' + encodeURIComponent(meta.at) + '&';
+
+      try {
+        const resp = await fetch(
+          'https://gemini.google.com' + accountPrefix + '/_/BardChatUi/data/batchexecute?' + qs.toString(),
+          {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+            body: body
+          }
+        );
+        if (!resp || !resp.ok) {
+          // Google batchexecute returns 400 (as well as 401/403) when SNlM0e is stale or account switched.
+          if (resp && (resp.status === 400 || resp.status === 401 || resp.status === 403)) {
+            cachedRpcMeta = { at: '', bl: '', fSid: '', accountPrefix: '', fetchedAt: 0 };
+            if (attempt === 0) continue;
+          }
+          return null;
         }
+        return await resp.text();
+      } catch (e) {
         return null;
       }
-      return await resp.text();
-    } catch (e) {
-      return null;
     }
+    return null;
   }
 
   async function listConversationsViaRpc(tab) {
@@ -1105,8 +1133,9 @@
     if (!parser || typeof parser.parseBatchConversationsList !== 'function') return null;
     const raw = await callGeminiBatchExecute('MaZiqc', [25, null, [0, null, 1]], tab);
     if (!raw) return null;
+    const accountPrefix = resolveTabAccountPrefix(tab);
     const activeId = lastTabInfo.conversationId || extractConvIdFromUrl((tab && tab.url) || '');
-    const items = parser.parseBatchConversationsList(raw, activeId);
+    const items = parser.parseBatchConversationsList(raw, activeId, accountPrefix);
     if (!items || !items.length) return null;
     return { ok: true, items: items, currentUrl: (tab && tab.url) || '', source: 'rpc' };
   }
@@ -1118,7 +1147,8 @@
     if (!cleanId) return null;
     const raw = await callGeminiBatchExecute('hNvQHb', ['c_' + cleanId, 20, null, 1, [0], [4], null, 1], tab);
     if (!raw) return null;
-    const parsed = parser.parseBatchConversationTurns(raw, cleanId);
+    const accountPrefix = resolveTabAccountPrefix(tab);
+    const parsed = parser.parseBatchConversationTurns(raw, cleanId, accountPrefix);
     if (!parsed || !parsed.ok) return null;
     parsed.source = 'rpc';
     return parsed;
@@ -1137,11 +1167,11 @@
       if (idx >= 0 && idx < list.length) return list[idx];
       return null;
     }
-    const urlMatch = target.match(/^https?:\/\/(?:[^/]+\.)?gemini\.google\.com\/app\/([a-zA-Z0-9_-]{6,})/i);
+    const urlMatch = target.match(/^https?:\/\/(?:[^/]+\.)?gemini\.google\.com(?:\/u\/\d+)?\/app\/([a-zA-Z0-9_-]{6,})/i);
     if (urlMatch) {
       const id = urlMatch[1];
       const existing = list.find(function (c) { return c.id && c.id.toLowerCase() === id.toLowerCase(); });
-      return existing || { id: id, title: target, url: 'https://gemini.google.com/app/' + id };
+      return existing || { id: id, title: target, url: target };
     }
     const tl = target.toLowerCase();
     return list.find(function (c) { return c.id && c.id.toLowerCase() === tl; })
@@ -1250,7 +1280,7 @@
       url: ['https://gemini.google.com/*', 'https://*.gemini.google.com/*']
     });
     const appTabs = (allTabs || []).filter(function (t) {
-      return /^https:\/\/([^/]+\.)?gemini\.google\.com\/app(?:[/?#]|$)/i.test(t.url || '');
+      return /^https:\/\/([^/]+\.)?gemini\.google\.com(?:\/u\/\d+)?\/app(?:[/?#]|$)/i.test(t.url || '');
     });
     const primaryTab = await findGeminiTab(false);
 
@@ -1279,7 +1309,7 @@
       };
     }
 
-    const urlMatch = target.match(/^https?:\/\/(?:[^/]+\.)?gemini\.google\.com\/app\/([a-zA-Z0-9_-]{6,})/i);
+    const urlMatch = target.match(/^https?:\/\/(?:[^/]+\.)?gemini\.google\.com(?:\/u\/\d+)?\/app\/([a-zA-Z0-9_-]{6,})/i);
     const directId = urlMatch ? urlMatch[1] : (/^(?:c_)?[0-9a-f]{10,}$/i.test(target) ? target : '');
 
     let matchedTab = null;
@@ -1558,7 +1588,7 @@
             const deadline = Date.now() + 20000;
             while (Date.now() < deadline) {
               const current = await chrome.tabs.get(tab.id);
-              if (/^https:\/\/gemini\.google\.com\/app\/?(?:[?#]|$)/i.test(current.url || '')) {
+              if (/^https:\/\/gemini\.google\.com(?:\/u\/\d+)?\/app\/?(?:[?#]|$)/i.test(current.url || '')) {
                 try {
                   const status = await ensureContentScriptAndSend(current, { type: 'BRIDGE_DOM_STATUS' });
                   if (status && status.editorReady && status.userTurns === 0) {
@@ -1721,6 +1751,72 @@
             ok: false,
             error: 'No matching conversation found for "' + target + '". Run /history first to see numbered chats.'
           });
+        } else if (msg.readOnly) {
+          // Strict read-only mode (e.g. a Task is currently running on the active tab):
+          // NEVER navigate, click, mutate lastTabInfo, or emit sendHello for the history target.
+          const targetConvId = chosen.id || extractConvIdFromUrl(chosen.url || '');
+          let rpcHistory = null;
+          if (targetConvId) {
+            try {
+              rpcHistory = await readConversationTurnsViaRpc(targetConvId, tab);
+            } catch (e) { rpcHistory = null; }
+          }
+          if (rpcHistory && rpcHistory.ok) {
+            wsSend({
+              type: 'CONVERSATION_OPENED',
+              requestId: msg.requestId || null,
+              ok: true,
+              readOnly: true,
+              source: 'rpc',
+              item: chosen,
+              lastReply: rpcHistory.lastReply || '',
+              lastReplyChars: rpcHistory.lastReplyChars || 0,
+              lastUserPrompt: rpcHistory.lastUserPrompt || '',
+              thoughtHeader: rpcHistory.thoughtHeader || '',
+              responseCount: rpcHistory.responseCount || 0,
+              userTurnCount: rpcHistory.userTurnCount || 0,
+              generatedFilesInLastTurn: 0,
+              lastTurnGeneratedFiles: [],
+              hasImagesInLastTurn: 0,
+              phase: rpcHistory.phase || 'completed'
+            });
+          } else if (chosen.url) {
+            // RPC unavailable: inspect via isolated inactive temp tab so the running Task tab is untouched.
+            const insp = await inspectConversationProgress({
+              target: chosen.url,
+              full: true,
+              exact: true,
+              openIfClosed: true
+            });
+            const prog = (insp && insp.progress) || null;
+            wsSend({
+              type: 'CONVERSATION_OPENED',
+              requestId: msg.requestId || null,
+              ok: !!(insp && insp.ok && prog),
+              readOnly: true,
+              source: (insp && insp.source) || 'dom_temp_tab',
+              item: chosen,
+              lastReply: (prog && prog.answerPreview) || '',
+              lastReplyChars: (prog && prog.answerChars) || 0,
+              lastUserPrompt: (prog && prog.lastUserPrompt) || '',
+              thoughtHeader: (prog && prog.thoughtHeader) || '',
+              responseCount: (prog && prog.responseCount) || 0,
+              userTurnCount: (prog && prog.userTurnCount) || 0,
+              generatedFilesInLastTurn: (prog && prog.generatedFilesInLastTurn) || 0,
+              lastTurnGeneratedFiles: (prog && prog.lastTurnGeneratedFiles) || [],
+              hasImagesInLastTurn: (prog && prog.hasImagesInLastTurn) || 0,
+              phase: (prog && prog.phase) || '',
+              error: (insp && insp.error) || (prog ? '' : 'Read-only history inspection failed.')
+            });
+          } else {
+            wsSend({
+              type: 'CONVERSATION_OPENED',
+              requestId: msg.requestId || null,
+              ok: false,
+              readOnly: true,
+              error: 'Cannot read history without a conversation URL while a Task is running.'
+            });
+          }
         } else if (chosen.url) {
           const targetConvId = chosen.id || extractConvIdFromUrl(chosen.url);
           const currentConvId = extractConvIdFromUrl(tab.url || '');
@@ -1734,10 +1830,12 @@
           lastTabInfo.conversationTitle = chosen.title || '';
           lastTabInfo.isNewChat = false;
 
+          if (!currentConvId || currentConvId !== targetConvId) {
+            await chrome.tabs.update(tab.id, { url: chosen.url });
+            await waitForTabComplete(tab.id, 15000, targetConvId);
+          }
+
           if (rpcHistory && rpcHistory.ok) {
-            if (!msg.readOnly && (!currentConvId || currentConvId !== targetConvId)) {
-              try { chrome.tabs.update(tab.id, { url: chosen.url }); } catch (e) { /* ignore */ }
-            }
             await sendHello({
               url: rpcHistory.url || chosen.url,
               conversationId: lastTabInfo.conversationId,
@@ -1762,10 +1860,6 @@
               phase: rpcHistory.phase || 'completed'
             });
           } else {
-            if (!currentConvId || currentConvId !== targetConvId) {
-              await chrome.tabs.update(tab.id, { url: chosen.url });
-              await waitForTabComplete(tab.id, 15000, targetConvId);
-            }
             const prog = await waitForHydratedProgress(tab, {
               full: true,
               exact: true,

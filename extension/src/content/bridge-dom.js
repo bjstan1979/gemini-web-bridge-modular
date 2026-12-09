@@ -41,13 +41,22 @@
     streamHasPayload: false,
     streamEndedCleanly: false,
     streamSeq: 0,
+    turnStreamCount: 0,
     sessionMeta: { at: '', bl: '', fSid: '' },
     onPayloadCallback: null
   };
+  function resetTurnNetState() {
+    netState.streamText = '';
+    netState.streamThought = '';
+    netState.streamHasPayload = false;
+    netState.streamEndedCleanly = false;
+    netState.turnStreamCount = 0;
+  }
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('message', function (ev) {
       try {
         if (!ev || ev.source !== window || !ev.data || ev.data.source !== 'gwb-net-observer') return;
+        if (typeof location !== 'undefined' && location.origin && location.origin !== 'null' && ev.origin && ev.origin !== location.origin) return;
         const d = ev.data;
         if (typeof d.activeStreams === 'number') netState.activeStreams = Math.max(0, d.activeStreams);
         if (typeof d.lastStreamEndedAt === 'number' && d.lastStreamEndedAt > 0) netState.lastStreamEndedAt = d.lastStreamEndedAt;
@@ -59,6 +68,7 @@
         }
         if (d.event === 'net_start' && d.isGenStream) {
           netState.streamSeq++;
+          netState.turnStreamCount++;
           netState.streamEndedCleanly = false;
           netState.lastChunkAt = Date.now();
           return;
@@ -2373,6 +2383,9 @@
       sendBridgeEvent({ type: 'TURN_STAGE', turnId: turnId, stage: 'sending' });
 
       // 4) Click Send (or fallback Enter)
+      // Reset per-turn network stream state BEFORE submitting so fast responses
+      // arriving during the submit-ack window are never wiped out.
+      resetTurnNetState();
       let sent = false;
       const sendDeadline = Date.now() + 5000;
       while (Date.now() < sendDeadline) {
@@ -2418,6 +2431,7 @@
       }
       const hasAck = function () {
         if (isStopButtonVisible()) return true;
+        if (netState.streamHasPayload || netState.activeStreams > 0) return true;
         if (getResponseContainers().length > beforeRespCount) return true;
         if (countExistingUserTurns() > existingUserTurns) return true;
         if (composerCleared) return true;
@@ -2538,10 +2552,6 @@
       await new Promise(function (resolve, reject) {
         let finished = false;
         let pollTimer = 0;
-        netState.streamText = '';
-        netState.streamThought = '';
-        netState.streamHasPayload = false;
-        netState.streamEndedCleanly = false;
         let mutTimer = 0;
         let observer = null;
 
@@ -2677,9 +2687,11 @@
             }
           }
 
-          // Extract current Markdown: prefer raw StreamGenerate network stream (zero DOM scraping),
-          // automatically falling back to DOM extraction when network payload is unavailable.
-          const netMdNow = (netState.streamHasPayload && netState.streamText) ? netState.streamText : '';
+          // Extract current Markdown: prefer raw StreamGenerate network stream on single-stream turns
+          // (zero DOM scraping), falling back to DOM extraction on multi-stream Task turns or when
+          // network payload is unavailable.
+          const isMultiStreamTurn = netState.turnStreamCount > 1;
+          const netMdNow = (!isMultiStreamTurn && netState.streamHasPayload && netState.streamText) ? netState.streamText : '';
           if (netMdNow || targetResp) {
             const usingNetStream = !!netMdNow;
             const rawMd = usingNetStream ? netMdNow : extractResponseMarkdown(targetResp);
@@ -2780,6 +2792,10 @@
           });
         }
         pollTimer = setInterval(checkProgress, 50);
+        // Immediately consume any fast StreamGenerate payload that arrived during submit-ack.
+        if (netState.streamHasPayload) {
+          checkProgress();
+        }
       });
 
       if (turnState.cancelled) return;
@@ -2800,7 +2816,13 @@
       // 7) Emit TURN_DONE (always do one final DOM read in case trailing chars or reflow rendered right at settle)
       if ((targetResp || netState.streamText) && !turnState.cancelled) {
         const domFreshMd = targetResp ? extractResponseMarkdown(targetResp) : '';
-        const freshMd = (netState.streamHasPayload && netState.streamText && netState.streamText.length >= domFreshMd.length)
+        const preferNetFinal = (
+          netState.turnStreamCount <= 1 &&
+          netState.streamHasPayload &&
+          netState.streamText &&
+          netState.streamText.length >= domFreshMd.length
+        );
+        const freshMd = preferNetFinal
           ? netState.streamText
           : (domFreshMd || netState.streamText);
         if (freshMd && freshMd !== lastText) {
@@ -2815,7 +2837,7 @@
           }
           lastText = freshMd;
         } else if (!lastText) {
-          lastText = freshMd || normText(targetResp.innerText || '');
+          lastText = freshMd || (targetResp ? normText(targetResp.innerText || '') : '');
         }
       }
       if (turnState.cancelled) return;
@@ -2991,10 +3013,16 @@
 
     if (msg.type === 'BRIDGE_GET_RPC_META') {
       (async function () {
-        if (!netState.sessionMeta.at && typeof window !== 'undefined' && typeof window.postMessage === 'function') {
+        if (
+          !netState.sessionMeta.at &&
+          typeof window !== 'undefined' &&
+          typeof window.postMessage === 'function' &&
+          typeof location !== 'undefined' &&
+          location.origin &&
+          location.origin !== 'null'
+        ) {
           try {
-            const origin = (location && location.origin && location.origin !== 'null') ? location.origin : '*';
-            window.postMessage({ source: 'gwb-bridge-dom', type: 'gwb-net-rpc-meta-req', requestId: String(Date.now()) }, origin);
+            window.postMessage({ source: 'gwb-bridge-dom', type: 'gwb-net-rpc-meta-req', requestId: String(Date.now()) }, location.origin);
           } catch (e) { /* ignore */ }
           await sleep(120);
         }

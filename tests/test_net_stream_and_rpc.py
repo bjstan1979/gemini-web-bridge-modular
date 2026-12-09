@@ -97,3 +97,5 @@ def test_history_is_readonly_when_task_turn_lock_is_active(monkeypatch: pytest.M
     assert "历史会话 2" in rendered
     assert "历史问题原文" in rendered
     assert "历史回复完整 Markdown" in rendered
+    assert "当前仍有 Task 运行中" in rendered
+    assert "接下来直接输入消息即可在该历史会话中继续对话" not in rendered

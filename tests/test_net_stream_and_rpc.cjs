@@ -142,6 +142,42 @@ async function testTurnFsmFastNetSettleAndAlwaysAllowGuard() {
     elapsedMs: 5000,
   });
   assert.equal(sBlocked.canFinish, false, 'confirmation card must block completion until Always Allow clicks it');
+
+  // Active spinner after Stream 1 ends must still get spinner grace instead of finishing at 250ms
+  const fsm3 = createTurnFSM({ settleMs: 1600 });
+  fsm3.markActivity();
+  const sSpinEarly = fsm3.step({
+    now: 1000,
+    stopVisible: false,
+    activeCardsCount: 0,
+    toolExecSpinning: false,
+    spinning: true,
+    hasToolCardInResp: false,
+    toolCardCount: 0,
+    netActiveStreams: 0,
+    netStreamCleanEnd: true,
+    hasText: true,
+    hasResponseContent: true,
+    idleMs: 260,
+    elapsedMs: 1000,
+  });
+  assert.equal(sSpinEarly.canFinish, false, 'active spinner after clean stream end must not finish at 260ms');
+  const sSpinGrace = fsm3.step({
+    now: 2600,
+    stopVisible: false,
+    activeCardsCount: 0,
+    toolExecSpinning: false,
+    spinning: true,
+    hasToolCardInResp: false,
+    toolCardCount: 0,
+    netActiveStreams: 0,
+    netStreamCleanEnd: true,
+    hasText: true,
+    hasResponseContent: true,
+    idleMs: 1600,
+    elapsedMs: 2600,
+  });
+  assert.equal(sSpinGrace.canFinish, true, 'static spinner should still settle once netSpinnerGraceMs elapses');
 }
 
 async function testNetObserverParsesFetchStream() {
@@ -319,6 +355,172 @@ async function testBridgeWsRpcHistoryDoesNotDisturbTaskTab() {
     assert.equal(openResp.lastUserPrompt, 'Prompt via RPC\nLine 2');
     assert.equal(openResp.lastReply, 'Exact RPC markdown reply');
     assert.equal(tabUpdateCalls, 0, 'readOnly RPC history must not navigate or interrupt running Task tab');
+    const badHello = sentMsgs.find((m) => m.type === 'HELLO' && m.conversationId === 'rpcchat1');
+    assert.equal(badHello, undefined, 'readOnly RPC history must not emit HELLO overwriting active Task tab');
+  } finally {
+    for (const id of activeIntervals) clearInterval(id);
+    for (const id of activeTimeouts) clearTimeout(id);
+    if (wsSock) wsSock.close();
+  }
+}
+
+async function testBridgeWsAccountPrefix400RetryAndReadOnlyFallbackSafety() {
+  const wsCode = fs.readFileSync(path.join(ROOT, 'extension', 'src', 'background', 'bridge-ws.js'), 'utf8');
+  const sentMsgs = [];
+  const activeIntervals = [];
+  const activeTimeouts = [];
+  const fetchedUrls = [];
+  let metaCalls = 0;
+  let activeTabUpdates = 0;
+  let tempTabCreated = 0;
+  let tempTabRemoved = 0;
+  let updateCompletedBeforeOpenSent = false;
+  let wsSock = null;
+
+  function FakeWebSocket(url) {
+    this.url = url;
+    this.readyState = 1;
+    this.send = (raw) => sentMsgs.push(JSON.parse(raw));
+    this.close = () => { this.readyState = 3; };
+    wsSock = this;
+    const self = this;
+    activeTimeouts.push(setTimeout(() => { if (self.onopen) self.onopen(); }, 5));
+  }
+  FakeWebSocket.CONNECTING = 0;
+  FakeWebSocket.OPEN = 1;
+  FakeWebSocket.CLOSED = 3;
+
+  const listRaw = ")]}'\n\n" + makeWrbFrame('MaZiqc', [
+    null, null, [['c_acct1chat', 'Account 1 Chat', [1730000000]]],
+  ]);
+  const turnsRaw = ")]}'\n\n" + makeWrbFrame('hNvQHb', [[
+    [['c_acct1chat', 'r_1'], null, [['Acct 1 prompt']], [[['rc_1', ['Acct 1 reply']]]], [1730000100]],
+  ]]);
+  let listFetchCount = 0;
+  let forceTurnsRpcFail = false;
+
+  const sandbox = {
+    console,
+    URL,
+    URLSearchParams,
+    WebSocket: FakeWebSocket,
+    GWB_RPC_PARSER: rpcParser,
+    fetch: async (url) => {
+      const u = String(url);
+      fetchedUrls.push(u);
+      if (u.includes('rpcids=MaZiqc')) {
+        listFetchCount++;
+        // First attempt returns HTTP 400 (stale SNlM0e); must invalidate cache and retry once!
+        if (listFetchCount === 1) {
+          return { ok: false, status: 400, text: async () => '' };
+        }
+        return { ok: true, status: 200, text: async () => listRaw };
+      }
+      if (u.includes('rpcids=hNvQHb')) {
+        if (forceTurnsRpcFail) {
+          return { ok: false, status: 500, text: async () => '' };
+        }
+        return { ok: true, status: 200, text: async () => turnsRaw };
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    },
+    setTimeout: (fn, ms) => { const id = setTimeout(fn, ms); activeTimeouts.push(id); return id; },
+    clearTimeout,
+    setInterval: (fn, ms) => { const id = setInterval(fn, ms); activeIntervals.push(id); return id; },
+    clearInterval,
+    GEMINI_BRIDGE_BOOTSTRAP: { wsUrl: 'ws://127.0.0.1:18765/ws/extension', token: 'tok', profileId: 'default' },
+    chrome: {
+      storage: { local: { get: async () => ({}), set: async () => {} }, session: { get: async () => ({}), set: async () => {} } },
+      alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+      runtime: {
+        lastError: null,
+        getManifest: () => ({ version: '1.5.0' }),
+        onMessage: { addListener: () => {} },
+        onStartup: { addListener: () => {} },
+        onInstalled: { addListener: () => {} },
+      },
+      tabs: {
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
+        query: async () => [{ id: 10, active: true, status: 'complete', url: 'https://gemini.google.com/u/1/app/running_task' }],
+        get: (id, cb) => cb({ id, active: id === 10, status: 'complete', url: 'https://gemini.google.com/u/1/app/acct1chat' }),
+        create: async (opts) => { tempTabCreated++; return { id: 99, active: false, status: 'complete', url: opts.url }; },
+        remove: async () => { tempTabRemoved++; },
+        update: async () => {
+          activeTabUpdates++;
+          await new Promise((r) => setTimeout(r, 40));
+          updateCompletedBeforeOpenSent = !sentMsgs.some((m) => m.requestId === 'req_open_switch');
+          return { id: 10, status: 'complete', url: 'https://gemini.google.com/u/1/app/acct1chat' };
+        },
+        sendMessage: (tabId, msg, cb) => {
+          if (msg.type === 'BRIDGE_GET_RPC_META') {
+            metaCalls++;
+            return cb({ ok: true, meta: { at: 'at_tok_' + metaCalls, bl: 'bl_1', fSid: '999' } });
+          }
+          if (msg.type === 'BRIDGE_CONVERSATION_PROGRESS') {
+            return cb({
+              ok: true,
+              conversationId: 'acct1chat',
+              url: 'https://gemini.google.com/u/1/app/acct1chat',
+              title: 'Account 1 Chat',
+              userTurnCount: 1,
+              responseCount: 1,
+              lastUserPrompt: 'Temp tab prompt',
+              answerPreview: 'Temp tab reply',
+              answerChars: 14,
+              phase: 'completed',
+            });
+          }
+          return cb({ ok: true, editorReady: true, url: 'https://gemini.google.com/u/1/app/running_task', conversationId: 'running_task', conversationTitle: 'Running', isNewChat: false });
+        },
+      },
+      scripting: { executeScript: async () => [] },
+    },
+  };
+  sandbox.self = sandbox;
+  sandbox.globalThis = sandbox;
+
+  try {
+    vm.runInNewContext(wsCode, sandbox, { filename: 'bridge-ws.js' });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 1) /u/1/ account prefix routing + HTTP 400 cache invalidation & retry
+    wsSock.onmessage({ data: JSON.stringify({ type: 'LIST_CONVERSATIONS', requestId: 'req_u1_list' }) });
+    const d1 = Date.now() + 2000;
+    while (Date.now() < d1 && !sentMsgs.some((m) => m.requestId === 'req_u1_list')) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const listResp = sentMsgs.find((m) => m.requestId === 'req_u1_list');
+    assert.ok(listResp && listResp.ok === true && listResp.source === 'rpc');
+    assert.equal(listFetchCount, 2, 'HTTP 400 must invalidate cachedRpcMeta and retry once');
+    assert.equal(metaCalls, 2, 'fresh RPC meta must be fetched after HTTP 400');
+    assert.ok(fetchedUrls[0].startsWith('https://gemini.google.com/u/1/_/BardChatUi/data/batchexecute?'), 'must preserve /u/1/ account prefix');
+    assert.equal(listResp.items[0].url, 'https://gemini.google.com/u/1/app/acct1chat');
+
+    // 2) readOnly: true + RPC failure must NOT navigate active tab 10; must use isolated temp tab instead
+    forceTurnsRpcFail = true;
+    wsSock.onmessage({ data: JSON.stringify({ type: 'OPEN_CONVERSATION', target: '1', readOnly: true, requestId: 'req_ro_fallback' }) });
+    const d2 = Date.now() + 3000;
+    while (Date.now() < d2 && !sentMsgs.some((m) => m.requestId === 'req_ro_fallback')) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const roFallback = sentMsgs.find((m) => m.requestId === 'req_ro_fallback');
+    assert.ok(roFallback && roFallback.ok === true && roFallback.readOnly === true);
+    assert.equal(activeTabUpdates, 0, 'readOnly fallback must never navigate the active Task tab');
+    assert.equal(tempTabCreated, 1, 'readOnly fallback should inspect via an isolated inactive temp tab');
+    assert.equal(tempTabRemoved, 1, 'isolated temp tab must be closed afterwards');
+    assert.equal(roFallback.lastReply, 'Temp tab reply');
+
+    // 3) Non-readOnly switch via RPC must await chrome.tabs.update before emitting CONVERSATION_OPENED
+    forceTurnsRpcFail = false;
+    wsSock.onmessage({ data: JSON.stringify({ type: 'OPEN_CONVERSATION', target: '1', readOnly: false, requestId: 'req_open_switch' }) });
+    const d3 = Date.now() + 2000;
+    while (Date.now() < d3 && !sentMsgs.some((m) => m.requestId === 'req_open_switch')) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const swResp = sentMsgs.find((m) => m.requestId === 'req_open_switch');
+    assert.ok(swResp && swResp.ok === true && swResp.source === 'rpc');
+    assert.equal(activeTabUpdates, 1, 'non-readOnly switch must navigate active tab');
+    assert.equal(updateCompletedBeforeOpenSent, true, 'tab navigation must be awaited before CONVERSATION_OPENED is sent');
   } finally {
     for (const id of activeIntervals) clearInterval(id);
     for (const id of activeTimeouts) clearTimeout(id);
@@ -331,6 +533,7 @@ async function testBridgeWsRpcHistoryDoesNotDisturbTaskTab() {
   await testTurnFsmFastNetSettleAndAlwaysAllowGuard();
   await testNetObserverParsesFetchStream();
   await testBridgeWsRpcHistoryDoesNotDisturbTaskTab();
+  await testBridgeWsAccountPrefix400RetryAndReadOnlyFallbackSafety();
   console.log('test_net_stream_and_rpc.cjs: ALL PASSED');
 })().catch((err) => {
   console.error(err);

@@ -22,6 +22,16 @@
   }
 
   /**
+   * Extract optional Google multi-account URL prefix (e.g. "/u/1") from a Gemini URL.
+   */
+  function extractAccountPrefix(urlStr) {
+    const m = String(urlStr || '').match(/^https?:\/\/(?:[^/]+\.)?gemini\.google\.com(\/u\/\d+)(?:\/|$)/i);
+    return m ? m[1] : '';
+  }
+
+  const MAX_STREAM_BUFFER_CHARS = 8 * 1024 * 1024;
+
+  /**
    * Parse complete JSON array frames from a Google length-prefixed / line-delimited
    * RPC response body (used by both StreamGenerate and batchexecute with rt=c).
    */
@@ -50,6 +60,11 @@
 
     function push(chunkText, isFinal) {
       if (chunkText) buffer += String(chunkText);
+      if (buffer.length > MAX_STREAM_BUFFER_CHARS) {
+        // Guard against malformed/unbounded streams without newlines.
+        const lastNl = buffer.lastIndexOf('\n');
+        buffer = lastNl !== -1 ? buffer.slice(lastNl + 1) : buffer.slice(-MAX_STREAM_BUFFER_CHARS);
+      }
       if (!strippedPrefix && buffer.length >= 4) {
         buffer = stripXssiPrefix(buffer);
         strippedPrefix = true;
@@ -160,9 +175,10 @@
   /**
    * Parse `batchexecute` MaZiqc response into normalized conversation list items.
    */
-  function parseBatchConversationsList(rawText, activeConvId) {
+  function parseBatchConversationsList(rawText, activeConvId, accountPrefix) {
     const frames = parseRpcFrames(rawText);
     const activeNorm = normalizeConvId(activeConvId);
+    const prefix = /^\/u\/\d+$/.test(String(accountPrefix || '')) ? String(accountPrefix) : '';
     const items = [];
     const seen = new Set();
 
@@ -188,7 +204,7 @@
             items.push({
               id: id,
               title: title,
-              url: 'https://gemini.google.com/app/' + id,
+              url: 'https://gemini.google.com' + prefix + '/app/' + id,
               active: !!(activeNorm && activeNorm === id)
             });
             if (items.length >= 25) return items;
@@ -202,9 +218,10 @@
   /**
    * Parse `batchexecute` hNvQHb response into exact, untruncated conversation turns.
    */
-  function parseBatchConversationTurns(rawText, convId) {
+  function parseBatchConversationTurns(rawText, convId, accountPrefix) {
     const frames = parseRpcFrames(rawText);
     const normId = normalizeConvId(convId);
+    const prefix = /^\/u\/\d+$/.test(String(accountPrefix || '')) ? String(accountPrefix) : '';
     const rawTurns = [];
 
     for (let f = 0; f < frames.length; f++) {
@@ -286,7 +303,7 @@
     return {
       ok: true,
       conversationId: normId,
-      url: normId ? ('https://gemini.google.com/app/' + normId) : '',
+      url: normId ? ('https://gemini.google.com' + prefix + '/app/' + normId) : '',
       turns: turns,
       userTurnCount: turns.filter(function (t) { return !!t.userPrompt; }).length,
       responseCount: turns.filter(function (t) { return !!t.assistantReply; }).length,
@@ -317,6 +334,7 @@
   const api = Object.freeze({
     stripXssiPrefix: stripXssiPrefix,
     normalizeConvId: normalizeConvId,
+    extractAccountPrefix: extractAccountPrefix,
     parseRpcFrames: parseRpcFrames,
     createStreamFrameDecoder: createStreamFrameDecoder,
     extractWrbPayloads: extractWrbPayloads,

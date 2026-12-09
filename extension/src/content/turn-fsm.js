@@ -24,7 +24,8 @@
     const cfg = opts || {};
     const settleMs = Number(cfg.settleMs !== undefined ? cfg.settleMs : 1600);
     const netStreamSettleMs = Number(cfg.netStreamSettleMs !== undefined ? cfg.netStreamSettleMs : 250);
-    const netToolSettleMs = Number(cfg.netToolSettleMs !== undefined ? cfg.netToolSettleMs : 800);
+    const netToolSettleMs = Number(cfg.netToolSettleMs !== undefined ? cfg.netToolSettleMs : 1500);
+    const netSpinnerGraceMs = Number(cfg.netSpinnerGraceMs !== undefined ? cfg.netSpinnerGraceMs : 1500);
     const toolHandoffGraceMs = Number(cfg.toolHandoffGraceMs !== undefined ? cfg.toolHandoffGraceMs : 3500);
     const staticSpinnerGraceMs = Number(cfg.staticSpinnerGraceMs !== undefined ? cfg.staticSpinnerGraceMs : 6000);
     const approvalNoticeMs = Number(cfg.approvalNoticeMs !== undefined ? cfg.approvalNoticeMs : 2500);
@@ -121,7 +122,10 @@
         const effectiveSettleMs = netStreamCleanEnd
           ? Math.min(baseSettleMs, (hadApprovalCard || toolOrApprovalSeen) ? netToolSettleMs : netStreamSettleMs)
           : baseSettleMs;
-        const nonToolSpinnerBlocking = !netStreamCleanEnd && spinning && !toolExecSpinning && effectiveIdleMs < Math.max(effectiveSettleMs, staticSpinnerGraceMs);
+        const spinnerGrace = netStreamCleanEnd
+          ? Math.min(staticSpinnerGraceMs, Math.max(effectiveSettleMs, netSpinnerGraceMs))
+          : Math.max(effectiveSettleMs, staticSpinnerGraceMs);
+        const nonToolSpinnerBlocking = spinning && !toolExecSpinning && effectiveIdleMs < spinnerGrace;
 
         const canFinish = (
           !stopVisible &&
