@@ -32,7 +32,7 @@
   },
   "stream": {
     "settle_ms": 1000,
-    "turn_timeout_s": 600
+    "turn_timeout_s": 3600
   },
   "context_guard": {
     "soft_warn_turns": 30,

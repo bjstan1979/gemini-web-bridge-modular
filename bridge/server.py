@@ -144,7 +144,7 @@ def load_config() -> Dict[str, Any]:
             "extra_prefix_scope": "first_turn",
         },
         "media": {"auto_open_image": False, "min_capture_px": 128},
-        "stream": {"settle_ms": 1000, "turn_timeout_s": 600},
+        "stream": {"settle_ms": 1000, "turn_timeout_s": 3600},
         "context_guard": {
             "soft_warn_turns": 30,
             "soft_warn_tokens": 120000,
@@ -793,7 +793,10 @@ async def execute_web_turn(
     mcp = state.resolve_prefix_settings()
     stream_cfg = state.config.get("stream") or {}
     media_cfg = state.config.get("media") or {}
-    timeout_s = float(stream_cfg.get("turn_timeout_s") or 600)
+    # 3600s: long review/repo-wide turns legitimately exceed 10 minutes.
+    # A shorter cap aborts the CLI wait while Gemini keeps working, which looks
+    # like a failure and strands the finished answer. Keep this generous.
+    timeout_s = float(stream_cfg.get("turn_timeout_s") or 3600)
 
     payload = {
         "type": "SEND_PROMPT",
