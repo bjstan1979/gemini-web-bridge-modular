@@ -215,12 +215,10 @@ def test_goal_runner_evidence_gated_verify_and_handoff(tmp_path: Path) -> None:
             cooldown_s=0.0,
             verify_cmd=verify_cmd,
             auto_checkpoint=False,
-            auto_handoff_pct=80,
         ),
     )
 
     prompts_seen = []
-    handoff_calls = []
 
     def fake_send_turn(prompt: str):
         prompts_seen.append(prompt)
@@ -232,31 +230,24 @@ def test_goal_runner_evidence_gated_verify_and_handoff(tmp_path: Path) -> None:
         return 0, f"Fixed now.\n{DONE_MARKER}"
 
     def fake_fetch_state():
-        # Trigger auto_handoff right before turn 2
-        tokens = 210_000 if len(prompts_seen) >= 1 else 10_000
+        # A huge estimated context used to trigger an automatic /handoff.
+        # That path is gone: the loop must just continue.
         return {
             "usage": {"official": {"currentPct": 20}},
-            "session": {"est_total_tokens": tokens, "hard_warn_tokens": 250_000, "guard_level": "ok"},
+            "session": {"turn_count": 99},
         }
-
-    def fake_handoff():
-        handoff_calls.append(True)
-        return True, "handoffs/mock.md"
 
     final = run_goal_loop(
         state=state,
         goals_dir=goals_dir,
         send_turn=fake_send_turn,
         fetch_state=fake_fetch_state,
-        trigger_handoff=fake_handoff,
         log=lambda _: None,
         sleep_fn=lambda _: None,
     )
 
     assert final.status == "completed"
     assert final.current_turn == 2
-    assert final.handoff_count == 1
-    assert len(handoff_calls) == 1
     assert "Completion REJECTED" in prompts_seen[1]
     assert load_goal(goals_dir, "goal_test_verify").status == "completed"
 
@@ -276,7 +267,6 @@ def test_goal_runner_quota_pause_and_resume_with_steering(tmp_path: Path) -> Non
         goals_dir=goals_dir,
         send_turn=lambda _: (0, "should not run"),
         fetch_state=lambda: {"usage": {"official": {"currentPct": 92}}, "session": {}},
-        trigger_handoff=lambda: (True, "ok"),
         log=lambda _: None,
         sleep_fn=lambda _: None,
     )
@@ -299,7 +289,6 @@ def test_goal_runner_quota_pause_and_resume_with_steering(tmp_path: Path) -> Non
         goals_dir=goals_dir,
         send_turn=resume_send,
         fetch_state=lambda: {"usage": {"official": {"currentPct": 30}}, "session": {}},
-        trigger_handoff=lambda: (True, "ok"),
         log=lambda _: None,
         sleep_fn=lambda _: None,
     )
@@ -321,7 +310,6 @@ def test_goal_runner_circuit_breaker_and_ctrl_c(tmp_path: Path) -> None:
         goals_dir=goals_dir,
         send_turn=lambda _: (1, ""),
         fetch_state=lambda: {},
-        trigger_handoff=lambda: (True, "ok"),
         log=lambda _: None,
         sleep_fn=lambda _: None,
     )
@@ -340,7 +328,6 @@ def test_goal_runner_circuit_breaker_and_ctrl_c(tmp_path: Path) -> None:
         goals_dir=goals_dir,
         send_turn=lambda _: (130, ""),
         fetch_state=lambda: {},
-        trigger_handoff=lambda: (True, "ok"),
         log=lambda _: None,
         sleep_fn=lambda _: None,
     )

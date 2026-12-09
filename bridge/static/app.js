@@ -30,9 +30,8 @@
       lblWebMode: '模式',
       chatModeChat: 'Chat（默认对话）',
       chatModeTask: 'Task（自主任务）',
-      secContext: '会话上下文护栏',
+      secSessionOps: '会话操作',
       turnsUnit: '轮',
-      toolCards: '工具卡片',
       handoffQueued: '已暂存交接摘要（下轮自动注入）',
       btnHandoff: '一键滚存交接 (/handoff)',
       btnRollingOver: '正在滚存交接...',
@@ -132,9 +131,8 @@
       lblWebMode: 'Mode',
       chatModeChat: 'Chat (Default)',
       chatModeTask: 'Task (Agentic)',
-      secContext: 'Session Context Meter',
+      secSessionOps: 'Session Actions',
       turnsUnit: 'turns',
-      toolCards: 'Tool cards',
       handoffQueued: 'Handoff brief queued for next turn',
       btnHandoff: 'Handoff Rollover (/handoff)',
       btnRollingOver: 'Rolling over...',
@@ -328,17 +326,12 @@
       b.classList.toggle('active', b.dataset.chatmode === liveMode);
     });
 
-    // Context meter
+    // Session meta: only the two facts that still mean something to the user.
     const sess = st.session || {};
-    const estTok = sess.est_total_tokens || 0;
-    const hardTok = sess.hard_warn_tokens || 250000;
-    const pct = Math.min(100, Math.round((estTok / hardTok) * 100));
-    $('contextSummary').textContent = `${sess.turn_count || 0} ${tr('turnsUnit')} · ~${Math.round(estTok / 1000)}K / ${Math.round(hardTok / 1000)}K`;
-    const bar = $('contextBar');
-    bar.style.width = pct + '%';
-    bar.className = 'meter-fill ' + (sess.guard_level === 'hard' ? 'hard' : sess.guard_level === 'soft' ? 'soft' : '');
-    $('toolCardStat').textContent = `${tr('toolCards')}: ${sess.tool_card_count || 0}`;
-    $('handoffBadge').textContent = sess.has_pending_handoff ? tr('handoffQueued') : '';
+    const turnCount = sess.turn_count || 0;
+    $('sessionMeta').textContent = sess.has_pending_handoff
+      ? tr('handoffQueued')
+      : (turnCount ? `${turnCount} ${tr('turnsUnit')}` : '');
 
     // Official Usage + Local Ledger
     const usage = st.usage || {};

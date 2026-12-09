@@ -104,25 +104,37 @@ def test_companion_js_has_no_mcp_plumbing() -> None:
 # ------------------------------------------------------------- auto-handoff removed
 
 
-def test_auto_handoff_removed_from_context_guard() -> None:
+def test_context_guard_removed_entirely() -> None:
     src = _read(SERVER_PY)
-    assert "auto_handoff" not in src, "automatic rollover was reintroduced"
-    assert "handoff_prompt" in src, "the manual handoff prompt must remain"
+    assert "context_guard" not in src
+    assert "context_guard_footer" not in src
+    assert "auto_handoff" not in src
+    assert "guard_level" not in src
+    # Manual handoff still has its prompt, under the new key.
+    assert '"handoff"' in src
 
 
 def test_auto_handoff_gone_from_configs() -> None:
     if not CONFIG_EXAMPLE.exists():
         pytest.skip("config.example.json missing")
     cfg = json.loads(_read(CONFIG_EXAMPLE))
-    cg = cfg.get("context_guard") or {}
-    assert "auto_handoff" not in cg
+    assert "context_guard" not in cfg
+    assert "handoff" in cfg and "prompt" in cfg["handoff"]
 
 
-def test_companion_ui_has_no_auto_handoff_toggle() -> None:
+def test_companion_ui_has_no_context_meter() -> None:
     html = _read(INDEX_HTML)
-    assert "cfgAutoHandoff" not in html
-    # Manual handoff stays available.
+    for stale in ("cfgAutoHandoff", "contextSummary", "contextBar", "toolCardStat", "handoffBadge"):
+        assert stale not in html, f"{stale} is still in the companion UI"
+    # Manual handoff and new-chat stay available.
     assert "btnHandoff" in html
+    assert "btnNewChat" in html
+
+
+def test_goal_runner_does_not_auto_handoff() -> None:
+    src = _read(REPO_ROOT / "bridge" / "features" / "goal_runner.py")
+    assert "auto_handoff_pct" not in src
+    assert "trigger_handoff" not in src
 
 
 def test_manual_handoff_endpoint_still_exists() -> None:

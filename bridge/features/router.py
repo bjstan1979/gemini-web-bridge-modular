@@ -110,17 +110,6 @@ class FeatureRouter:
                 console.print(f"[#64748b]已加载项目记忆: {mem.path.name}[/]")
         return prompt
 
-    def _trigger_handoff(self, client: httpx.Client, base_url: str) -> Tuple[bool, str]:
-        try:
-            r = client.post(f"{base_url}/api/session/handoff", timeout=180.0)
-            data = r.json() if r.status_code == 200 else {}
-            if data.get("ok"):
-                self.reset_session_memory_flag()
-                return True, str(data.get("handoff_path") or "handoff ok")
-            return False, str(data.get("error") or f"HTTP {r.status_code}")
-        except Exception as exc:
-            return False, str(exc)
-
     def handle_command(
         self,
         user_in: str,
@@ -389,7 +378,6 @@ class FeatureRouter:
                 goals_dir=self.goals_dir,
                 send_turn=send_turn,
                 fetch_state=fetch_state,
-                trigger_handoff=lambda: self._trigger_handoff(client, base_url),
                 log=lambda m: console.print(m),
             )
             return True, None
@@ -459,7 +447,7 @@ class FeatureRouter:
             console.print(
                 Panel(
                     f"ID: {g.goal_id}\n"
-                    f"状态: {g.status}  ·  轮数: {g.current_turn}/{g.config.max_turns}  ·  Handoff次数: {g.handoff_count}\n"
+                    f"状态: {g.status}  ·  轮数: {g.current_turn}/{g.config.max_turns}\n"
                     f"验收命令: {g.config.verify_cmd or '(无)'}  ·  快照: {g.checkpoint_id or '(无)'}\n"
                     f"目标: {g.objective[:200]}\n"
                     f"停止原因: {g.stop_reason or '(无)'}",
@@ -483,7 +471,6 @@ class FeatureRouter:
                 goals_dir=self.goals_dir,
                 send_turn=send_turn,
                 fetch_state=fetch_state,
-                trigger_handoff=lambda: self._trigger_handoff(client, base_url),
                 log=lambda m: console.print(m),
             )
             return
@@ -504,6 +491,5 @@ class FeatureRouter:
             goals_dir=self.goals_dir,
             send_turn=send_turn,
             fetch_state=fetch_state,
-            trigger_handoff=lambda: self._trigger_handoff(client, base_url),
             log=lambda m: console.print(m),
         )

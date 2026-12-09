@@ -31,7 +31,6 @@ _FLAG_PATTERNS = {
     "max_turns": re.compile(r"(?:^|\s)--max(?:=|\s+)(\d+)"),
     "cooldown_s": re.compile(r"(?:^|\s)--cooldown(?:=|\s+)(\d+(?:\.\d+)?)"),
     "min_quota_pct": re.compile(r"(?:^|\s)--min-quota(?:=|\s+)(\d+)"),
-    "auto_handoff_pct": re.compile(r"(?:^|\s)--handoff-pct(?:=|\s+)(\d+)"),
 }
 
 
@@ -41,7 +40,6 @@ class GoalConfig:
     cooldown_s: float = 3.0
     min_quota_pct: int = 10
     max_consecutive_errors: int = 3
-    auto_handoff_pct: int = 80
     verify_cmd: str = ""
     verify_timeout_s: int = 180
     auto_checkpoint: bool = True
@@ -67,7 +65,6 @@ class GoalState:
     status: str = "running"  # running | completed | paused | failed | aborted
     current_turn: int = 0
     consecutive_errors: int = 0
-    handoff_count: int = 0
     checkpoint_id: str = ""
     stop_reason: str = ""
     created_at: str = field(default_factory=lambda: time.strftime("%Y-%m-%d %H:%M:%S"))
@@ -85,7 +82,6 @@ class GoalState:
             "status": self.status,
             "current_turn": self.current_turn,
             "consecutive_errors": self.consecutive_errors,
-            "handoff_count": self.handoff_count,
             "checkpoint_id": self.checkpoint_id,
             "stop_reason": self.stop_reason,
             "created_at": self.created_at,
@@ -103,7 +99,6 @@ class GoalState:
             cooldown_s=float(cfg_raw.get("cooldown_s", 3.0)),
             min_quota_pct=int(cfg_raw.get("min_quota_pct", 10)),
             max_consecutive_errors=int(cfg_raw.get("max_consecutive_errors", 3)),
-            auto_handoff_pct=int(cfg_raw.get("auto_handoff_pct", 80)),
             verify_cmd=str(cfg_raw.get("verify_cmd", "")),
             verify_timeout_s=int(cfg_raw.get("verify_timeout_s", 180)),
             auto_checkpoint=bool(cfg_raw.get("auto_checkpoint", True)),
@@ -129,7 +124,6 @@ class GoalState:
             status=str(data.get("status", "paused")),
             current_turn=int(data.get("current_turn", 0)),
             consecutive_errors=int(data.get("consecutive_errors", 0)),
-            handoff_count=int(data.get("handoff_count", 0)),
             checkpoint_id=str(data.get("checkpoint_id", "")),
             stop_reason=str(data.get("stop_reason", "")),
             created_at=str(data.get("created_at", "")),
@@ -158,7 +152,6 @@ def parse_goal_args(raw: str) -> Tuple[str, GoalConfig]:
         ("max_turns", "max_turns", int),
         ("cooldown_s", "cooldown_s", float),
         ("min_quota_pct", "min_quota_pct", int),
-        ("auto_handoff_pct", "auto_handoff_pct", int),
     ):
         m = _FLAG_PATTERNS[key].search(text)
         if m:
@@ -171,7 +164,6 @@ def parse_goal_args(raw: str) -> Tuple[str, GoalConfig]:
     cfg.max_turns = max(1, min(100, cfg.max_turns))
     cfg.cooldown_s = max(0.0, min(60.0, cfg.cooldown_s))
     cfg.min_quota_pct = max(0, min(90, cfg.min_quota_pct))
-    cfg.auto_handoff_pct = max(20, min(100, cfg.auto_handoff_pct))
     objective = re.sub(r"\s+", " ", text).strip()
     return objective, cfg
 
@@ -303,7 +295,6 @@ def _build_turn_prompt(state: GoalState, steering_note: Optional[str]) -> str:
 
 SendTurnFn = Callable[[str], Tuple[int, str]]
 FetchStateFn = Callable[[], Optional[Dict[str, Any]]]
-TriggerHandoffFn = Callable[[], Tuple[bool, str]]
 LogFn = Callable[[str], None]
 SleepFn = Callable[[float], None]
 
@@ -313,7 +304,6 @@ def run_goal_loop(
     goals_dir: Path,
     send_turn: SendTurnFn,
     fetch_state: FetchStateFn,
-    trigger_handoff: TriggerHandoffFn,
     log: LogFn,
     sleep_fn: SleepFn = time.sleep,
     verify_runner: Callable[[str, Path, int], Tuple[int, str]] = run_verify_command,
@@ -349,20 +339,6 @@ def run_goal_loop(
                 save_goal_state(goals_dir, state)
                 log(f"[bold #eab308]{state.stop_reason}[/] 可稍后使用 `/goal resume {state.goal_id}` 续跑。")
                 return state
-
-        sess = st.get("session") or {}
-        est_tok = int(sess.get("est_total_tokens") or 0)
-        hard_tok = max(1, int(sess.get("hard_warn_tokens") or 250000))
-        ctx_pct = (est_tok / hard_tok) * 100.0
-        guard_level = str(sess.get("guard_level") or "ok")
-        if state.current_turn > 0 and (guard_level == "hard" or ctx_pct >= state.config.auto_handoff_pct):
-            log(f"[#eab308]上下文占用 {ctx_pct:.0f}%，正在自动触发 /handoff 滚存新会话...[/]")
-            ok_ho, msg_ho = trigger_handoff()
-            if ok_ho:
-                state.handoff_count += 1
-                log(f"[#22c55e]自动 Handoff 完成 (#{state.handoff_count}):[/] {msg_ho}")
-            else:
-                log(f"[#eab308]自动 Handoff 未成功 ({msg_ho})，继续当前会话。[/]")
 
         # 2. Check mid-flight STEERING.md
         steering_note, new_mtime = _read_steering_update(cwd, state.last_steering_mtime)

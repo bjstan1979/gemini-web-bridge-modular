@@ -362,13 +362,11 @@ def build_bottom_toolbar(state_cache: Dict[str, Any], client: httpx.Client, base
     else:
         chunks.append("<style fg='#94a3b8'>网页余 待同步(/usage)</style>")
 
+    # The context-usage guard is gone, so the CLI no longer shows a percentage
+    # against a hard token budget -- just the turn count.
     turns = int(sess.get("turn_count") or 0)
-    est_tok = int(sess.get("est_total_tokens") or 0)
-    hard_tok = max(1, int(sess.get("hard_warn_tokens") or 250000))
-    ctx_pct = min(100, round(est_tok / hard_tok * 100))
-    level = sess.get("guard_level") or "ok"
-    ctx_col = "#ef4444" if (level == "hard" or ctx_pct >= 85) else ("#eab308" if (level == "soft" or ctx_pct >= 50) else "#60a5fa")
-    chunks.append(f"<style fg='{ctx_col}'>上下文 {turns}轮/{ctx_pct}%</style>")
+    if turns:
+        chunks.append(f"<style fg='#60a5fa'>上下文 {turns}轮</style>")
 
     chat_label, chat_is_new = _format_hud_chat_label(st, max_cols=_hud_chat_budget())
     if chat_label:
@@ -1380,10 +1378,8 @@ def _render_ansi_status_bar(st: Optional[Dict[str, Any]], *, busy: bool = True) 
         parts.append(f"\033[0m{BG}\033[38;2;148;163;184m网页余 待同步(/usage)")
 
     turns = int(sess.get("turn_count") or 0)
-    est_tok = int(sess.get("est_total_tokens") or 0)
-    hard_tok = max(1, int(sess.get("hard_warn_tokens") or 250000))
-    ctx_pct = min(100, round(est_tok / hard_tok * 100))
-    parts.append(f"\033[0m{BG}\033[38;2;96;165;250m上下文 {turns}轮/{ctx_pct}%")
+    if turns:
+        parts.append(f"\033[0m{BG}\033[38;2;96;165;250m上下文 {turns}轮")
 
     chat_label, chat_is_new = _format_hud_chat_label(st, max_cols=_hud_chat_budget())
     if chat_label:

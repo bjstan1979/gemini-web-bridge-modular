@@ -144,13 +144,10 @@ def load_config() -> Dict[str, Any]:
         },
         "media": {"auto_open_image": False, "min_capture_px": 128},
         "stream": {"settle_ms": 1000, "turn_timeout_s": 3600},
-        "context_guard": {
-            "soft_warn_turns": 30,
-            "soft_warn_tokens": 120000,
-            "hard_warn_turns": 60,
-            "hard_warn_tokens": 250000,
-            "est_tokens_per_tool_card": 2000,
-            "handoff_prompt": (
+        # Only the manual handoff prompt lives here now; the context-usage guard
+        # (thresholds, meter, automatic "run /handoff" nag) was removed.
+        "handoff": {
+            "prompt": (
                 "Summarize our current session into a compact handoff brief (<1200 words) for a fresh chat: "
                 "1) Goal & constraints, 2) Completed actions & verified facts (exact paths/hosts/ports), "
                 "3) Pending items & open errors, 4) Immediate next step. Do not call any tools."
@@ -306,20 +303,6 @@ class BridgeState:
 
     def snapshot(self) -> Dict[str, Any]:
         ext = self.get_active_extension()
-        cg = self.config.get("context_guard") or {}
-        t_per_card = int(cg.get("est_tokens_per_tool_card") or 2000)
-        est_total = self.session.total_est_tokens(t_per_card)
-        soft_tok = int(cg.get("soft_warn_tokens") or 120000)
-        hard_tok = int(cg.get("hard_warn_tokens") or 250000)
-        soft_turns = int(cg.get("soft_warn_turns") or 30)
-        hard_turns = int(cg.get("hard_warn_turns") or 60)
-
-        level = "ok"
-        if self.session.turn_count >= hard_turns or est_total >= hard_tok:
-            level = "hard"
-        elif self.session.turn_count >= soft_turns or est_total >= soft_tok:
-            level = "soft"
-
         cached_update = read_cached_update_status(
             PROJECT_ROOT,
             current_version=BRIDGE_VERSION,
@@ -376,12 +359,6 @@ class BridgeState:
                 "tool_card_count": self.session.tool_card_count,
                 "est_input_tokens": self.session.est_input_tokens,
                 "est_output_tokens": self.session.est_output_tokens,
-                "est_total_tokens": est_total,
-                "guard_level": level,
-                "soft_warn_turns": soft_turns,
-                "soft_warn_tokens": soft_tok,
-                "hard_warn_turns": hard_turns,
-                "hard_warn_tokens": hard_tok,
                 "has_pending_handoff": bool(self.session.pending_handoff_brief),
                 "last_handoff_path": self.session.last_handoff_path,
                 "busy": self.turn_lock.locked(),
@@ -522,7 +499,7 @@ def format_status_markdown() -> str:
         f"- **Active Gemini Web Model**: `{(ext or {}).get('active_model') or 'Unknown'}` | **Thinking Level**: `{(ext or {}).get('thinking_level') or 'Default'}` | **Mode**: `{(ext or {}).get('chat_mode') or 'Chat'}`",
         f"- **Active Tab**: `{(ext or {}).get('url') or 'None'}`",
 
-        f"- **Session Context**: {sess['turn_count']} turns, {sess['tool_card_count']} tool cards, ~{sess['est_total_tokens']:,} est tokens (`{sess['guard_level']}`)",
+        f"- **Session**: {sess['turn_count']} turns, {sess['tool_card_count']} tool cards",
         f"- **Local Ledger**: 5h={r5['turns']} turns / ~{r5['est_tokens']:,} tok | Today={td['turns']} turns / ~{td['est_tokens']:,} tok",
     ]
     if official.get("currentPct") is not None or official.get("weeklyPct") is not None:
@@ -1051,9 +1028,9 @@ async def execute_web_turn(
 
 async def perform_handoff(ext: ExtensionConnection) -> Tuple[bool, str, str]:
     """Summarize current Gemini Web session, save handoff markdown, open fresh chat, reset counters."""
-    cg = state.config.get("context_guard") or {}
+    ho = state.config.get("handoff") or {}
     handoff_prompt = str(
-        cg.get("handoff_prompt")
+        ho.get("prompt")
         or "Summarize our current session into a compact handoff brief (<1200 words) for a fresh chat. Do not call any tools."
     )
 
@@ -1084,7 +1061,7 @@ async def perform_handoff(ext: ExtensionConnection) -> Tuple[bool, str, str]:
         f"# Gemini Web Session Handoff ({stamp})\n\n"
         f"- Profile: `{state.active_profile_id()}`\n"
         f"- Previous turns: {state.session.turn_count}\n"
-        f"- Previous est tokens: ~{state.session.total_est_tokens(int(cg.get('est_tokens_per_tool_card') or 2000)):,}\n\n"
+        f"- Previous est tokens: ~{state.session.total_est_tokens():,}\n\n"
         f"---\n\n"
         f"{final_summary}\n"
     )
@@ -1133,28 +1110,6 @@ async def apply_default_mode_to_new_chat(ext: ExtensionConnection) -> str:
             return ext.chat_mode
     except Exception as exc:
         logger.warning("Failed to apply default mode %s after new chat: %s", desired, exc)
-    return ""
-
-
-def context_guard_footer() -> str:
-    cg = state.config.get("context_guard") or {}
-    t_per_card = int(cg.get("est_tokens_per_tool_card") or 2000)
-    est_total = state.session.total_est_tokens(t_per_card)
-    soft_turns = int(cg.get("soft_warn_turns") or 30)
-    soft_tok = int(cg.get("soft_warn_tokens") or 120000)
-    hard_turns = int(cg.get("hard_warn_turns") or 60)
-    hard_tok = int(cg.get("hard_warn_tokens") or 250000)
-
-    if state.session.turn_count >= hard_turns or est_total >= hard_tok:
-        return (
-            f"\n\n> [Context HARD limit: ~{est_total // 1000}K est / {state.session.turn_count} turns — "
-            f"strongly recommend running `/handoff` now to roll over to a fresh chat]"
-        )
-    if state.session.turn_count >= soft_turns or est_total >= soft_tok:
-        return (
-            f"\n\n> [Context: ~{est_total // 1000}K est / {state.session.turn_count} turns — "
-            f"run `/handoff` to roll over to a fresh chat]"
-        )
     return ""
 
 
@@ -1681,9 +1636,8 @@ async def stream_turn_chunks(
                     "candidatesTokenCount": out_t,
                     "totalTokenCount": in_t + out_t,
                 }
-                footer = context_guard_footer()
                 yield build_gemini_chunk(
-                    footer,
+                    "",
                     finish_reason="STOP",
                     usage_metadata=usage_meta,
                     model_version=model_alias,
@@ -2261,7 +2215,7 @@ async def api_update_config(request: Request) -> JSONResponse:
     if not isinstance(patch, dict):
         raise HTTPException(status_code=400, detail="Expected JSON object.")
 
-    for section in ("extra_prefix", "media", "stream", "context_guard", "ui"):
+    for section in ("extra_prefix", "media", "stream", "handoff", "ui"):
         if section in patch and isinstance(patch[section], dict):
             cur = dict(state.config.get(section) or {})
             cur.update(patch[section])
