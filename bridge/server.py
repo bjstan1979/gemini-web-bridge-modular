@@ -1847,8 +1847,11 @@ async def stream_turn_chunks(
         if reservation.needs_window and not slot.is_primary:
             win_ok, win_err = await _ensure_slot_window(ext, slot, new_chat=reservation.needs_new_chat)
             if not win_ok:
+                hint = ""
+                if "Unsupported bridge command" in str(win_err):
+                    hint = "（浏览器扩展仍为旧版，待现有任务结束后在 CLI 输入 `/reload` 一键热重载扩展，或在 `chrome://extensions` 点击刷新后重试）"
                 yield build_gemini_chunk(
-                    f"**Failed to open background slot `{slot.slot_id}`:** {win_err}",
+                    f"**Failed to open background slot `{slot.slot_id}`:** {win_err}{hint}",
                     finish_reason="STOP",
                     model_version=model_alias,
                 )
