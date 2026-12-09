@@ -323,6 +323,55 @@ body {
   word-break: break-all;
 }
 
+/* Send-with-attachments panel */
+.send-panel {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid #263449;
+}
+.pending-attach-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+  min-height: 20px;
+}
+.pending-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 4px 3px 8px;
+  background: var(--card-2);
+  border: 1px solid #2f4259;
+  border-radius: 999px;
+  font-size: 11.5px;
+  color: var(--text);
+  max-width: 100%;
+}
+.pending-chip > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pending-chip-x {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 4px;
+  cursor: pointer;
+  border-radius: 999px;
+}
+.pending-chip-x:hover {
+  color: #f87171;
+}
+.send-answer {
+  white-space: pre-wrap;
+  max-height: 240px;
+  overflow: auto;
+  line-height: 1.5;
+}
 .media-grid {
   margin-top: 8px;
   display: grid;

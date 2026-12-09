@@ -177,6 +177,21 @@
         <input type="file" id="fileInput" multiple hidden />
       </div>
       <div id="uploadFeedback" class="upload-feedback hidden"></div>
+
+      <!-- Send-to-Gemini: the missing half of the upload flow. Uploading alone
+           only stages a chip in Gemini's composer, which never gets submitted. -->
+      <div class="send-panel">
+        <div class="section-title" style="margin:0 0 6px;" data-i18n="secSendPanel">连同附件发送给 Gemini</div>
+        <div id="pendingAttachList" class="pending-attach-list small-meta" data-i18n="pendingEmpty">暂无待发送附件（先上传文件）</div>
+        <textarea id="sendPrompt" class="textarea" rows="4"
+          data-i18n-placeholder="phSendPrompt"
+          placeholder="输入要发给 Gemini 的内容，例如：请审核这个项目的代码并直接修复..."></textarea>
+        <div class="row" style="gap:8px;margin-top:8px;">
+          <button id="btnSendWithAttach" class="btn btn-sm" data-i18n="btnSendWithAttach">发送（含附件）</button>
+          <button id="btnClearPending" class="btn btn-sm btn-ghost" data-i18n="btnClearPending">清空待发送</button>
+          <span id="sendStatus" class="small-meta"></span>
+        </div>
+      </div>
     </section>
 
     <!-- Received Media Gallery -->

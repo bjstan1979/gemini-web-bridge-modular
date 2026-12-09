@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import logging
+import mimetypes
 import os
 import re
 import secrets
@@ -83,6 +84,11 @@ LOGS_DIR = PROJECT_ROOT / "logs"
 PROFILES_DIR = PROJECT_ROOT / "profiles"
 USAGE_LEDGER_PATH = LOGS_DIR / "usage.jsonl"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+# Upper bound on attachments for a single Companion turn. Gemini's composer
+# degrades past a handful of files, and every one is carried as base64 over the
+# extension WebSocket.
+MAX_ATTACHMENTS_PER_TURN = 10
 
 LOGS_DIR.mkdir(parents=True, exist_ok=True)
 HANDOFFS_DIR.mkdir(parents=True, exist_ok=True)
@@ -3135,7 +3141,12 @@ async def api_upload_media(
                             {
                                 "mimeType": mime,
                                 "dataBase64": base64.b64encode(raw).decode("ascii"),
-                                "filename": rec["filename"],
+                                # Attach under the user's real filename, not the
+                                # internal `up_<ts>_NN` disk name. Gemini shows
+                                # this in the composer chip and refers to it in
+                                # its reply; an opaque internal name makes the
+                                # model report that the upload never arrived.
+                                "filename": original_name,
                                 "kind": kind,
                             }
                         ],
@@ -3217,6 +3228,143 @@ def open_local_path(path: Path) -> Tuple[bool, str]:
         return False, f"Unsupported platform for opening local files: {sys.platform}"
     except Exception as exc:
         return False, str(exc)
+
+
+@app.post("/api/chat/send")
+async def api_chat_send(request: Request) -> JSONResponse:
+    """Send a prompt to Gemini Web together with locally stored attachments.
+
+    The Companion UI could only *stage* files in the composer (`UPLOAD_ONLY`),
+    which never submits them: the chips piled up unread and Gemini kept
+    answering that it could not see the upload. This endpoint closes the loop
+    by running a real turn through `execute_web_turn`, the same path the CLI and
+    the OpenAI-compatible API already use.
+
+    Body: {"text": str, "attachments": [<media filename>...], "newChat": bool}
+    """
+    body = await _read_optional_json(request)
+    text = str(body.get("text") or "").strip()
+    raw_attachments = body.get("attachments") or []
+    new_chat = bool(body.get("newChat"))
+
+    if not isinstance(raw_attachments, list):
+        raise HTTPException(status_code=400, detail="attachments must be a list of media filenames.")
+    # A prompt with neither text nor attachments would just burn an empty turn.
+    if not text and not raw_attachments:
+        raise HTTPException(status_code=400, detail="Provide text and/or at least one attachment.")
+    # Validate the request before touching the extension: a malformed request
+    # should not report "extension not connected", which hides the real problem.
+    ext = state.get_active_extension()
+    if not ext:
+        raise HTTPException(status_code=503, detail="Extension not connected.")
+    if len(raw_attachments) > MAX_ATTACHMENTS_PER_TURN:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Too many attachments (max {MAX_ATTACHMENTS_PER_TURN}).",
+        )
+
+    images: List[Dict[str, Any]] = []
+    used: List[str] = []
+    errors: List[str] = []
+    for name in raw_attachments:
+        filename = str(name or "")
+        target = state.media_store.resolve_safe_path(filename)
+        if not target:
+            # resolve_safe_path already rejects traversal, `_index.json` and
+            # non-regular files, so this is a safe blanket refusal.
+            errors.append(f"Attachment not found: {filename}")
+            continue
+        try:
+            size = target.stat().st_size
+            if size > MAX_ATTACH_BYTES:
+                errors.append(
+                    f"Attachment too large ({size / 1024 / 1024:.1f} MB > "
+                    f"{MAX_ATTACH_BYTES // (1024 * 1024)} MB): {filename}"
+                )
+                continue
+            raw_bytes = target.read_bytes()
+        except OSError as exc:
+            errors.append(f"Failed to read {filename}: {exc}")
+            continue
+
+        # Recover the user's original name: media_store rewrites uploads to
+        # `up_<ts>_NN.<ext>` on disk, and Gemini shows (and reasons about) the
+        # filename we hand it. Sending the internal name made the model report
+        # that the expected archive never arrived.
+        record = next(
+            (it for it in (state.media_store.list_media(limit=500) or []) if it.get("filename") == filename),
+            None,
+        )
+        display_name = str((record or {}).get("alt") or filename)
+
+        suffix = target.suffix.lower()
+        is_image = suffix in {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+        mime_type = (record or {}).get("mime_type") or mimetypes.guess_type(str(target))[0] or ""
+        if not mime_type:
+            mime_type = f"image/{suffix.lstrip('.')}" if is_image else "application/octet-stream"
+        if mime_type == "image/jpg":
+            mime_type = "image/jpeg"
+
+        images.append(
+            {
+                "mimeType": mime_type,
+                "dataBase64": base64.b64encode(raw_bytes).decode("ascii"),
+                "filename": display_name,
+                "kind": "image" if is_image else "attachment",
+            }
+        )
+        used.append(filename)
+
+    if raw_attachments and not images:
+        # Nothing usable -- report why instead of silently sending a bare prompt.
+        return JSONResponse(
+            {
+                "ok": False,
+                "error": "No usable attachment could be read.",
+                "errors": errors,
+                "state": state.snapshot(),
+            },
+            status_code=400,
+        )
+
+    if state.turn_lock.locked():
+        raise HTTPException(status_code=429, detail="Busy generating another turn.")
+
+    answer_parts: List[str] = []
+    thoughts_parts: List[str] = []
+    turn_error = ""
+    async with state.turn_lock:
+        async for ev in execute_web_turn(
+            ext,
+            text,
+            images,
+            apply_prefix=True,
+            new_chat=new_chat,
+            model_alias="gemini-web",
+        ):
+            kind = ev.get("kind")
+            if kind == "delta":
+                answer_parts.append(str(ev.get("text") or ""))
+            elif kind == "thought":
+                thoughts_parts.append(str(ev.get("text") or ""))
+            elif kind == "error":
+                turn_error = str(ev.get("error") or ev.get("code") or "turn failed")
+            elif kind == "done":
+                break
+
+    answer = "".join(answer_parts).strip()
+    ok = bool(answer) and not turn_error
+    return JSONResponse(
+        {
+            "ok": ok,
+            "answer": answer,
+            "thoughts": "".join(thoughts_parts),
+            "error": turn_error if turn_error else ("" if answer else "Gemini returned an empty answer."),
+            "attachments_sent": used,
+            "attachment_errors": errors,
+            "state": state.snapshot(),
+        }
+    )
 
 
 @app.post("/api/media/open")

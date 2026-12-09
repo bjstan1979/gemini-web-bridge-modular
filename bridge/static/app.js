@@ -75,6 +75,16 @@
       injectedOk: '已注入 Gemini 输入框！',
       toastInjected: '已注入 Gemini 并复制指令',
       toastSavedCopy: '已保存并复制指令',
+      secSendPanel: '连同附件发送给 Gemini',
+      pendingEmpty: '暂无待发送附件（先上传文件）',
+      phSendPrompt: '输入要发给 Gemini 的内容，例如：请审核这个项目的代码并直接修复...',
+      btnSendWithAttach: '发送（含附件）',
+      btnClearPending: '清空待发送',
+      btnRemovePending: '移除',
+      sendInProgress: '正在发送给 Gemini，请稍候...',
+      toastNothingToSend: '请先上传附件或输入内容',
+      toastSentOk: '已发送给 Gemini',
+      toastSentFail: '发送失败',
       secMedia: '文件画廊',
       btnPullFiles: '拉取对话文件',
       btnPullingFiles: '拉取中...',
@@ -177,6 +187,16 @@
       injectedOk: 'Injected into Gemini!',
       toastInjected: 'Injected into Gemini & copied directive',
       toastSavedCopy: 'Saved & copied directive',
+      secSendPanel: 'Send to Gemini with attachments',
+      pendingEmpty: 'No attachments queued (upload a file first)',
+      phSendPrompt: 'Type what to send, e.g. review this project and fix it directly...',
+      btnSendWithAttach: 'Send (with attachments)',
+      btnClearPending: 'Clear queue',
+      btnRemovePending: 'Remove',
+      sendInProgress: 'Sending to Gemini, please wait...',
+      toastNothingToSend: 'Upload a file or type something first',
+      toastSentOk: 'Sent to Gemini',
+      toastSentFail: 'Send failed',
       secMedia: 'File Gallery',
       btnPullFiles: 'Pull Chat Files',
       btnPullingFiles: 'Pulling...',
@@ -508,6 +528,99 @@
     });
   }
 
+  // ---------------------------------------------------------------- pending attachments
+  // Files uploaded through the drop zone are staged here so they can be sent in
+  // a single real turn. Previously an upload only pushed a chip into Gemini's
+  // composer and never submitted, so chips accumulated and the model kept
+  // replying that it could not see the file.
+  const pendingAttachments = [];
+
+  function renderPendingAttachments() {
+    const box = $('pendingAttachList');
+    if (!box) return;
+    if (!pendingAttachments.length) {
+      box.textContent = tr('pendingEmpty');
+      box.classList.add('small-meta');
+      return;
+    }
+    box.textContent = '';
+    pendingAttachments.forEach(function (name, idx) {
+      const chip = document.createElement('span');
+      chip.className = 'pending-chip';
+      const label = document.createElement('span');
+      label.textContent = name;
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'pending-chip-x';
+      rm.textContent = '×';
+      rm.title = tr('btnRemovePending');
+      rm.onclick = function () {
+        pendingAttachments.splice(idx, 1);
+        renderPendingAttachments();
+      };
+      chip.appendChild(label);
+      chip.appendChild(rm);
+      box.appendChild(chip);
+    });
+  }
+
+  function addPendingAttachment(filename, displayName) {
+    if (!filename) return;
+    const entry = { filename: filename, displayName: displayName || filename };
+    // Re-uploading the same file produces a new internal name, so dedupe on it.
+    if (pendingAttachments.some(function (p) { return p.filename === filename; })) return;
+    pendingAttachments.push(entry);
+    renderPendingAttachments();
+  }
+
+  async function sendWithAttachments() {
+    const btn = $('btnSendWithAttach');
+    const status = $('sendStatus');
+    const promptEl = $('sendPrompt');
+    const text = (promptEl && promptEl.value ? promptEl.value : '').trim();
+    const names = pendingAttachments.map(function (p) { return p.filename; });
+
+    if (!text && !names.length) {
+      showToast(tr('toastNothingToSend'));
+      return;
+    }
+    btn.disabled = true;
+    status.textContent = tr('sendInProgress');
+    try {
+      const res = await api('/api/chat/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: text, attachments: names })
+      });
+      status.textContent = '';
+      if (res.ok) {
+        pendingAttachments.length = 0;
+        renderPendingAttachments();
+        if (promptEl) promptEl.value = '';
+        showToast(tr('toastSentOk'));
+        const fb = $('uploadFeedback');
+        if (fb && res.answer) {
+          fb.classList.remove('hidden');
+          fb.textContent = '';
+          const pre = document.createElement('div');
+          pre.className = 'send-answer';
+          pre.textContent = res.answer;
+          fb.appendChild(pre);
+        }
+        loadMedia();
+      } else {
+        const why = (res.attachment_errors && res.attachment_errors.join('; ')) || res.error || '';
+        status.textContent = why;
+        showToast(tr('toastSentFail') + (why ? ': ' + why : ''));
+      }
+    } catch (err) {
+      status.textContent = err.message;
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   async function uploadFile(file) {
     if (!file) return null;
     const fb = $('uploadFeedback');
@@ -540,6 +653,11 @@
       fb.appendChild(codeDir);
       if (dir && navigator.clipboard) {
         navigator.clipboard.writeText(dir).catch(() => {});
+      }
+      // Stage it for the send panel regardless of inject: injecting alone never
+      // submits, so the pending list is what actually gets delivered.
+      if (res.item && res.item.filename) {
+        addPendingAttachment(res.item.filename, res.item.alt || (file && file.name) || '');
       }
       showToast(res.injected ? tr('toastInjected') : tr('toastSavedCopy'));
       loadMedia();
@@ -887,6 +1005,15 @@
       }
     }
   }
+
+  if ($('btnSendWithAttach')) $('btnSendWithAttach').onclick = sendWithAttachments;
+  if ($('btnClearPending')) {
+    $('btnClearPending').onclick = function () {
+      pendingAttachments.length = 0;
+      renderPendingAttachments();
+    };
+  }
+  renderPendingAttachments();
 
   applyStaticI18n();
   api('/api/state').then(renderState).catch(() => {});
