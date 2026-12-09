@@ -37,8 +37,13 @@ git diff | "$GWB_ROOT/scripts/wsl/ask-gemini-web.sh" "Review this diff for edge 
 # Pure advisory chat, skip MCP connectors
 "$GWB_ROOT/scripts/wsl/ask-gemini-web.sh" --raw "Your question here"
 
-# Check live Gemini Web conversation progress anytime (non-blocking)
+# Run concurrent isolated subagents in parallel background Chrome windows (no blocking)
+"$GWB_ROOT/scripts/wsl/ask-gemini-web.sh" --session agent-a --raw "Review architecture edge cases"
+"$GWB_ROOT/scripts/wsl/ask-gemini-web.sh" --session agent-b --web "Research latest docs"
+
+# Check live Gemini Web conversation progress anytime (non-blocking; supports --session)
 "$GWB_ROOT/scripts/wsl/ask-gemini-web.sh" --progress
+"$GWB_ROOT/scripts/wsl/ask-gemini-web.sh" --session agent-a --progress
 "$GWB_ROOT/scripts/wsl/ask-gemini-web.sh" --progress "Conversation Title" --full
 ```
 
@@ -47,14 +52,20 @@ Or call the bundled Python CLI directly on any OS:
 **Windows (PowerShell):**
 ```powershell
 & "$env:GWB_ROOT\venv\Scripts\python.exe" "$env:GWB_ROOT\bridge\cli.py" -p "Your question here" --json
-& "$env:GWB_ROOT\venv\Scripts\python.exe" "$env:GWB_ROOT\bridge\cli.py" --progress --json
+& "$env:GWB_ROOT\venv\Scripts\python.exe" "$env:GWB_ROOT\bridge\cli.py" --session agent-a -p "Parallel task" --json
+& "$env:GWB_ROOT\venv\Scripts\python.exe" "$env:GWB_ROOT\bridge\cli.py" --session agent-a --progress --json
 ```
 
 **macOS / Linux / WSL (Bash):**
 ```bash
 "$GWB_ROOT/venv/bin/python" "$GWB_ROOT/bridge/cli.py" -p "Your question here" --json
-"$GWB_ROOT/venv/bin/python" "$GWB_ROOT/bridge/cli.py" --progress --json
+"$GWB_ROOT/venv/bin/python" "$GWB_ROOT/bridge/cli.py" --session agent-a -p "Parallel task" --json
+"$GWB_ROOT/venv/bin/python" "$GWB_ROOT/bridge/cli.py" --session agent-a --progress --json
 ```
+
+### Concurrent Subagents (`--session`)
+- Named sessions (`--session <id>` or `GWB_SESSION=<id>`) lazily spin up isolated background Chrome windows (one active tab per window, immune to Chrome background-tab throttling; default `max_slots=3`, idle TTL 10 min) and **never hijack** the interactive `slot_0` session.
+- Pass distinct `--session` IDs (e.g. `agent-a`, `agent-b`) to run multiple Gemini Web subagents truly in parallel, and inspect each slot via `--session <id> --progress`.
 
 Read the `answer` field and relay it. `thoughts` is optional reasoning — summarize it only if useful. If `ok` is false, report the `error` and do not fabricate an answer.
 
@@ -70,6 +81,7 @@ Read the `answer` field and relay it. `thoughts` is optional reasoning — summa
 
 Any HTTP client or SDK can call `POST http://127.0.0.1:18765/v1/chat/completions` with:
 - Header: `Authorization: Bearer <bridge_token from $GWB_ROOT/secrets.json>` (read at runtime, never hardcode)
+- Optional Header: `X-Bridge-Session: <session-id>` to route to an isolated concurrent Chrome window slot (also supported by `GET /api/progress`)
 - Body: `{"model": "gemini-web", "stream": false, "messages": [{"role": "user", "content": "..."}]}`
 
 ## Guardrails
