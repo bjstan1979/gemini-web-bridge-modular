@@ -327,8 +327,15 @@ def _run_cmd(
     }
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    proc = subprocess.run(cmd, **kwargs)
-    return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
+    try:
+        proc = subprocess.run(cmd, **kwargs)
+        return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
+    except subprocess.TimeoutExpired:
+        return 124, "", f"Command timed out after {timeout_s}s: {' '.join(cmd)}"
+    except FileNotFoundError as exc:
+        return 127, "", f"Command not found: {exc}"
+    except OSError as exc:
+        return 1, "", str(exc)
 
 
 def _resolve_venv_python(project_root: Path) -> str:

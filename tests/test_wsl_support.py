@@ -305,7 +305,13 @@ def test_wsl_win_worker_persistent_rpc_and_recovery(tmp_path: Path, monkeypatch:
 # ---------------------------------------------------------------------------
 
 
-def test_open_local_path_wsl_uses_cmd_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_open_local_path_wsl_prefers_powershell(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Opening a file must go through PowerShell, not `cmd.exe /c start`.
+
+    `cmd.exe` re-parses its arguments, so a path containing &, ^, %, | or ! is a
+    command-injection vector. The launcher now encodes a Start-Process call
+    instead; cmd.exe is only a guarded fallback.
+    """
     sample = tmp_path / "pic.png"
     sample.write_bytes(b"png")
 
@@ -313,6 +319,36 @@ def test_open_local_path_wsl_uses_cmd_start(tmp_path: Path, monkeypatch: pytest.
     monkeypatch.setattr(wsl_proc, "is_wsl", lambda: True)
     monkeypatch.setattr(wsl_proc, "wsl_to_windows_path", lambda _p: r"C:\Temp\pic.png")
     monkeypatch.setattr(wsl_proc, "find_cmd_exe", lambda: "/mnt/c/Windows/System32/cmd.exe")
+    monkeypatch.setattr(
+        wsl_proc, "find_powershell_exe", lambda: "/mnt/c/Windows/System32/powershell.exe", raising=False
+    )
+
+    calls: List[List[str]] = []
+    monkeypatch.setattr(srv.subprocess, "Popen", lambda cmd, **kw: calls.append(cmd) or object())
+
+    ok, err = srv.open_local_path(sample)
+    assert ok is True
+    assert err == ""
+    assert len(calls) == 1
+    launched = calls[0]
+    assert launched[0].endswith("powershell.exe")
+    assert "-EncodedCommand" in launched
+    # The shell metacharacters must never reach an argv the shell re-parses.
+    assert not any("/c" == part for part in launched)
+
+
+def test_open_local_path_wsl_falls_back_to_cmd_for_safe_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without PowerShell, a benign path still opens via cmd.exe."""
+    sample = tmp_path / "pic.png"
+    sample.write_bytes(b"png")
+
+    monkeypatch.setattr(srv.sys, "platform", "linux")
+    monkeypatch.setattr(wsl_proc, "is_wsl", lambda: True)
+    monkeypatch.setattr(wsl_proc, "wsl_to_windows_path", lambda _p: r"C:\Temp\pic.png")
+    monkeypatch.setattr(wsl_proc, "find_cmd_exe", lambda: "/mnt/c/Windows/System32/cmd.exe")
+    monkeypatch.setattr(wsl_proc, "find_powershell_exe", lambda: "", raising=False)
 
     calls: List[List[str]] = []
     monkeypatch.setattr(srv.subprocess, "Popen", lambda cmd, **kw: calls.append(cmd) or object())
@@ -321,6 +357,34 @@ def test_open_local_path_wsl_uses_cmd_start(tmp_path: Path, monkeypatch: pytest.
     assert ok is True
     assert err == ""
     assert calls == [["/mnt/c/Windows/System32/cmd.exe", "/c", "start", "", r"C:\Temp\pic.png"]]
+
+
+def test_open_local_path_wsl_refuses_cmd_for_injection_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A metacharacter-laden path must never be handed to cmd.exe."""
+    sample = tmp_path / "pic.png"
+    sample.write_bytes(b"png")
+
+    monkeypatch.setattr(srv.sys, "platform", "linux")
+    monkeypatch.setattr(wsl_proc, "is_wsl", lambda: True)
+    monkeypatch.setattr(
+        wsl_proc, "wsl_to_windows_path", lambda _p: r"C:\Temp\a&calc.exe.png"
+    )
+    monkeypatch.setattr(wsl_proc, "find_cmd_exe", lambda: "/mnt/c/Windows/System32/cmd.exe")
+    monkeypatch.setattr(wsl_proc, "find_powershell_exe", lambda: "", raising=False)
+
+    calls: List[List[str]] = []
+    monkeypatch.setattr(srv.subprocess, "Popen", lambda cmd, **kw: calls.append(cmd) or object())
+
+    ok, _err = srv.open_local_path(sample)
+    assert ok is True
+    # It must still open *somehow* (xdg-open in WSL) but never via cmd.exe,
+    # because cmd.exe would re-parse "&" as a command separator.
+    assert not any(c and c[0].endswith("cmd.exe") for c in calls), (
+        "cmd.exe must not be invoked with shell metacharacters in the path"
+    )
+    assert calls, "the file should still be opened by a safe fallback"
 
 
 def test_api_profiles_switch_wsl_dispatches_shell_script(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

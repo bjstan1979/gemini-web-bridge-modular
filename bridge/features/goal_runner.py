@@ -198,16 +198,21 @@ def list_goals(goals_dir: Path) -> List[GoalState]:
 
 
 def load_goal(goals_dir: Path, goal_id: str) -> Optional[GoalState]:
+    needle = (goal_id or "").strip()
+    # 拒绝空 ID 或路径穿越字符，防止读取 goals_dir 之外的 JSON 文件
+    if not needle or "/" in needle or "\\" in needle or ".." in needle:
+        return None
     if not goals_dir.exists():
         return None
-    exact = goals_dir / f"{goal_id}.json"
-    if exact.exists():
+    resolved_root = goals_dir.resolve()
+    exact = (resolved_root / f"{needle}.json").resolve()
+    if exact.parent == resolved_root and exact.is_file():
         try:
             return GoalState.from_dict(json.loads(exact.read_text(encoding="utf-8")))
         except Exception:
             return None
     for g in list_goals(goals_dir):
-        if g.goal_id == goal_id or g.goal_id.endswith(goal_id):
+        if g.goal_id == needle or g.goal_id.endswith(needle):
             return g
     return None
 

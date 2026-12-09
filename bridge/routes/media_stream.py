@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, Callable, Iterator
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -115,11 +115,14 @@ def build_media_stream_router(get_state: Callable[[], Any]) -> APIRouter:
                         break
                     yield data
 
+        # 构造 RFC 5987 兼容的 Content-Disposition，避免中文/非 ASCII 文件名触发 latin-1 编码崩溃
+        ascii_name = target.name.encode("ascii", "ignore").decode("ascii").replace('"', "_").replace("\\", "_") or "download"
+        utf8_name = quote(target.name, safe="")
         return StreamingResponse(
             _iter_file(),
             media_type="application/octet-stream",
             headers={
-                "Content-Disposition": f'attachment; filename="{target.name}"',
+                "Content-Disposition": f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{utf8_name}',
                 "Content-Length": str(target.stat().st_size),
             },
         )

@@ -200,6 +200,8 @@
             'src/content/core.js',
             'src/content/engine.js',
             'src/content/boot.js',
+            'src/content/dom-selectors.js',
+            'src/content/turn-fsm.js',
             'src/content/bridge-dom.js'
           ]
         });
@@ -427,8 +429,8 @@
     if (streamedRecord) {
       return {
         filename: streamedRecord.filename || filename,
-        mimeType: streamedRecord.mime || ct,
-        sizeBytes: Number(streamedRecord.size || buf.byteLength),
+        mimeType: streamedRecord.mime_type || streamedRecord.mime || ct,
+        sizeBytes: Number(streamedRecord.size_bytes || streamedRecord.size || buf.byteLength),
         sourceUrl: url,
         alreadySaved: true,
         mediaRecord: streamedRecord
@@ -478,17 +480,37 @@
    * the wait window (or a stale entry from another origin) would be read and
    * shipped back as if Gemini produced it.
    */
+  function isTrustedGeminiHostUrl(raw) {
+    if (!raw) return false;
+    try {
+      const s = String(raw).trim();
+      const target = s.indexOf('blob:') === 0 ? s.slice(5) : s;
+      const u = new URL(target);
+      if (u.protocol !== 'https:') return false;
+      const host = (u.hostname || '').toLowerCase();
+      return host === 'gemini.google.com'
+        || host === 'googleusercontent.com'
+        || host.endsWith('.googleusercontent.com')
+        || host === 'usercontent.google.com'
+        || host.endsWith('.usercontent.google.com');
+    } catch (e) {
+      return false;
+    }
+  }
+
   function isGeminiOriginatedDownload(item) {
     if (!item) return false;
-    const hay = [item.url, item.finalUrl, item.referrer]
-      .filter(function (v) { return !!v; })
-      .join(' ');
-    if (!hay) return false;
-    // blob:/data: downloads originated in the Gemini tab (referrer proves it).
-    if (/^(blob:|data:)/i.test(String(item.url || '')) && /gemini\.google\.com/i.test(String(item.referrer || ''))) {
+    const rawUrl = String(item.url || '');
+    const rawFinal = String(item.finalUrl || '');
+    const rawRef = String(item.referrer || '');
+    if (!rawUrl && !rawFinal && !rawRef) return false;
+    // blob:/data: downloads originated in the Gemini tab (referrer host proves it).
+    if (/^(blob:|data:)/i.test(rawUrl) && isTrustedGeminiHostUrl(rawRef)) {
       return true;
     }
-    return /gemini\.google\.com|googleusercontent\.com|usercontent\.google\.com/i.test(hay);
+    return isTrustedGeminiHostUrl(rawUrl)
+      || isTrustedGeminiHostUrl(rawFinal)
+      || isTrustedGeminiHostUrl(rawRef);
   }
 
   async function waitForNewDownload(baseline, timeoutMs) {
@@ -853,6 +875,7 @@
           try {
             const item = await waitForNewDownload(baselineDownloadIds, 15000);
             if (!item) throw new Error('no download appeared');
+            if (item.id != null) baselineDownloadIds.add(item.id);
             const rec = await readChromeDownloadAsBase64(item, r.filename);
             rec.id = r.id;
             // rec.filename already comes from the file Chrome actually saved,
@@ -894,6 +917,9 @@
         url: 'https://gemini.google.com/usage',
         active: false
       });
+      if (tempTab && tempTab.id != null) {
+        tempInspectTabIds.add(tempTab.id);
+      }
       await waitForTabComplete(tempTab.id, 20000);
       await new Promise(function (r) { setTimeout(r, 2500); });
 
@@ -948,6 +974,7 @@
       return out;
     } finally {
       if (tempTab && tempTab.id) {
+        tempInspectTabIds.delete(tempTab.id);
         try { await chrome.tabs.remove(tempTab.id); } catch (e) { /* ignore */ }
       }
     }
@@ -1346,14 +1373,15 @@
           lastTabInfo.conversationTitle = 'New Chat';
           lastTabInfo.isNewChat = true;
         }
+        const newOk = !!(resp && resp.ok);
         wsSend({
           type: 'NEW_CHAT_DONE',
           requestId: msg.requestId || null,
-          ok: !!(resp && resp.ok),
+          ok: newOk,
           url: (resp && resp.url) || tab.url || '',
-          conversationId: '',
-          conversationTitle: 'New Chat',
-          isNewChat: true,
+          conversationId: newOk ? '' : (lastTabInfo.conversationId || ''),
+          conversationTitle: newOk ? 'New Chat' : (lastTabInfo.conversationTitle || ''),
+          isNewChat: newOk,
           error: (resp && resp.error) || ''
         });
       } else if (type === 'LIST_MODELS') {
@@ -1466,6 +1494,15 @@
           }
         }
         let chosen = resolveConversationMatch(target, list);
+        if (!chosen && list.length) {
+          // 缓存会话列表未命中时主动刷新一次，避免漏掉新产生的会话
+          const lr2 = await ensureContentScriptAndSend(tab, { type: 'BRIDGE_LIST_CONVERSATIONS' });
+          if (lr2 && Array.isArray(lr2.items)) {
+            list = lr2.items;
+            lastConversations = list;
+            chosen = resolveConversationMatch(target, list);
+          }
+        }
         if (!chosen) {
           wsSend({
             type: 'CONVERSATION_OPENED',
@@ -1559,7 +1596,13 @@
           clickedStop: !!(resp && resp.clickedStop)
         });
       } else if (type === 'LIST_GENERATED_FILES') {
-        const resp = await ensureContentScriptAndSend(tab, { type: 'BRIDGE_LIST_GENERATED_FILES' });
+        // Default to including collapsed turns: Gemini hides earlier answers
+        // behind display:none, and their artifacts are still downloadable.
+        const includeCollapsed = msg.includeCollapsed === undefined ? true : !!msg.includeCollapsed;
+        const resp = await ensureContentScriptAndSend(tab, {
+          type: 'BRIDGE_LIST_GENERATED_FILES',
+          payload: { includeCollapsed: includeCollapsed }
+        });
         wsSend({
           type: 'GENERATED_FILES_LIST',
           requestId: msg.requestId || null,
@@ -1570,7 +1613,10 @@
       } else if (type === 'DOWNLOAD_GENERATED_FILES') {
         const resolved = await ensureContentScriptAndSend(tab, {
           type: 'BRIDGE_RESOLVE_GENERATED_FILES',
-          payload: { selector: msg.selector || { mode: 'latest' } }
+          payload: {
+            selector: msg.selector || { mode: 'latest' },
+            includeCollapsed: msg.includeCollapsed === undefined ? true : !!msg.includeCollapsed
+          }
         });
         const targets = (resolved && resolved.files) || [];
         if (!targets.length) {

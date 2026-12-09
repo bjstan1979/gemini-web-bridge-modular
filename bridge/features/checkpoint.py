@@ -144,11 +144,15 @@ def restore_checkpoint(cwd: Path, checkpoint_id: str) -> Tuple[bool, str]:
     if root is None:
         return False, "当前目录不是 Git 仓库，无法回滚。"
 
+    needle = (checkpoint_id or "").strip()
+    if not needle:
+        return False, "请指定要回滚的快照 ID。"
+
     items = _load_meta(root)
     target = None
     for item in reversed(items):
         cid = str(item.get("checkpoint_id", ""))
-        if cid == checkpoint_id or cid.endswith(checkpoint_id):
+        if cid == needle or cid.endswith(needle):
             target = item
             break
     if target is None:

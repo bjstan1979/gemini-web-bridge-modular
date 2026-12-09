@@ -37,6 +37,7 @@ from bridge.core.auth import (
     COMPANION_COOKIE_NAME,
     derive_companion_session_token,
     enforce_api_write_guard,
+    has_valid_bridge_credentials,
     verify_bridge_auth,
 )
 from bridge.core.formatting import (
@@ -178,6 +179,7 @@ class BridgeState:
         self.session = SessionMetrics()
         self.active_turn_queues: Dict[str, asyncio.Queue[Dict[str, Any]]] = {}
         self.pending_requests: Dict[str, asyncio.Future[Dict[str, Any]]] = {}
+        self.pending_request_owners: Dict[str, str] = {}
         self.official_usage: Dict[str, Dict[str, Any]] = {}  # profile_id -> usage dict
         self.quota_notices: Dict[str, Dict[str, Any]] = {}  # profile_id -> notice dict
         self.active_turn: Optional[Dict[str, Any]] = None
@@ -257,13 +259,19 @@ class BridgeState:
                     line = line.strip()
                     if not line:
                         continue
-                    ev = json.loads(line)
-                    if ev.get("profile_id") != pid:
+                    try:
+                        ev = json.loads(line)
+                    except (json.JSONDecodeError, ValueError):
+                        continue
+                    if not isinstance(ev, dict) or ev.get("profile_id") != pid:
                         continue
                     ts_str = ev.get("ts")
                     if not ts_str:
                         continue
-                    dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                    try:
+                        dt = datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
+                    except ValueError:
+                        continue
                     if dt.tzinfo is None:
                         dt = dt.replace(tzinfo=timezone.utc)
                     model = ev.get("model_label") or "Unknown"
@@ -412,12 +420,14 @@ class BridgeState:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
         self.pending_requests[req_id] = fut
+        self.pending_request_owners[req_id] = ext.client_id
         try:
             logger.info("WS -> ext (%s): type=%s req=%s", ext.client_id, message.get("type"), req_id)
             await ext.ws.send_text(json.dumps(message, ensure_ascii=False))
             return await asyncio.wait_for(fut, timeout=timeout_s)
         finally:
             self.pending_requests.pop(req_id, None)
+            self.pending_request_owners.pop(req_id, None)
 
 
 state = BridgeState()
@@ -439,6 +449,13 @@ def _trusted_companion_origin(origin: str) -> bool:
 async def restrict_browser_control_origins(request: Request, call_next):
     origin = request.headers.get("origin")
     if request.url.path.startswith("/api/") and origin and not _trusted_companion_origin(origin):
+        # 允许已携带有效桥接凭证的 Chrome 扩展向 /api/media/stream 执行二进制流上传
+        if (
+            request.url.path == "/api/media/stream"
+            and origin.startswith("chrome-extension://")
+            and has_valid_bridge_credentials(request, state.token)
+        ):
+            return await call_next(request)
         return JSONResponse({"detail": "Untrusted browser origin."}, status_code=403)
     return await call_next(request)
 
@@ -914,18 +931,24 @@ async def execute_web_turn(
                 imgs = ev.get("images") or []
                 auto_open = bool(media_cfg.get("auto_open_image", False))
                 for img in imgs:
-                    b64 = img.get("dataBase64")
-                    if not b64:
+                    if not isinstance(img, dict):
                         continue
-                    rec = state.media_store.save_base64_image(
-                        b64,
-                        mime_type=img.get("mimeType") or "image/png",
-                        source="gemini",
-                        alt=img.get("alt") or "Generated Image",
-                    )
+                    b64 = img.get("dataBase64")
+                    if not b64 or not isinstance(b64, str):
+                        continue
+                    try:
+                        rec = state.media_store.save_base64_image(
+                            b64,
+                            mime_type=img.get("mimeType") or "image/png",
+                            source="gemini",
+                            alt=img.get("alt") or "Generated Image",
+                        )
+                    except Exception as exc:
+                        logger.warning("Failed to save OUTPUT_IMAGES item: %s", exc)
+                        continue
                     saved_media_recs.append(rec)
                     if auto_open:
-                        open_local_path(Path(rec["path"]))
+                        await asyncio.to_thread(open_local_path, Path(rec["path"]))
                     await state.broadcast_companion({"type": "MEDIA_ADDED", "item": rec})
                 turn_tracker["saved_images"] = len(saved_media_recs)
             elif ev_type == "OUTPUT_FILES":
@@ -2105,6 +2128,12 @@ async def extension_websocket(ws: WebSocket) -> None:
         logger.warning("Extension WS error (%s): %s", conn.client_id, exc)
     finally:
         state.extensions.pop(conn.client_id, None)
+        # 扩展断连时立即唤醒该连接名下所有挂起的 RPC 请求，避免调用方干等超时
+        for req_id, owner_id in list(state.pending_request_owners.items()):
+            if owner_id == conn.client_id:
+                fut = state.pending_requests.get(req_id)
+                if fut is not None and not fut.done():
+                    fut.set_exception(ConnectionError(f"Extension disconnected: {conn.client_id}"))
         await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
 
 
@@ -2258,7 +2287,10 @@ async def api_state() -> JSONResponse:
 
 @app.post("/api/config")
 async def api_update_config(request: Request) -> JSONResponse:
-    patch = await request.json()
+    try:
+        patch = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload.")
     if not isinstance(patch, dict):
         raise HTTPException(status_code=400, detail="Expected JSON object.")
 
@@ -2271,7 +2303,7 @@ async def api_update_config(request: Request) -> JSONResponse:
         state.config["gemini_mode"] = str(patch["gemini_mode"]).lower()
 
     # Keep active profile's app_name/chip_query aligned if edited
-    if "mcp_prefix" in patch:
+    if isinstance(patch.get("mcp_prefix"), dict):
         pid = state.active_profile_id()
         items = (state.config.get("profiles") or {}).get("items") or {}
         if pid in items and isinstance(items[pid], dict):
@@ -2288,7 +2320,12 @@ async def api_update_config(request: Request) -> JSONResponse:
 
 @app.post("/api/profiles/add")
 async def api_add_profile(request: Request) -> JSONResponse:
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload.")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Expected JSON object.")
     raw_id = str(body.get("id") or "").strip()
     label = str(body.get("label") or raw_id).strip()
     if not raw_id or not re.match(r"^[a-zA-Z0-9_-]{1,32}$", raw_id):
@@ -2311,7 +2348,12 @@ async def api_add_profile(request: Request) -> JSONResponse:
 
 @app.post("/api/profiles/switch")
 async def api_switch_profile(request: Request) -> JSONResponse:
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload.")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Expected JSON object.")
     profile_id = str(body.get("id") or "").strip()
     launch_browser = bool(body.get("launch", True))
     if state.turn_lock.locked():
@@ -2964,9 +3006,8 @@ async def api_new_chat() -> JSONResponse:
             _reset_extension_to_new_chat(ext, str(resp.get("url") or ""))
             state.session.reset()
             state.session.pending_handoff_brief = ""
-    # Re-apply configured default Chat/Task mode on the fresh chat (see helper).
-    if resp.get("ok"):
-        await apply_default_mode_to_new_chat(ext)
+            # 在同一把 turn_lock 内恢复默认 Chat/Task 模式，避免与新到达的提问并发竞态
+            await apply_default_mode_to_new_chat(ext)
     snap = state.snapshot()
     await state.broadcast_companion({"type": "STATE", "state": snap})
     return JSONResponse({"ok": bool(resp.get("ok")), "state": snap})
@@ -3142,16 +3183,28 @@ def open_local_path(path: Path) -> Tuple[bool, str]:
                     wresp = wsl_proc.get_win_worker().request({"op": "open_path", "path": win_path})
                     if wresp and wresp.get("ok"):
                         return True, ""
-                cmd_exe = wsl_proc.find_cmd_exe()
-                if win_path and cmd_exe:
+                if win_path:
                     popen_kw: Dict[str, Any] = {
                         "stdout": subprocess.DEVNULL,
                         "stderr": subprocess.DEVNULL,
                     }
                     if Path("/mnt/c").is_dir():
                         popen_kw["cwd"] = "/mnt/c"
-                    subprocess.Popen([cmd_exe, "/c", "start", "", win_path], **popen_kw)
-                    return True, ""
+                    # 优先使用 PowerShell -EncodedCommand + 单引号转义，彻底规避 cmd.exe /c start 元字符注入
+                    ps_exe = wsl_proc.find_powershell_exe()
+                    if ps_exe:
+                        ps_escaped = win_path.replace("'", "''")
+                        ps_cmd = f"Start-Process -FilePath '{ps_escaped}'"
+                        encoded = base64.b64encode(ps_cmd.encode("utf-16-le")).decode("ascii")
+                        subprocess.Popen(
+                            [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+                            **popen_kw,
+                        )
+                        return True, ""
+                    cmd_exe = wsl_proc.find_cmd_exe()
+                    if cmd_exe and not any(ch in win_path for ch in '&|^%!"<>\r\n'):
+                        subprocess.Popen([cmd_exe, "/c", "start", "", win_path], **popen_kw)
+                        return True, ""
             subprocess.Popen(
                 ["xdg-open", str(path)],
                 stdout=subprocess.DEVNULL,

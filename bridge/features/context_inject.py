@@ -144,7 +144,9 @@ def expand_prompt_mentions(
             return f"`{raw_path}`"
         seen_files.add(resolved)
         try:
-            data = resolved.read_bytes()
+            # 仅读取上限 + 1 字节，避免大文件被完整读入内存
+            with resolved.open("rb") as fh:
+                data = fh.read(max_file_bytes + 1)
         except Exception as exc:
             result.warnings.append(f"@file 读取失败 ({raw_path}): {exc}")
             return match.group(0)

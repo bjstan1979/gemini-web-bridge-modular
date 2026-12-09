@@ -190,6 +190,14 @@ def parse_img_directives(
                 errors.append(f"Unsupported {label.lower()} type `{ext}`: `{raw_path}`")
                 return ""
             try:
+                # 先检查文件大小再读入内存，避免超大文件造成 OOM
+                file_size = p.stat().st_size
+                if file_size > MAX_ATTACH_BYTES:
+                    errors.append(
+                        f"Attachment too large ({file_size / 1024 / 1024:.1f} MB > "
+                        f"{MAX_ATTACH_BYTES / 1024 / 1024:.0f} MB): `{raw_path}`"
+                    )
+                    return ""
                 raw_bytes = p.read_bytes()
                 if len(raw_bytes) > MAX_ATTACH_BYTES:
                     errors.append(

@@ -1822,8 +1822,12 @@
     };
   }
 
-  function collectCanvasFilesInRoot(rootEl) {
+  function collectCanvasFilesInRoot(rootEl, opts) {
     if (!rootEl || typeof rootEl.querySelectorAll !== 'function') return [];
+    // The panel body stays display:none until the preview is expanded, yet the
+    // artifact and its export control already exist. Honour includeCollapsed
+    // here as well so an unexpanded Canvas is still downloadable.
+    const includeCollapsed = !!(opts && opts.includeCollapsed);
     const allResps = getResponseContainers();
     const seenEls = new Set();
     const items = [];
@@ -1834,7 +1838,8 @@
       if (container && seenEls.has(container)) continue;
       const host = container || el;
       if (seenEls.has(host)) continue;
-      if (!isDomNodeVisibleCss(host) || isInsideThoughtNode(host)) continue;
+      if (isInsideThoughtNode(host)) continue;
+      if (!includeCollapsed && !isDomNodeVisibleCss(host)) continue;
       // Only treat as Canvas when the panel exposes an export control.
       const exportBtn = host.querySelector('button[aria-label*="导出"], button[aria-label*="Export" i]');
       if (!exportBtn) continue;
@@ -1858,15 +1863,20 @@
     return items;
   }
 
-  function collectGeneratedFilesInRoot(rootEl) {
+  function collectGeneratedFilesInRoot(rootEl, opts) {
     if (!rootEl || typeof rootEl.querySelectorAll !== 'function') return [];
+    // Gemini collapses earlier turns behind `display:none`. Their file cards are
+    // still real artifacts, so allow opting in; the default stays strict to
+    // avoid picking up hidden template/ghost nodes.
+    const includeCollapsed = !!(opts && opts.includeCollapsed);
     const allResps = getResponseContainers();
     const seenEls = new Set();
     const items = [];
 
     const pushCandidate = function (el) {
       if (!el || seenEls.has(el)) return;
-      if (!isDomNodeVisibleCss(el) || isInsideThoughtNode(el)) return;
+      if (isInsideThoughtNode(el)) return;
+      if (!includeCollapsed && !isDomNodeVisibleCss(el)) return;
       seenEls.add(el);
       const meta = extractGeneratedFileMeta(el);
       const resp = el.closest ? el.closest('model-response') : null;
@@ -1900,7 +1910,7 @@
       pushCandidate(a);
     }
 
-    for (const cv of collectCanvasFilesInRoot(rootEl)) {
+    for (const cv of collectCanvasFilesInRoot(rootEl, opts)) {
       items.push(cv);
     }
     // Canvas and card collectors number independently; renumber the merged
@@ -1916,8 +1926,8 @@
     return items;
   }
 
-  function resolveGeneratedFilesForSelector(selector) {
-    const items = collectGeneratedFilesInRoot(document);
+  function resolveGeneratedFilesForSelector(selector, opts) {
+    const items = collectGeneratedFilesInRoot(document, opts);
     if (!items.length) return [];
     const sel = selector || { mode: 'latest' };
     const mode = String(sel.mode || 'latest').toLowerCase();
@@ -2899,7 +2909,12 @@
 
     if (msg.type === 'BRIDGE_LIST_GENERATED_FILES') {
       try {
-        sendResponse({ ok: true, files: collectGeneratedFilesInRoot(document) });
+        sendResponse({
+          ok: true,
+          files: collectGeneratedFilesInRoot(document, {
+            includeCollapsed: !!(msg.payload && msg.payload.includeCollapsed)
+          })
+        });
       } catch (e) {
         sendResponse({ ok: false, files: [], error: String(e && e.message || e) });
       }
@@ -2908,7 +2923,10 @@
 
     if (msg.type === 'BRIDGE_RESOLVE_GENERATED_FILES') {
       try {
-        const files = resolveGeneratedFilesForSelector(msg.payload && msg.payload.selector);
+        const files = resolveGeneratedFilesForSelector(
+          msg.payload && msg.payload.selector,
+          { includeCollapsed: !!(msg.payload && msg.payload.includeCollapsed) }
+        );
         sendResponse({ ok: true, files: files });
       } catch (e) {
         sendResponse({ ok: false, files: [], error: String(e && e.message || e) });

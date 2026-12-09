@@ -1280,6 +1280,10 @@ def find_wsl_windows_browser_pids(
 
 def stop_wsl_windows_browsers(profiles_root: str) -> List[int]:
     """Gracefully close ONLY Windows Edge/Chrome instances whose --user-data-dir is under profiles_root."""
+    # 空路径绝不允许继续执行，否则 $targetPrefix='\' 会误杀宿主机所有 Chrome/Edge 进程
+    cleaned_root = (profiles_root or "").strip().rstrip("\\/")
+    if not cleaned_root:
+        return []
     if _GLOBAL_WIN_WORKER.is_running():
         resp = _GLOBAL_WIN_WORKER.request({"op": "stop_browsers", "profiles_root": profiles_root})
         if resp and resp.get("ok"):

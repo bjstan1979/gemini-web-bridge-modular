@@ -10,7 +10,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-_UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+# 过滤路径非法字符及 Windows cmd.exe 元字符，防止命令注入或文件系统错误
+_UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*&^%!`\x00-\x1f]')
 _SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,10}$")
 _WIN_RESERVED_NAMES = {
     "CON", "PRN", "AUX", "NUL",
@@ -59,7 +60,13 @@ class MediaStore:
             try:
                 data = json.loads(self.index_path.read_text(encoding="utf-8"))
                 if isinstance(data, list):
-                    return [item for item in data if (self.media_dir / item.get("filename", "")).exists()]
+                    return [
+                        item
+                        for item in data
+                        if isinstance(item, dict)
+                        and item.get("filename")
+                        and (self.media_dir / str(item["filename"])).is_file()
+                    ]
             except Exception:
                 pass
         # Rebuild from existing image files on disk
@@ -153,7 +160,8 @@ class MediaStore:
         base = _UNSAFE_FILENAME_RE.sub("_", base).strip(" .")
         if not base or base.startswith("_"):
             base = "gemini_file" + (base if base.startswith("_") else "")
-        stem = Path(base).stem or "gemini_file"
+        # 限制主文件名长度，防止超长文件名触发 Linux/WSL 的 File name too long 错误
+        stem = (Path(base).stem or "gemini_file")[:120]
         if stem.upper() in _WIN_RESERVED_NAMES:
             stem = f"file_{stem}"
         raw_ext = Path(base).suffix.lower()
@@ -197,13 +205,20 @@ class MediaStore:
         return rec
 
     def list_media(self, limit: int = 60) -> List[Dict[str, Any]]:
-        self._items = [it for it in self._items if (self.media_dir / it["filename"]).exists()]
+        self._items = [
+            it
+            for it in self._items
+            if isinstance(it, dict) and it.get("filename") and (self.media_dir / str(it["filename"])).is_file()
+        ]
         return self._items[:limit]
 
     def resolve_safe_path(self, filename: str) -> Optional[Path]:
         if not filename or "/" in filename or "\\" in filename or ".." in filename:
             return None
+        # 禁止暴露内部索引文件（含服务器绝对路径）
+        if filename == "_index.json":
+            return None
         target = (self.media_dir / filename).resolve()
-        if target.parent != self.media_dir.resolve() or not target.exists():
+        if target.parent != self.media_dir.resolve() or not target.is_file():
             return None
         return target

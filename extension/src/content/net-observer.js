@@ -22,6 +22,9 @@
 
   function emit(event, extra) {
     try {
+      const targetOrigin = (root.location && root.location.origin && root.location.origin !== 'null')
+        ? root.location.origin
+        : '*';
       root.postMessage(Object.assign({
         source: SOURCE_TAG,
         event: event,
@@ -29,7 +32,7 @@
         activeRpcCount: activeRpcCount,
         lastStreamEndedAt: lastStreamEndedAt,
         ts: Date.now()
-      }, extra || {}), '*');
+      }, extra || {}), targetOrigin);
     } catch (e) { /* ignore cross-origin or detached window errors */ }
   }
 
@@ -137,11 +140,28 @@
       else activeRpcCount++;
       emit('net_start', { isGenStream: isGenStream, url: url.slice(0, 180) });
 
+      const xhr = this;
       let settled = false;
       let lastProgEmit = 0;
-      const finish = function (evName) {
+      function onProgress() {
+        if (!isGenStream) return;
+        const now = Date.now();
+        if (now - lastProgEmit >= 250) {
+          lastProgEmit = now;
+          emit('net_chunk', { isGenStream: true });
+        }
+      }
+      function onLoadEnd() { finish('net_end'); }
+      function onErr() { finish('net_error'); }
+      function finish(evName) {
         if (settled) return;
         settled = true;
+        try {
+          xhr.removeEventListener('progress', onProgress);
+          xhr.removeEventListener('loadend', onLoadEnd);
+          xhr.removeEventListener('error', onErr);
+          xhr.removeEventListener('abort', onErr);
+        } catch (e) { /* ignore */ }
         if (isGenStream) {
           activeStreams = Math.max(0, activeStreams - 1);
           lastStreamEndedAt = Date.now();
@@ -149,23 +169,21 @@
           activeRpcCount = Math.max(0, activeRpcCount - 1);
         }
         emit(evName, { isGenStream: isGenStream, url: url.slice(0, 180) });
-      };
+      }
 
       try {
-        this.addEventListener('progress', function () {
-          if (!isGenStream) return;
-          const now = Date.now();
-          if (now - lastProgEmit >= 250) {
-            lastProgEmit = now;
-            emit('net_chunk', { isGenStream: true });
-          }
-        });
-        this.addEventListener('loadend', function () { finish('net_end'); });
-        this.addEventListener('error', function () { finish('net_error'); });
-        this.addEventListener('abort', function () { finish('net_error'); });
+        xhr.addEventListener('progress', onProgress);
+        xhr.addEventListener('loadend', onLoadEnd);
+        xhr.addEventListener('error', onErr);
+        xhr.addEventListener('abort', onErr);
       } catch (e) { /* ignore */ }
 
-      return origSend.apply(this, arguments);
+      try {
+        return origSend.apply(this, arguments);
+      } catch (err) {
+        finish('net_error');
+        throw err;
+      }
     };
   }
 })(typeof window !== 'undefined' ? window : globalThis);

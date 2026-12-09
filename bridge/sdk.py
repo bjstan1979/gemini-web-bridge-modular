@@ -60,7 +60,8 @@ def load_connection_settings(
     if not resolved_token and SECRETS_PATH.exists():
         try:
             sec = json.loads(SECRETS_PATH.read_text(encoding="utf-8-sig"))
-            resolved_token = str(sec.get("token") or "").strip()
+            # 兼容 server.py 写入的 bridge_token 键名与旧版 token 键名
+            resolved_token = str(sec.get("bridge_token") or sec.get("token") or "").strip()
         except Exception:
             pass
 
@@ -159,14 +160,16 @@ class GeminiBridgeClient:
         return self._request("POST", "/api/turn/stop").json()
 
     def progress(self, target: str = "", *, full: bool = False) -> Dict[str, Any]:
+        # 与 server.py 的 GET /api/progress 查询参数协议对齐
         return self._request(
-            "POST",
+            "GET",
             "/api/progress",
-            json={"target": target, "full": bool(full)},
+            params={"target": target, "full": str(bool(full)).lower()},
         ).json()
 
     def list_files(self) -> Dict[str, Any]:
-        return self._request("GET", "/api/files/list").json()
+        # 与 server.py 的 GET /api/files/remote 路径对齐
+        return self._request("GET", "/api/files/remote").json()
 
     def upload_stream(
         self,

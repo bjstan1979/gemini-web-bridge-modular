@@ -87,3 +87,20 @@ def test_only_gemini_originated_downloads_are_claimed() -> None:
     # Foreign downloads inside the wait window must be reported, not silently
     # grabbed and shipped back as Gemini's artifact.
     assert "foreign_download" in src
+
+
+def test_collapsed_artifacts_are_reachable() -> None:
+    """Gemini hides earlier answers, and unexpanded Canvas panels, with
+    display:none. Their artifacts must still be listable and downloadable --
+    otherwise /download silently reports "no matching generated files"."""
+    src = _read(DOM_JS)
+    assert "includeCollapsed" in src
+
+    # Both collectors must honour the flag, not just the <generated-file> one.
+    canvas = src[src.index("function collectCanvasFilesInRoot"):]
+    canvas = canvas[:canvas.index("\n  function ", 10)]
+    assert "includeCollapsed" in canvas, "the Canvas collector must honour includeCollapsed"
+
+    # The service worker defaults to including collapsed turns.
+    ws = _read(WS_JS)
+    assert "msg.includeCollapsed === undefined ? true : !!msg.includeCollapsed" in ws

@@ -110,7 +110,14 @@ def _ensure_bootstrap_js(root: Path, host: str, port: int, profile: str) -> None
         raise RuntimeError("secrets.json is missing bridge_token")
 
     def _js_esc(val: str) -> str:
-        return val.replace("\\", "\\\\").replace("'", "\\'")
+        return (
+            val.replace("\\", "\\\\")
+            .replace("'", "\\'")
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        )
 
     http_url = f"http://{host}:{port}"
     ws_url = f"ws://{host}:{port}/ws/extension"
@@ -558,8 +565,18 @@ def cmd_launch_all(
                         health = h
                         break
 
-    # Hide dedicated Windows browser (uses resident worker -> ~15ms!)
-    _http_json(host, port, "POST", "/api/browser/visibility", body={"action": "hide"}, timeout=6.0)
+    # Hide dedicated Windows browser (uses resident worker -> ~15ms!)，携带桥接 token 兼容严格鉴权模式
+    _tok = _load_bridge_token(root)
+    _vis_headers = {"x-goog-api-key": _tok} if _tok else None
+    _http_json(
+        host,
+        port,
+        "POST",
+        "/api/browser/visibility",
+        body={"action": "hide"},
+        timeout=6.0,
+        extra_headers=_vis_headers,
+    )
 
     if with_companion and not no_companion:
         comp_win_dir = wsl_proc.resolve_wsl_windows_profile_dir(root, "_companion", configured_root)
