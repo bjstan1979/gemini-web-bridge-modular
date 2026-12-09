@@ -32,7 +32,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Optional, Tuple
 
 import httpx
 from pygments import highlight as pygments_highlight
@@ -98,7 +98,7 @@ SLASH_COMMANDS: list[Tuple[str, str]] = [
     ("/resume", "切换到指定历史会话 (同 /history，如 /resume 1 或关键词)"),
     ("/web", "使用原生 Google Search 并保留引用链接"),
     ("/raw", "仅本轮跳过附加指令前缀"),
-    ("/attach", "把本地文件加入下一条消息 (/attach 路径 | clear；也可直接把文件拖进终端)"),
+    ("/attach", "附加本地文件 (/attach 路径 [问题] | clear；也可直接把文件拖进终端)"),
     ("/status", "查看桥接、模型、思考深度、配额与 Always Allow 状态"),
     ("/clear", "清屏并重绘顶部标题"),
     ("/help", "显示全部快捷键与命令帮助"),
@@ -1422,7 +1422,10 @@ def status_bar_draw_sequence(bar: str, term_size: Any) -> str:
     return f"\033[{rows};1H\033[2K{bar}\033[{rows - 1};1H"
 
 
-_PATH_TOKEN_RE = re.compile(r'"([^"]+)"|\'([^\']+)\'|(\S+)')
+_POSIX_SHELL_UNESCAPE_RE = re.compile(r'\\([ \t\'"()\[\]&;<>|*?$`!])')
+_PATH_TOKEN_RE = re.compile(
+    r'"([^"]+)"|\'([^\']+)\'|((?:\\[ \t\'"()\[\]&;<>|*?$`!]|[^\s])+)'
+)
 
 
 def extract_path_tokens(text: str) -> list[str]:
@@ -1437,12 +1440,20 @@ def extract_path_tokens(text: str) -> list[str]:
 
 def resolve_attach_path(raw: str) -> Optional[Path]:
     """Resolve a path typed or dropped into the CLI, including Windows paths in WSL."""
-    text = (raw or "").strip().strip("'\"")
+    text = (raw or "").strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        text = text[1:-1].strip()
     if not text:
         return None
     candidate = Path(os.path.expanduser(text))
     if candidate.is_file():
-        return candidate
+        return Path(os.path.abspath(candidate))
+    if "\\" in text:
+        unescaped = _POSIX_SHELL_UNESCAPE_RE.sub(r"\1", text)
+        if unescaped != text:
+            alt_posix = Path(os.path.expanduser(unescaped))
+            if alt_posix.is_file():
+                return Path(os.path.abspath(alt_posix))
     try:
         from bridge import wsl_proc
 
@@ -1451,10 +1462,105 @@ def resolve_attach_path(raw: str) -> Optional[Path]:
             if converted:
                 alt = Path(converted)
                 if alt.is_file():
-                    return alt
+                    return Path(os.path.abspath(alt))
     except Exception:
         return None
     return None
+
+
+def parse_attach_command(arg: str) -> Tuple[list[Path], str]:
+    """Split `/attach` arguments into leading file paths and an optional inline prompt.
+
+    Supports:
+      - `/attach <path>` or `/attach <p1> <p2>` -> queues files for the next message
+      - `/attach <path> <prompt>` or `/attach "<path>" <prompt>` -> attaches & sends now
+      - unquoted paths containing spaces (with or without a trailing prompt)
+    """
+    text = (arg or "").strip()
+    if not text:
+        return [], ""
+
+    whole = resolve_attach_path(text)
+    if whole is not None:
+        return [whole], ""
+
+    matches = list(_PATH_TOKEN_RE.finditer(text))
+    if not matches:
+        return [], text
+
+    paths: list[Path] = []
+    last_end = 0
+    for match in matches:
+        token = match.group(1) or match.group(2) or match.group(3) or ""
+        resolved = resolve_attach_path(token)
+        if resolved is None:
+            break
+        paths.append(resolved)
+        last_end = match.end()
+
+    if paths:
+        return paths, text[last_end:].strip()
+
+    # Fallback: an unquoted path containing spaces followed by a trailing prompt.
+    if not (matches[0].group(1) or matches[0].group(2)):
+        max_span = min(len(matches), 8)
+        for end_idx in range(max_span, 1, -1):
+            prefix = text[matches[0].start() : matches[end_idx - 1].end()]
+            resolved = resolve_attach_path(prefix)
+            if resolved is not None:
+                return [resolved], text[matches[end_idx - 1].end() :].strip()
+
+    return [], text
+
+
+def _handle_attach_command(
+    arg: str,
+    queued_attachments: list[str],
+    console: Console,
+    send_turn: Callable[[str], Any],
+) -> None:
+    """Execute `/attach [path... [prompt] | clear]` inside the interactive CLI."""
+    if not arg:
+        if queued_attachments:
+            for i, path in enumerate(queued_attachments, 1):
+                console.print(f"[#94a3b8]{i}. {path}[/]")
+        else:
+            console.print("[#94a3b8]待发送附件为空。用 /attach <路径> [问题]，或把文件拖进终端。[/]")
+        return
+
+    if arg.lower() == "clear":
+        queued_attachments.clear()
+        console.print("[#94a3b8]已清空待发送附件。[/]")
+        return
+
+    found, trailing_prompt = parse_attach_command(arg)
+    if not found:
+        tokens = extract_path_tokens(arg)
+        if len(tokens) > 1 and not arg.startswith(('"', "'")):
+            console.print(f"[bold #ef4444]找不到文件:[/] {tokens[0]} [#94a3b8]（若路径含空格请加引号）[/]")
+        else:
+            console.print(f"[bold #ef4444]找不到文件:[/] {tokens[0] if tokens else arg}")
+        return
+
+    for path in found:
+        text_path = str(path)
+        if text_path not in queued_attachments:
+            queued_attachments.append(text_path)
+
+    if not trailing_prompt:
+        console.print(
+            f"[#22c55e]已加入下一条消息（共 {len(queued_attachments)} 个）。接下来输入问题并回车即发送。[/]"
+        )
+        return
+
+    outgoing = compose_prompt_with_attachments(trailing_prompt, list(queued_attachments))
+    console.print(
+        f"[#94a3b8]附带 {len(queued_attachments)} 个文件："
+        + "、".join(Path(p).name for p in queued_attachments)
+        + "[/]"
+    )
+    queued_attachments.clear()
+    send_turn(outgoing)
 
 
 def line_is_only_attachments(text: str) -> Optional[list[Path]]:
@@ -2086,29 +2192,9 @@ def run_tui(client: httpx.Client, base_url: str, token: str) -> int:
             continue
         try:
             low = user_in.lower()
-            if low == "/attach" or low.startswith("/attach "):
-                arg = user_in.split(" ", 1)[1].strip() if " " in user_in else ""
-                if not arg:
-                    if queued_attachments:
-                        for i, path in enumerate(queued_attachments, 1):
-                            console.print(f"[#94a3b8]{i}. {path}[/]")
-                    else:
-                        console.print("[#94a3b8]待发送附件为空。用 /attach <路径>，或把文件拖进终端。[/]")
-                elif arg.lower() == "clear":
-                    queued_attachments.clear()
-                    console.print("[#94a3b8]已清空待发送附件。[/]")
-                else:
-                    found = line_is_only_attachments(arg) or (
-                        [resolve_attach_path(arg)] if resolve_attach_path(arg) else None
-                    )
-                    if not found:
-                        console.print(f"[bold #ef4444]找不到文件:[/] {arg}")
-                    else:
-                        for path in found:
-                            _remember_attachment(path)
-                        console.print(
-                            f"[#22c55e]已加入下一条消息（共 {len(queued_attachments)} 个）。接下来输入问题并回车即发送。[/]"
-                        )
+            if low == "/attach" or low.startswith(("/attach ", "/attach\t", "/attach\n")):
+                arg = user_in[len("/attach") :].strip()
+                _handle_attach_command(arg, queued_attachments, console, _send_turn)
                 continue
             dropped = line_is_only_attachments(user_in)
             if dropped:
