@@ -669,3 +669,61 @@ def test_wsl_pid_zombie_detection_and_launch_all_sigint_deferral(tmp_path: Path,
     assert sigint_sent["ok"] is True
     assert rc == 0
     assert stop_calls == [fake_root]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signal/proc test")
+def test_launch_all_terminates_cli_child_on_sigterm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """If wsl_launcher receives SIGTERM, it must terminate its bridge.cli child instead of orphaning it."""
+    import signal
+    import threading
+    import time
+
+    fake_root = tmp_path / "launch_sigterm_test"
+    fake_root.mkdir(parents=True, exist_ok=True)
+    (fake_root / "config.json").write_text(
+        json.dumps({"host": "127.0.0.1", "port": 19889, "gemini_mode": "chat"}),
+        encoding="utf-8",
+    )
+    (fake_root / "logs").mkdir(exist_ok=True)
+
+    monkeypatch.setattr(wsl_launcher, "_ensure_bootstrap_js", lambda *_a, **_kw: None)
+    monkeypatch.setattr(wsl_launcher, "ensure_bridge_running", lambda *_a, **_kw: {"ok": True, "extension_connected": True})
+    monkeypatch.setattr(wsl_launcher, "_http_json", lambda *_a, **_kw: {"ok": True})
+    monkeypatch.setattr(wsl_launcher, "_resolve_venv_python", lambda _root: sys.executable)
+    monkeypatch.setattr(wsl_proc, "resolve_wsl_windows_profile_dir", lambda *_a, **_kw: r"C:\fake\default")
+    stop_calls: List[Path] = []
+    monkeypatch.setattr(wsl_launcher, "cmd_stop_all", lambda r: stop_calls.append(r) or 0)
+
+    spawned: List[subprocess.Popen] = []
+    orig_popen = wsl_launcher.subprocess.Popen
+
+    def fake_popen(cmd, **kw):
+        p = orig_popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            cwd=kw.get("cwd"),
+            env=kw.get("env"),
+        )
+        spawned.append(p)
+        return p
+
+    monkeypatch.setattr(wsl_launcher.subprocess, "Popen", fake_popen)
+
+    def _send_sigterm_soon() -> None:
+        time.sleep(0.15)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    t = threading.Thread(target=_send_sigterm_soon, daemon=True)
+    t.start()
+    try:
+        with pytest.raises(SystemExit):
+            wsl_launcher.cmd_launch_all(fake_root, no_companion=True)
+    finally:
+        t.join(timeout=2)
+        for p in spawned:
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=2)
+
+    assert len(spawned) == 1
+    assert spawned[0].poll() is not None, "bridge.cli child must not be orphaned when launcher gets SIGTERM"
+    assert stop_calls == [fake_root]

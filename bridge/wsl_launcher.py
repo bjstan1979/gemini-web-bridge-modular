@@ -603,13 +603,44 @@ def cmd_launch_all(
     venv_py = _resolve_venv_python(root)
     exit_code = 0
     prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    sighup = getattr(signal, "SIGHUP", None)
+    prev_sighup = signal.getsignal(sighup) if sighup is not None else None
+    proc: Optional[subprocess.Popen[Any]] = None
 
     def _defer_sigint_to_child(_signum: int, _frame: Any) -> None:
         return None
 
+    def _terminate_on_signal(signum: int, _frame: Any) -> None:
+        raise SystemExit(128 + signum)
+
+    def _make_pdeathsig_preexec(parent_pid: int) -> Optional[Any]:
+        if not sys.platform.startswith("linux"):
+            return None
+
+        def _setup() -> None:
+            try:
+                import ctypes
+
+                libc = ctypes.CDLL("libc.so.6", use_errno=True)
+                libc.prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+                if os.getppid() != parent_pid:
+                    os.kill(os.getpid(), signal.SIGTERM)
+            except Exception:
+                pass
+
+        return _setup
+
     signal.signal(signal.SIGINT, _defer_sigint_to_child)
+    signal.signal(signal.SIGTERM, _terminate_on_signal)
+    if sighup is not None:
+        signal.signal(sighup, _terminate_on_signal)
     try:
-        proc = subprocess.Popen([venv_py, "-m", "bridge.cli", *(cli_args or [])], cwd=str(root), env=env)
+        popen_kwargs: Dict[str, Any] = {"cwd": str(root), "env": env}
+        preexec = _make_pdeathsig_preexec(os.getpid())
+        if preexec is not None:
+            popen_kwargs["preexec_fn"] = preexec
+        proc = subprocess.Popen([venv_py, "-m", "bridge.cli", *(cli_args or [])], **popen_kwargs)
         while True:
             try:
                 exit_code = proc.wait()
@@ -618,6 +649,19 @@ def cmd_launch_all(
                 continue
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        if sighup is not None and prev_sighup is not None:
+            signal.signal(sighup, prev_sighup)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
         try:
             cmd_stop_all(root)
         except Exception:

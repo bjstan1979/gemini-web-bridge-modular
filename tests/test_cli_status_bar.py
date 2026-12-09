@@ -17,11 +17,17 @@ The drawing logic is a pure function so it can be asserted without a tty.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from bridge.cli import _render_ansi_status_bar, status_bar_draw_sequence
+from bridge.cli import (
+    _render_ansi_status_bar,
+    find_stale_tty_cli_pids,
+    is_orphaned_background_cli,
+    status_bar_draw_sequence,
+)
 
 ESC = "\033"
 
@@ -87,3 +93,44 @@ def test_bar_content_has_no_control_sequences_of_its_own() -> None:
     assert f"{ESC}7" not in bar and f"{ESC}8" not in bar
     # Ends by clearing to end of line so trailing text cannot leak.
     assert f"{ESC}[K" in bar
+
+
+def test_find_stale_tty_cli_pids_matches_only_background_cli_on_same_tty(tmp_path: Path) -> None:
+    """Only orphaned/background `bridge.cli` processes on the exact same TTY are reaped."""
+
+    def _make_proc(pid: int, cmdline: list[str], pgrp: int, fd1_target: str) -> None:
+        pdir = tmp_path / str(pid)
+        (pdir / "fd").mkdir(parents=True)
+        (pdir / "cmdline").write_bytes(b"\x00".join(s.encode() for s in cmdline) + b"\x00")
+        # /proc/<pid>/stat format: pid (comm) state ppid pgrp session ...
+        (pdir / "stat").write_text(f"{pid} (python) S 441 {pgrp} 100 0 200 0\n", encoding="utf-8")
+        os.symlink(fd1_target, pdir / "fd" / "1")
+
+    # Stale orphaned bridge.cli on same TTY (different pgrp -> SHOULD be reaped)
+    _make_proc(1001, ["/venv/bin/python", "-m", "bridge.cli"], pgrp=900, fd1_target="/dev/pts/9")
+    # Current foreground bridge.cli (self -> MUST NOT be reaped)
+    _make_proc(1002, ["/venv/bin/python", "-m", "bridge.cli"], pgrp=200, fd1_target="/dev/pts/9")
+    # Another bridge.cli in the same foreground pgrp -> MUST NOT be reaped
+    _make_proc(1003, ["/venv/bin/python", "-m", "bridge.cli"], pgrp=200, fd1_target="/dev/pts/9")
+    # Another bridge.cli on a DIFFERENT TTY -> MUST NOT be reaped
+    _make_proc(1004, ["/venv/bin/python", "-m", "bridge.cli"], pgrp=901, fd1_target="/dev/pts/10")
+    # Unrelated background process on the same TTY -> MUST NOT be reaped
+    _make_proc(1005, ["/bin/bash"], pgrp=902, fd1_target="/dev/pts/9")
+    # Direct script invocation on same TTY in background pgrp -> SHOULD be reaped
+    _make_proc(1006, ["python3", "/home/stan/repo/bridge/cli.py"], pgrp=903, fd1_target="/dev/pts/9")
+
+    stale = find_stale_tty_cli_pids(
+        "/dev/pts/9",
+        self_pid=1002,
+        fg_pgid=200,
+        uid=None,
+        proc_root=tmp_path,
+    )
+    assert sorted(stale) == [1001, 1006]
+
+
+def test_is_orphaned_background_cli_logic() -> None:
+    assert is_orphaned_background_cli(initial_ppid=500, current_ppid=441, is_foreground=False) is True
+    assert is_orphaned_background_cli(initial_ppid=500, current_ppid=500, is_foreground=False) is False
+    assert is_orphaned_background_cli(initial_ppid=500, current_ppid=441, is_foreground=True) is False
+    assert is_orphaned_background_cli(initial_ppid=500, current_ppid=500, is_foreground=True) is False

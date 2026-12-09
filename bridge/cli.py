@@ -1701,10 +1701,14 @@ def stream_rich(
         spinner_stop.set()
         with spinner_lock:
             if spinner_active:
+                _, rows = shutil.get_terminal_size((100, 30))
                 if spinner_lines == 2:
                     sys.stdout.write("\r\033[2K\033[1A\r\033[2K")
                 else:
                     sys.stdout.write("\r\033[2K")
+                if rows >= 6:
+                    # Erase the pinned bar row before streaming body lines scroll over it.
+                    sys.stdout.write(f"\033[{rows};1H\033[2K\033[{rows - 1};1H")
                 sys.stdout.flush()
                 spinner_active = False
                 spinner_lines = 1
@@ -2041,8 +2045,133 @@ def _is_shift_pressed_win32() -> bool:
         return False
 
 
+def is_tty_foreground(stream: Any = None) -> bool:
+    """Return True if this process belongs to the foreground process group of its TTY."""
+    if os.name != "posix":
+        return True
+    target = sys.stdin if stream is None else stream
+    try:
+        if not target.isatty():
+            return True
+        fd = target.fileno()
+        return os.tcgetpgrp(fd) == os.getpgrp()
+    except OSError:
+        return True
+
+
+def is_orphaned_background_cli(*, initial_ppid: int, current_ppid: int, is_foreground: bool) -> bool:
+    """Return True when this CLI lost its parent and no longer owns the foreground TTY."""
+    return (not is_foreground) and (current_ppid != initial_ppid)
+
+
+def _is_cli_cmdline(argv: list[str]) -> bool:
+    if not argv:
+        return False
+    for idx, arg in enumerate(argv):
+        if arg == "-m" and idx + 1 < len(argv) and argv[idx + 1] == "bridge.cli":
+            return True
+        norm = arg.replace("\\", "/")
+        if norm.endswith("/bridge/cli.py") or norm == "bridge/cli.py":
+            return True
+    return False
+
+
+def find_stale_tty_cli_pids(
+    tty_path: str,
+    *,
+    self_pid: int,
+    fg_pgid: int,
+    uid: Optional[int] = None,
+    proc_root: Path = Path("/proc"),
+) -> list[int]:
+    """Find other `bridge.cli` processes stuck in a background pgrp on the exact same TTY.
+
+    Such orphaned CLIs wake up every `refresh_interval` and paint stale `prompt_toolkit`
+    bottom-toolbar diffs straight into the middle of the active terminal screen.
+    """
+    if not tty_path or not proc_root.is_dir():
+        return []
+    stale: list[int] = []
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == self_pid:
+            continue
+        try:
+            if uid is not None and entry.stat().st_uid != uid:
+                continue
+            raw_cmd = (entry / "cmdline").read_bytes()
+            argv = [part.decode("utf-8", errors="ignore") for part in raw_cmd.split(b"\x00") if part]
+            if not _is_cli_cmdline(argv):
+                continue
+            same_tty = False
+            for fd_name in ("1", "0"):
+                try:
+                    if os.readlink(entry / "fd" / fd_name) == tty_path:
+                        same_tty = True
+                        break
+                except OSError:
+                    continue
+            if not same_tty:
+                continue
+            stat_text = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+            rparen = stat_text.rfind(")")
+            if rparen == -1:
+                continue
+            fields = stat_text[rparen + 1 :].split()
+            if len(fields) < 3:
+                continue
+            pgrp = int(fields[2])
+            if pgrp != fg_pgid:
+                stale.append(pid)
+        except (OSError, ValueError):
+            continue
+    return stale
+
+
+def reap_stale_tty_clis() -> list[int]:
+    """Kill stale orphaned `bridge.cli` instances still attached to the current TTY.
+
+    Uses SIGKILL intentionally: an older orphaned CLI's SIGTERM handler invokes
+    `shutdown_all_processes()`, which would tear down the bridge & browser owned
+    by the newly started foreground CLI.
+    """
+    if os.name != "posix" or not sys.platform.startswith("linux"):
+        return []
+    try:
+        if not sys.stdin.isatty():
+            return []
+        fd = sys.stdin.fileno()
+        tty_path = os.ttyname(fd)
+        fg_pgid = os.tcgetpgrp(fd)
+        uid = os.getuid()
+    except OSError:
+        return []
+    stale = find_stale_tty_cli_pids(
+        tty_path,
+        self_pid=os.getpid(),
+        fg_pgid=fg_pgid,
+        uid=uid,
+    )
+    killed: list[int] = []
+    for pid in stale:
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed.append(pid)
+        except OSError:
+            continue
+    return killed
+
+
 def run_tui(client: httpx.Client, base_url: str, token: str) -> int:
+    reap_stale_tty_clis()
     install_windows_close_hook()
+    initial_ppid = os.getppid()
     console = Console()
     sys.stdout.write("\033[3J\033[2J\033[H")
     sys.stdout.flush()
@@ -2151,6 +2280,24 @@ def run_tui(client: httpx.Client, base_url: str, token: str) -> int:
         state_cache["ts"] = 0.0
         return rc, str(last_trace.get("answer") or "")
 
+    last_toolbar_html: list[HTML] = [HTML("")]
+
+    def _safe_bottom_toolbar() -> HTML:
+        fg = is_tty_foreground(sys.stdin)
+        if is_orphaned_background_cli(
+            initial_ppid=initial_ppid,
+            current_ppid=os.getppid(),
+            is_foreground=fg,
+        ):
+            global _SHUTDOWN_DONE
+            _SHUTDOWN_DONE = True
+            os._exit(0)
+        if not fg:
+            return last_toolbar_html[0]
+        rendered = build_bottom_toolbar(state_cache, client, base_url)
+        last_toolbar_html[0] = rendered
+        return rendered
+
     session: PromptSession[str] = PromptSession(
         history=FileHistory(str(HISTORY_PATH)),
         completer=SlashCompleter(extra_provider=feature_router.extra_slash_entries),
@@ -2158,7 +2305,7 @@ def run_tui(client: httpx.Client, base_url: str, token: str) -> int:
         reserve_space_for_menu=10,
         style=pt_style,
         key_bindings=kb,
-        bottom_toolbar=lambda: build_bottom_toolbar(state_cache, client, base_url),
+        bottom_toolbar=_safe_bottom_toolbar,
         refresh_interval=2.0,
     )
 
