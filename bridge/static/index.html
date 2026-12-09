@@ -44,8 +44,6 @@
           <input id="newProfileLabel" class="input" data-i18n-placeholder="phProfileLabel" placeholder="显示名称" />
         </div>
         <div class="row">
-          <input id="newProfileApp" class="input" data-i18n-placeholder="phMcpApp" placeholder="MCP 应用名 (Local Shell Mcp)" value="Local Shell Mcp" />
-          <input id="newProfileChip" class="input input-sm" data-i18n-placeholder="phChipQuery" placeholder="气泡词" value="Local" />
           <button id="btnCreateProfile" class="btn btn-primary" data-i18n="btnCreate">创建</button>
         </div>
       </div>
@@ -89,10 +87,6 @@
       </div>
       <div class="row space-between small-meta" style="margin-top:4px;">
         <span id="toolCardStat">工具卡片: 0</span>
-        <label class="checkbox-label" style="font-size:11px;">
-          <input type="checkbox" id="cfgAutoHandoff" />
-          <span data-i18n="chkAutoHandoff">满阈值自动滚存</span>
-        </label>
       </div>
       <div class="small-meta" id="handoffBadge" style="margin-top:2px;"></div>
       <div class="row" style="margin-top:8px;">
@@ -130,35 +124,19 @@
       <div class="ledger-breakdown" id="ledgerBreakdown"></div>
     </section>
 
-    <!-- MCP Prefix Controls -->
+    <!-- Extra Prompt Prefix -->
     <section class="card">
       <div class="row space-between">
-        <div class="section-title" style="margin:0;" data-i18n="secMcp">MCP 自动前缀控制</div>
+        <div class="section-title" style="margin:0;" data-i18n="secPrefix">附加指令前缀</div>
         <span class="small-meta" id="saveHint" data-i18n="hintAutoSave">自动写入 config.json</span>
       </div>
-
-      <div class="segmented" id="modeSegmented">
-        <button data-mode="always" class="seg-btn active" data-i18n="modeAlways">始终附加</button>
-        <button data-mode="first_turn" class="seg-btn" data-i18n="modeFirstTurn">仅首轮</button>
-        <button data-mode="manual" class="seg-btn" data-i18n="modeManual">手动 (/mcp)</button>
-      </div>
-
-      <div class="row" style="margin-top:8px;">
-        <input id="cfgAppName" class="input flex-1" data-i18n-placeholder="phAppName" placeholder="已绑定应用名（如 Local Shell Mcp）" />
-        <input id="cfgChipQuery" class="input input-sm" data-i18n-placeholder="phChipQuery" placeholder="气泡触发词" />
-      </div>
-
       <div class="row space-between" style="margin-top:8px;">
-        <label class="checkbox-label">
-          <input type="checkbox" id="cfgTriggerChip" />
-          <span data-i18n="chkTriggerChip">触发真实 @Chip 弹窗选择</span>
-        </label>
+        <span class="small-meta" data-i18n="prefixHint">可选。填写后会插到每轮提问的最前面。</span>
         <select id="cfgExtraScope" class="input input-sm">
-          <option value="first_turn" data-i18n="optExtraFirst">附加提示: 仅首轮</option>
-          <option value="always" data-i18n="optExtraAlways">附加提示: 始终</option>
+          <option value="first_turn" data-i18n="optExtraFirst">仅首轮</option>
+          <option value="always" data-i18n="optExtraAlways">每轮都加</option>
         </select>
       </div>
-
       <textarea id="cfgExtraPrefix" class="textarea" rows="2" data-i18n-placeholder="phExtraPrefix" placeholder="可选附加指令前缀..."></textarea>
     </section>
 

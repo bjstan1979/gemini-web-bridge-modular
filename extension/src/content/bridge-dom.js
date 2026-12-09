@@ -3,7 +3,7 @@
  * -----------------------------------------------------------------
  * Injected on https://gemini.google.com/* alongside Always Allow (boot.js).
  * Responsibilities:
- *   1. Locate rich-text composer and inject @chip MCP mention (@Local -> Local Shell Mcp)
+ *   1. Locate the rich-text composer and prepend the user's optional extra prefix
  *   2. Inject image attachments via ClipboardEvent('paste') with <input type="file"> fallback
  *   3. Stream newly generated model responses as clean Markdown (preserving code blocks,
  *      tables, headings, lists, and Google Search citation links)
@@ -1218,51 +1218,6 @@
     return null;
   }
 
-  async function injectMcpChipPrefix(editor, prefixConfig, turnId) {
-    const appName = (prefixConfig && prefixConfig.app_name) || 'Local Shell Mcp';
-    const chipQuery = (prefixConfig && prefixConfig.chip_query) || appName.split(/\s+/)[0] || 'Local';
-    const triggerChip = !prefixConfig || prefixConfig.trigger_chip !== false;
-    const fallbackPlain = (prefixConfig && prefixConfig.fallback_plain_prefix) || ('@' + appName + ' ');
-
-    if (!triggerChip) {
-      insertTextAtCursor(editor, fallbackPlain);
-      return { chipTriggered: false, mode: 'plain' };
-    }
-
-    // Type "@Local" WITHOUT spaces so Gemini's mention popover stays open
-    const queryStr = '@' + chipQuery;
-    insertTextAtCursor(editor, queryStr);
-
-    const deadline = Date.now() + 700;
-    let matchedOption = null;
-    while (Date.now() < deadline) {
-      matchedOption = findMentionPopoverOption(appName);
-      if (matchedOption) break;
-      await sleep(45);
-    }
-
-    if (matchedOption) {
-      dispatchRealClick(matchedOption);
-      await sleep(220);
-      // Ensure a trailing space after the chip
-      const currentTxt = editor.innerText || '';
-      if (currentTxt && !/\s$/.test(currentTxt)) {
-        insertTextAtCursor(editor, ' ');
-      }
-      return { chipTriggered: true, mode: 'chip' };
-    }
-
-    // Fallback: replace @Local cleanly with plain "@Local Shell Mcp "
-    clearEditor(editor);
-    insertTextAtCursor(editor, fallbackPlain);
-    sendBridgeEvent({
-      type: 'TURN_STAGE',
-      turnId: turnId,
-      stage: 'chip_fallback',
-      detail: 'Mention popover did not appear for "' + appName + '"; used plain prefix fallback.'
-    });
-    return { chipTriggered: false, mode: 'fallback' };
-  }
 
   /* --------------------------------------------------- Image Injection */
 
@@ -2287,20 +2242,15 @@
         if (turnState.cancelled) return;
       }
 
-      // 2) Clear editor & inject @chip MCP prefix if active
+      // 2) Clear the editor, then prepend the user's free-form extra prefix.
+      // The MCP "@AppName" chip injection is gone: local-shell-mcp is no longer
+      // supported, so there is no app to mention.
       if (turnState.cancelled) return;
       clearEditor(editor);
-      if (prefixConfig && prefixConfig.apply) {
-        await injectMcpChipPrefix(editor, prefixConfig, turnId);
-        if (turnState.cancelled) {
-          try { clearEditor(editor); } catch (e) {}
-          return;
-        }
-        if (prefixConfig.extra_prefix) {
-          const applyExtra = prefixConfig.extra_prefix_scope === 'always' || existingUserTurns === 0;
-          if (applyExtra) {
-            insertTextAtCursor(editor, prefixConfig.extra_prefix + '\n');
-          }
+      if (prefixConfig && prefixConfig.apply && prefixConfig.extra_prefix) {
+        const applyExtra = prefixConfig.extra_prefix_scope === 'always' || existingUserTurns === 0;
+        if (applyExtra) {
+          insertTextAtCursor(editor, prefixConfig.extra_prefix + '\n');
         }
       }
 

@@ -135,19 +135,12 @@ def load_config() -> Dict[str, Any]:
             "items": {
                 "default": {
                     "label": "Main Account",
-                    "mcp_app_name": "Local Shell Mcp",
-                    "chip_query": "Local",
                 }
             },
         },
-        "mcp_prefix": {
-            "mode": "manual",
-            "app_name": "Local Shell Mcp",
-            "chip_query": "Local",
-            "trigger_chip": True,
-            "fallback_plain_prefix": "@Local Shell Mcp ",
-            "extra_prefix": "",
-            "extra_prefix_scope": "first_turn",
+        "extra_prefix": {
+            "text": "",
+            "scope": "first_turn",
         },
         "media": {"auto_open_image": False, "min_capture_px": 128},
         "stream": {"settle_ms": 1000, "turn_timeout_s": 3600},
@@ -157,7 +150,6 @@ def load_config() -> Dict[str, Any]:
             "hard_warn_turns": 60,
             "hard_warn_tokens": 250000,
             "est_tokens_per_tool_card": 2000,
-            "auto_handoff": False,
             "handoff_prompt": (
                 "Summarize our current session into a compact handoff brief (<1200 words) for a fresh chat: "
                 "1) Goal & constraints, 2) Completed actions & verified facts (exact paths/hosts/ports), "
@@ -215,17 +207,16 @@ class BridgeState:
         return matching[0]
 
     def resolve_prefix_settings(self) -> Dict[str, Any]:
-        mcp = dict(self.config.get("mcp_prefix") or {})
-        profiles_cfg = self.config.get("profiles") or {}
-        items = profiles_cfg.get("items") or {}
-        active_id = self.active_profile_id()
-        prof = items.get(active_id) or {}
-        if prof.get("mcp_app_name"):
-            mcp["app_name"] = prof["mcp_app_name"]
-            mcp["fallback_plain_prefix"] = f"@{prof['mcp_app_name']} "
-        if prof.get("chip_query"):
-            mcp["chip_query"] = prof["chip_query"]
-        return mcp
+        """User-supplied text prepended to the first (or every) prompt.
+
+        This used to also carry MCP "@AppName" chip settings; local-shell-mcp is
+        no longer supported, so only the free-form extra prefix remains.
+        """
+        cfg = dict(self.config.get("extra_prefix") or {})
+        return {
+            "text": str(cfg.get("text") or ""),
+            "scope": str(cfg.get("scope") or "first_turn"),
+        }
 
     def record_usage_event(
         self,
@@ -517,7 +508,6 @@ def format_status_markdown() -> str:
     snap = state.snapshot()
     ext = snap["extension"]
     sess = snap["session"]
-    mcp = state.resolve_prefix_settings()
     usage = snap["usage"]
     official = usage.get("official") or {}
     r5 = usage["rolling_5h"]
@@ -531,7 +521,7 @@ def format_status_markdown() -> str:
         f"- **Active Profile**: `{snap['active_profile']}`",
         f"- **Active Gemini Web Model**: `{(ext or {}).get('active_model') or 'Unknown'}` | **Thinking Level**: `{(ext or {}).get('thinking_level') or 'Default'}` | **Mode**: `{(ext or {}).get('chat_mode') or 'Chat'}`",
         f"- **Active Tab**: `{(ext or {}).get('url') or 'None'}`",
-        f"- **MCP Prefix**: mode=`{mcp.get('mode', 'always')}`, app=`{mcp.get('app_name', 'Local Shell Mcp')}`, trigger_chip=`{mcp.get('trigger_chip', True)}`",
+
         f"- **Session Context**: {sess['turn_count']} turns, {sess['tool_card_count']} tool cards, ~{sess['est_total_tokens']:,} est tokens (`{sess['guard_level']}`)",
         f"- **Local Ledger**: 5h={r5['turns']} turns / ~{r5['est_tokens']:,} tok | Today={td['turns']} turns / ~{td['est_tokens']:,} tok",
     ]
@@ -817,12 +807,8 @@ async def execute_web_turn(
         "preferredMode": str(state.config.get("gemini_mode") or "task").lower(),
         "prefixConfig": {
             "apply": apply_prefix,
-            "app_name": mcp.get("app_name", "Local Shell Mcp"),
-            "chip_query": mcp.get("chip_query", "Local"),
-            "trigger_chip": bool(mcp.get("trigger_chip", True)),
-            "fallback_plain_prefix": mcp.get("fallback_plain_prefix", "@Local Shell Mcp "),
-            "extra_prefix": mcp.get("extra_prefix", ""),
-            "extra_prefix_scope": mcp.get("extra_prefix_scope", "first_turn"),
+            "extra_prefix": mcp.get("text", ""),
+            "extra_prefix_scope": mcp.get("scope", "first_turn"),
         },
     }
 
@@ -1635,36 +1621,9 @@ async def stream_turn_chunks(
                     f"{directive.arg}"
                 )
                 apply_prefix = False
-            elif directive.command == "mcp":
-                prompt_to_send = directive.arg
-                apply_prefix = True
             else:
                 prompt_to_send = parsed.text
                 apply_prefix = _should_apply_prefix(None)
-
-            # Optional auto_handoff if hard limit reached before a normal turn
-            cg = state.config.get("context_guard") or {}
-            t_per_card = int(cg.get("est_tokens_per_tool_card") or 2000)
-            est_now = state.session.total_est_tokens(t_per_card)
-            hard_turns = int(cg.get("hard_warn_turns") or 60)
-            hard_tok = int(cg.get("hard_warn_tokens") or 250000)
-            if cg.get("auto_handoff") and (
-                state.session.turn_count >= hard_turns
-                or est_now >= hard_tok
-            ):
-                yield build_gemini_chunk(
-                    f"> [Auto-Handoff: context limit reached ({state.session.turn_count} turns / ~{est_now // 1000}K est tok) — summarizing and rolling over to a fresh chat...]\n\n",
-                    model_version=model_alias,
-                )
-                ok, _, h_path = await perform_handoff(ext)
-                if ok:
-                    h_link = f"file:///{Path(h_path).as_posix()}"
-                    yield build_gemini_chunk(
-                        f"> [Auto-Handoff complete: saved [{Path(h_path).name}]({h_link}), opened fresh chat & reset counters to 0. Continuing your request...]\n\n",
-                        model_version=model_alias,
-                    )
-                else:
-                    yield build_gemini_chunk("> [Auto-Handoff skipped due to summary error; continuing current chat.]\n\n", model_version=model_alias)
 
             # Preserve external client context (e.g. T3 Code / stateless API clients):
             # - Inject concise systemInstruction on turn 0 (or whenever full history is re-seeded)
@@ -1733,15 +1692,14 @@ async def stream_turn_chunks(
 
 
 def _should_apply_prefix(override: Optional[bool]) -> bool:
+    """Whether to inject the user's extra prefix on this turn.
+
+    The MCP chip modes (always/first_turn/manual) are gone; with only a free-form
+    prefix left, the rule is: apply it when the user actually set some text.
+    """
     if override is not None:
         return override
-    mcp = state.resolve_prefix_settings()
-    mode = str(mcp.get("mode") or "always").lower()
-    if mode == "always":
-        return True
-    if mode == "first_turn":
-        return state.session.turn_count == 0
-    return False
+    return bool(state.resolve_prefix_settings().get("text"))
 
 
 # ------------------------------------------------------------------ Gemini API
@@ -2303,23 +2261,13 @@ async def api_update_config(request: Request) -> JSONResponse:
     if not isinstance(patch, dict):
         raise HTTPException(status_code=400, detail="Expected JSON object.")
 
-    for section in ("mcp_prefix", "media", "stream", "context_guard", "ui"):
+    for section in ("extra_prefix", "media", "stream", "context_guard", "ui"):
         if section in patch and isinstance(patch[section], dict):
             cur = dict(state.config.get(section) or {})
             cur.update(patch[section])
             state.config[section] = cur
     if "gemini_mode" in patch and str(patch["gemini_mode"]).lower() in {"chat", "task", "keep"}:
         state.config["gemini_mode"] = str(patch["gemini_mode"]).lower()
-
-    # Keep active profile's app_name/chip_query aligned if edited
-    if isinstance(patch.get("mcp_prefix"), dict):
-        pid = state.active_profile_id()
-        items = (state.config.get("profiles") or {}).get("items") or {}
-        if pid in items and isinstance(items[pid], dict):
-            if "app_name" in patch["mcp_prefix"]:
-                items[pid]["mcp_app_name"] = patch["mcp_prefix"]["app_name"]
-            if "chip_query" in patch["mcp_prefix"]:
-                items[pid]["chip_query"] = patch["mcp_prefix"]["chip_query"]
 
     save_config(state.config)
     snap = state.snapshot()
@@ -2342,11 +2290,8 @@ async def api_add_profile(request: Request) -> JSONResponse:
 
     profiles = state.config.setdefault("profiles", {"root_dir": str(PROFILES_DIR), "active": "default", "items": {}})
     items = profiles.setdefault("items", {})
-    mcp = state.config.get("mcp_prefix") or {}
     items[raw_id] = {
         "label": label or raw_id,
-        "mcp_app_name": str(body.get("mcp_app_name") or mcp.get("app_name") or "Local Shell Mcp"),
-        "chip_query": str(body.get("chip_query") or mcp.get("chip_query") or "Local"),
     }
     (PROFILES_DIR / raw_id).mkdir(parents=True, exist_ok=True)
     save_config(state.config)

@@ -1,0 +1,131 @@
+"""Guards for the removal of local-shell-mcp support and auto-handoff.
+
+Two features were deliberately deleted from the project:
+
+1. **MCP "@AppName" chip prefix.** The bridge used to prepend a `@Local Shell Mcp`
+   mention (and try to trigger Gemini's mention popover) so the model would call
+   a local-shell-mcp connector. The connector is not used, so the whole mechanism
+   is gone: `mcp_prefix` config, the chip injection in the content script, the
+   `/mcp` CLI command, and the MCP panel in the companion UI. A plain, optional
+   `extra_prefix` text remains.
+
+2. **`context_guard.auto_handoff`.** Rolling over to a fresh chat automatically at
+   a threshold is not wanted; the user decides when to hand off, via the
+   one-click `/handoff` button. That button and `/handoff` must keep working.
+
+These tests fail if either feature creeps back in, and also assert that the
+things we kept still exist.
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+from pathlib import Path
+
+import pytest
+
+from bridge import server as srv
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SERVER_PY = REPO_ROOT / "bridge" / "server.py"
+CLI_PY = REPO_ROOT / "bridge" / "cli.py"
+DOM_JS = REPO_ROOT / "extension" / "src" / "content" / "bridge-dom.js"
+APP_JS = REPO_ROOT / "bridge" / "static" / "app.js"
+INDEX_HTML = REPO_ROOT / "bridge" / "static" / "index.html"
+CONFIG_EXAMPLE = REPO_ROOT / "config.example.json"
+
+
+def _read(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+# --------------------------------------------------------------------- MCP removed
+
+
+def test_default_config_has_no_mcp_prefix() -> None:
+    cfg = srv.load_config.__wrapped__() if hasattr(srv.load_config, "__wrapped__") else None
+    src = _read(SERVER_PY)
+    # The built-in default must not declare an mcp_prefix section at all.
+    assert '"mcp_prefix"' not in src, "the mcp_prefix defaults were reintroduced"
+    assert '"extra_prefix"' in src, "the extra_prefix defaults are missing"
+
+
+def test_profile_records_have_no_mcp_fields() -> None:
+    src = _read(SERVER_PY)
+    assert "mcp_app_name" not in src
+    assert "chip_query" not in src
+
+
+def test_config_patch_accepts_extra_prefix_not_mcp_prefix() -> None:
+    src = inspect.getsource(srv.api_update_config)
+    assert "mcp_prefix" not in src
+    assert "extra_prefix" in src
+
+
+def test_add_profile_no_longer_writes_mcp_fields() -> None:
+    src = inspect.getsource(srv.api_add_profile)
+    assert "mcp_app_name" not in src
+    assert "chip_query" not in src
+
+
+def test_content_script_has_no_chip_injection() -> None:
+    src = _read(DOM_JS)
+    assert "injectMcpChipPrefix" not in src, "the @chip MCP injector came back"
+    assert "Local Shell Mcp" not in src
+    # The plain extra prefix must still be applied.
+    assert "extra_prefix" in src
+
+
+def test_cli_has_no_mcp_command() -> None:
+    src = _read(CLI_PY)
+    # The /mcp shortcut was removed; /raw (skip prefix) and /handoff remain.
+    assert '("/mcp"' not in src
+    assert '("/raw"' in src
+    assert '("/handoff"' in src
+
+
+def test_companion_ui_has_no_mcp_controls() -> None:
+    html = _read(INDEX_HTML)
+    for stale in ("cfgAppName", "cfgChipQuery", "cfgTriggerChip", "modeSegmented", "newProfileApp"):
+        assert stale not in html, f"MCP control {stale} is still in the companion UI"
+    # The retained prefix controls and the manual handoff button stay.
+    assert 'id="cfgExtraPrefix"' in html
+    assert 'id="btnHandoff"' in html
+
+
+def test_companion_js_has_no_mcp_plumbing() -> None:
+    js = _read(APP_JS)
+    assert "mcp_prefix" not in js
+    assert "chip_query" not in js
+    assert "extra_prefix" in js
+
+
+# ------------------------------------------------------------- auto-handoff removed
+
+
+def test_auto_handoff_removed_from_context_guard() -> None:
+    src = _read(SERVER_PY)
+    assert "auto_handoff" not in src, "automatic rollover was reintroduced"
+    assert "handoff_prompt" in src, "the manual handoff prompt must remain"
+
+
+def test_auto_handoff_gone_from_configs() -> None:
+    if not CONFIG_EXAMPLE.exists():
+        pytest.skip("config.example.json missing")
+    cfg = json.loads(_read(CONFIG_EXAMPLE))
+    cg = cfg.get("context_guard") or {}
+    assert "auto_handoff" not in cg
+
+
+def test_companion_ui_has_no_auto_handoff_toggle() -> None:
+    html = _read(INDEX_HTML)
+    assert "cfgAutoHandoff" not in html
+    # Manual handoff stays available.
+    assert "btnHandoff" in html
+
+
+def test_manual_handoff_endpoint_still_exists() -> None:
+    """The one-click rollover the user actually wants must keep working."""
+    paths = [getattr(r, "path", "") for r in srv.app.routes]
+    assert "/api/session/handoff" in paths

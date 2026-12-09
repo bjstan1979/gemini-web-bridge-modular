@@ -28,7 +28,7 @@ def _pin_default_active_profile(monkeypatch: pytest.MonkeyPatch) -> None:
     profiles = srv.state.config.setdefault("profiles", {})
     profiles.setdefault("items", {}).setdefault(
         "default",
-        {"label": "Main Account", "mcp_app_name": "Local Shell Mcp", "chip_query": "Local"},
+        {"label": "Main Account"},
     )
     profiles["active"] = "default"
 

@@ -19,8 +19,6 @@
       btnAdd: '+ 新增',
       phProfileId: '账号 ID（如 alt1, pro2）',
       phProfileLabel: '显示名称',
-      phMcpApp: 'MCP 应用名 (Local Shell Mcp)',
-      phChipQuery: '气泡词',
       btnCreate: '创建',
       lblModel: '模型',
       lblThink: '思考',
@@ -35,7 +33,6 @@
       secContext: '会话上下文护栏',
       turnsUnit: '轮',
       toolCards: '工具卡片',
-      chkAutoHandoff: '满阈值自动滚存',
       handoffQueued: '已暂存交接摘要（下轮自动注入）',
       btnHandoff: '一键滚存交接 (/handoff)',
       btnRollingOver: '正在滚存交接...',
@@ -53,18 +50,14 @@
       ledger5h: (t, tc, tok) => `近 5 小时本地：${t} 轮 · ${tc} 次工具 · ~${tok} tok`,
       ledgerToday: (t, tc, tok) => `今日累计本地：${t} 轮 · ${tc} 次工具 · ~${tok} tok`,
       byModelToday: '按模型分布（今日）：',
-      secMcp: 'MCP 自动前缀控制',
+      secPrefix: '附加指令前缀',
+      prefixHint: '可选。填写后会插到每轮提问的最前面。',
       hintAutoSave: '自动写入 config.json',
       hintSaving: '保存中...',
       hintSaved: '已保存',
       hintSaveErr: '保存失败',
-      modeAlways: '始终附加',
-      modeFirstTurn: '仅首轮',
-      modeManual: '手动 (/mcp)',
-      phAppName: '已绑定应用名（如 Local Shell Mcp）',
-      chkTriggerChip: '触发真实 @Chip 弹窗选择',
-      optExtraFirst: '附加提示: 仅首轮',
-      optExtraAlways: '附加提示: 始终',
+      optExtraFirst: '仅首轮',
+      optExtraAlways: '每轮都加',
       phExtraPrefix: '可选附加指令前缀...',
       secUpload: '文件拖拽 / 粘贴速传',
       dropTitle: '拖入图片或任意文件、点击选择，或直接按 Ctrl+V 粘贴截图',
@@ -128,8 +121,6 @@
       btnAdd: '+ Add',
       phProfileId: 'Profile ID (e.g. alt1, pro2)',
       phProfileLabel: 'Display label',
-      phMcpApp: 'MCP App Name (Local Shell Mcp)',
-      phChipQuery: 'Chip query',
       btnCreate: 'Create',
       lblModel: 'Model',
       lblThink: 'Think',
@@ -144,7 +135,6 @@
       secContext: 'Session Context Meter',
       turnsUnit: 'turns',
       toolCards: 'Tool cards',
-      chkAutoHandoff: 'Auto-handoff at limit',
       handoffQueued: 'Handoff brief queued for next turn',
       btnHandoff: 'Handoff Rollover (/handoff)',
       btnRollingOver: 'Rolling over...',
@@ -162,18 +152,14 @@
       ledger5h: (t, tc, tok) => `5h local: ${t} turns · ${tc} tools · ~${tok} tok`,
       ledgerToday: (t, tc, tok) => `Today local: ${t} turns · ${tc} tools · ~${tok} tok`,
       byModelToday: 'By model (today): ',
-      secMcp: 'MCP Prefix Controls',
+      secPrefix: 'Extra Prompt Prefix',
+      prefixHint: 'Optional. Prepended to each prompt when set.',
       hintAutoSave: 'Auto-saved to config.json',
       hintSaving: 'Saving...',
       hintSaved: 'Saved',
       hintSaveErr: 'Save error',
-      modeAlways: 'Always',
-      modeFirstTurn: 'First Turn',
-      modeManual: 'Manual',
-      phAppName: 'Connected App Name (e.g. Local Shell Mcp)',
-      chkTriggerChip: 'Trigger real @Chip popover',
-      optExtraFirst: 'Extra: First turn',
-      optExtraAlways: 'Extra: Always',
+      optExtraFirst: 'First turn only',
+      optExtraAlways: 'Every turn',
       phExtraPrefix: 'Optional extra instruction prefix...',
       secUpload: 'Quick File Upload / Paste',
       dropTitle: 'Drop image or any file here, click to pick, or press Ctrl+V',
@@ -395,22 +381,13 @@
     const parts = Object.entries(td.by_model || {}).map(([m, s]) => `${m}: ${s.turns}`);
     $('ledgerBreakdown').textContent = parts.length ? tr('byModelToday') + parts.join(' | ') : '';
 
-    // MCP Prefix controls
-    const mcp = (st.config && st.config.mcp_prefix) || {};
-    const mode = mcp.mode || 'always';
-    document.querySelectorAll('#modeSegmented .seg-btn').forEach((b) => {
-      b.classList.toggle('active', b.dataset.mode === mode);
-    });
-    if (document.activeElement !== $('cfgAppName')) $('cfgAppName').value = mcp.app_name || 'Local Shell Mcp';
-    if (document.activeElement !== $('cfgChipQuery')) $('cfgChipQuery').value = mcp.chip_query || 'Local';
-    $('cfgTriggerChip').checked = mcp.trigger_chip !== false;
-    $('cfgExtraScope').value = mcp.extra_prefix_scope || 'first_turn';
-    if (document.activeElement !== $('cfgExtraPrefix')) $('cfgExtraPrefix').value = mcp.extra_prefix || '';
+    // Extra prompt prefix (the MCP chip settings were removed)
+    const pref = (st.config && st.config.extra_prefix) || {};
+    $('cfgExtraScope').value = pref.scope || 'first_turn';
+    if (document.activeElement !== $('cfgExtraPrefix')) $('cfgExtraPrefix').value = pref.text || '';
 
     const mediaCfg = (st.config && st.config.media) || {};
     $('cfgAutoOpenMedia').checked = !!mediaCfg.auto_open_image;
-    const cgCfg = (st.config && st.config.context_guard) || {};
-    $('cfgAutoHandoff').checked = !!cgCfg.auto_handoff;
     $('mediaCount').textContent = st.media_count || 0;
   }
 
@@ -418,30 +395,18 @@
     clearTimeout(configDebounce);
     $('saveHint').textContent = tr('hintSaving');
     configDebounce = setTimeout(async () => {
-      const activeSeg = document.querySelector('#modeSegmented .seg-btn.active');
-      const mode = activeSeg ? activeSeg.dataset.mode : 'always';
-      const appName = $('cfgAppName').value.trim() || 'Local Shell Mcp';
-      const chipQuery = $('cfgChipQuery').value.trim() || 'Local';
       try {
         const updated = await api('/api/config', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             ui: { language: lang },
-            mcp_prefix: {
-              mode: mode,
-              app_name: appName,
-              chip_query: chipQuery,
-              trigger_chip: $('cfgTriggerChip').checked,
-              fallback_plain_prefix: '@' + appName + ' ',
-              extra_prefix: $('cfgExtraPrefix').value,
-              extra_prefix_scope: $('cfgExtraScope').value,
+            extra_prefix: {
+              text: $('cfgExtraPrefix').value,
+              scope: $('cfgExtraScope').value,
             },
             media: {
               auto_open_image: $('cfgAutoOpenMedia').checked,
-            },
-            context_guard: {
-              auto_handoff: $('cfgAutoHandoff').checked,
             },
           }),
         });
@@ -733,18 +698,10 @@
   });
 
   // Event bindings
-  document.querySelectorAll('#modeSegmented .seg-btn').forEach((btn) => {
-    btn.onclick = () => {
-      document.querySelectorAll('#modeSegmented .seg-btn').forEach((b) => b.classList.remove('active'));
-      btn.classList.add('active');
-      scheduleSaveConfig();
-    };
-  });
-
-  ['cfgAppName', 'cfgChipQuery', 'cfgExtraPrefix'].forEach((id) => {
+  ['cfgExtraPrefix'].forEach((id) => {
     $(id).addEventListener('input', scheduleSaveConfig);
   });
-  ['cfgTriggerChip', 'cfgExtraScope', 'cfgAutoOpenMedia', 'cfgAutoHandoff'].forEach((id) => {
+  ['cfgExtraScope', 'cfgAutoOpenMedia'].forEach((id) => {
     $(id).addEventListener('change', scheduleSaveConfig);
   });
 
@@ -760,8 +717,6 @@
         body: JSON.stringify({
           id: id,
           label: $('newProfileLabel').value.trim() || id,
-          mcp_app_name: $('newProfileApp').value.trim() || 'Local Shell Mcp',
-          chip_query: $('newProfileChip').value.trim() || 'Local',
         }),
       });
       renderState(st);

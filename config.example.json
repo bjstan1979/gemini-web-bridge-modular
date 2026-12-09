@@ -11,20 +11,9 @@
     "active": "default",
     "items": {
       "default": {
-        "label": "Main Account",
-        "mcp_app_name": "Local Shell Mcp",
-        "chip_query": "Local"
+        "label": "Main Account"
       }
     }
-  },
-  "mcp_prefix": {
-    "mode": "manual",
-    "app_name": "Local Shell Mcp",
-    "chip_query": "Local",
-    "trigger_chip": true,
-    "fallback_plain_prefix": "@Local Shell Mcp ",
-    "extra_prefix": "",
-    "extra_prefix_scope": "first_turn"
   },
   "media": {
     "auto_open_image": false,
@@ -40,7 +29,10 @@
     "hard_warn_turns": 60,
     "hard_warn_tokens": 250000,
     "est_tokens_per_tool_card": 2000,
-    "auto_handoff": true,
     "handoff_prompt": "Summarize our current session into a compact handoff brief (<1200 words) for a fresh chat: 1) Goal & constraints, 2) Completed actions & verified facts, 3) Pending items & open errors, 4) Immediate next step. Do not call any tools."
+  },
+  "extra_prefix": {
+    "text": "",
+    "scope": "first_turn"
   }
 }

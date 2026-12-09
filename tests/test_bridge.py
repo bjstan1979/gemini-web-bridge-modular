@@ -207,7 +207,7 @@ def test_bridge_api_and_mock_extension_e2e(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setattr(srv, "USAGE_LEDGER_PATH", tmp_path / "usage.jsonl")
     (tmp_path / "handoffs").mkdir()
     monkeypatch.setattr(srv.state, "media_store", srv.MediaStore(tmp_path / "media"))
-    monkeypatch.setitem(srv.state.config.setdefault("mcp_prefix", {}), "mode", "first_turn")
+    monkeypatch.setitem(srv.state.config.setdefault("extra_prefix", {}), "text", "BE-NICE")
     srv.state.session.reset()
     srv.state.session.pending_handoff_brief = ""
     srv.state.official_usage.clear()
@@ -333,8 +333,7 @@ def test_bridge_api_and_mock_extension_e2e(tmp_path: Path, monkeypatch: pytest.M
             assert "[Generated Image 1](file:///" in full_reply
             assert frames[-1]["usageMetadata"]["totalTokenCount"] > 0
             assert recorded_commands[-1]["prefixConfig"]["apply"] is True
-            assert recorded_commands[-1]["prefixConfig"]["app_name"] == "Local Shell Mcp"
-            assert recorded_commands[-1]["prefixConfig"]["chip_query"] == "Local"
+            assert recorded_commands[-1]["prefixConfig"]["extra_prefix"] == "BE-NICE"
 
             # B) /raw and /web bypass MCP prefix
             t = threading.Thread(target=mock_ext_responder, args=(2,))
