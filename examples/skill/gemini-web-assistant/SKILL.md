@@ -63,9 +63,11 @@ Or call the bundled Python CLI directly on any OS:
 "$GWB_ROOT/venv/bin/python" "$GWB_ROOT/bridge/cli.py" --session agent-a --progress --json
 ```
 
-### Concurrent Subagents (`--session`)
+### Concurrent Subagents (`--session`) & Async Dispatch
 - Named sessions (`--session <id>` or `GWB_SESSION=<id>`) lazily spin up isolated background Chrome windows (one active tab per window, immune to Chrome background-tab throttling; default `max_slots=3`, idle TTL 10 min) and **never hijack** the interactive `slot_0` session.
-- Pass distinct `--session` IDs (e.g. `agent-a`, `agent-b`) to run multiple Gemini Web subagents truly in parallel, and inspect each slot via `--session <id> --progress`.
+- Pass distinct `--session` IDs (e.g. `agent-a`, `agent-b`) to run multiple Gemini Web subagents truly in parallel.
+- **Dispatch asynchronously and wait for completion wakeup (do NOT poll)**: when your host agent supports background shell tasks with automatic completion notifications, launch each `--session` command in parallel in the background and let the harness wake you when it finishes — just like native subagents, without polling loops or extra wrapper tokens.
+- **Reserve `--session <id> --progress` for stalled/timeout diagnostics**: do not poll `--progress` during normal runs; only invoke it if a task takes unusually long (e.g. to see if Gemini Web is paused on `waiting_approval`).
 
 Read the `answer` field and relay it. `thoughts` is optional reasoning — summarize it only if useful. If `ok` is false, report the `error` and do not fabricate an answer.
 
