@@ -1403,6 +1403,29 @@ def _render_ansi_status_bar(st: Optional[Dict[str, Any]], *, busy: bool = True) 
     return f"{BG} " + sep.join(parts) + f"\033[0m{BG}\033[38;2;100;116;139m  (/help)\033[K{RESET}"
 
 
+def status_bar_draw_sequence(bar: str, term_size: Any) -> str:
+    """Return the escape sequence that paints `bar` on the last terminal row.
+
+    Kept as a pure function so the positioning logic is testable without a tty.
+
+    Two bugs are encoded here as negative requirements:
+      1. No `CSI r` (set scroll region). Windows Terminal does not honour
+         `CSI 1;{n}r` like xterm, which put the bar in the middle of the
+         transcript instead of on the bottom row.
+      2. No reliance on `CSI 7`/`CSI 8` (save/restore cursor). The spinner thread
+         writes between the save and the restore, so the restore landed on the
+         wrong row and shorter content left fragments of the previous line
+         (e.g. "N on - T sk" instead of "Neon - Task").
+    Absolute positioning plus an explicit erase-to-end-of-line is deterministic,
+    and the cursor is parked on the last content row afterwards so body output
+    does not clobber the bar.
+    """
+    rows = int(getattr(term_size, "lines", 0) or 0)
+    if rows < 6:
+        return ""
+    return f"\033[{rows};1H\033[2K{bar}\033[{rows - 1};1H"
+
+
 def stream_rich(
     console: Console,
     client: httpx.Client,
@@ -1431,19 +1454,33 @@ def stream_rich(
     started_at = time.monotonic()
     rolling_step = ""
 
-    def _pin_status_bar(busy: bool = True) -> None:
-        _, rows = shutil.get_terminal_size((100, 30))
-        if rows < 6:
-            return
-        st = (state_cache or {}).get("data")
-        bar = _render_ansi_status_bar(st, busy=busy)
-        # Save cursor -> set scroll region above last row -> draw pinned bar on last row -> restore cursor
-        sys.stdout.write(f"\0337\033[1;{rows - 1}r\033[{rows};1H{bar}\0338")
+    # The pinned bar lives on the last terminal row. It must NOT touch the scroll
+    # region (CSI r): Windows Terminal does not honour `CSI 1;{n}r` the way xterm
+    # does, so the bar used to land in the middle of the transcript. It also must
+    # not rely on DECSC/DECRC (CSI 7 / CSI 8) alone, because the spinner thread
+    # writes between the save and the restore and the restore then lands on the
+    # wrong row -- that is what left fragments like "N on - T sk" behind when the
+    # new line was shorter than the old one.
+    #
+    # Strategy: lock, jump to the last row, erase it, draw, then jump back to the
+    # row we came from. Every writer goes through the same lock so the two can
+    # never interleave.
+    def _draw_status_bar(bar: str) -> None:
+        sys.stdout.write(status_bar_draw_sequence(bar, shutil.get_terminal_size((100, 30))))
         sys.stdout.flush()
 
+    def _pin_status_bar(busy: bool = True) -> None:
+        st = (state_cache or {}).get("data")
+        with spinner_lock:
+            _draw_status_bar(_render_ansi_status_bar(st, busy=busy))
+
     def _unpin_status_bar() -> None:
-        sys.stdout.write("\0337\033[r\0338")
-        sys.stdout.flush()
+        _, rows = shutil.get_terminal_size((100, 30))
+        with spinner_lock:
+            sys.stdout.write("\033[r")
+            if rows >= 6:
+                sys.stdout.write(f"\033[{rows};1H\033[2K")
+            sys.stdout.flush()
 
     spinner_lines = 1
 
@@ -1479,8 +1516,11 @@ def stream_rich(
                         else:
                             sys.stdout.write(f"\r\033[2K{header}")
                     if idx % 10 == 0 and rows >= 6:
-                        bar = _render_ansi_status_bar((state_cache or {}).get("data"), busy=True)
-                        sys.stdout.write(f"\0337\033[{rows};1H{bar}\0338")
+                        _draw_status_bar(
+                            _render_ansi_status_bar((state_cache or {}).get("data"), busy=True)
+                        )
+                        # Body output resumes from the row above the bar.
+                        sys.stdout.write(f"\033[{rows - 1};1H")
                     sys.stdout.flush()
             idx += 1
             spinner_stop.wait(0.16)
