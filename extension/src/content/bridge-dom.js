@@ -2489,12 +2489,14 @@
       await new Promise(function (resolve, reject) {
         let finished = false;
         let pollTimer = 0;
+        let mutTimer = 0;
         let observer = null;
 
         function finish(err, finalText) {
           if (finished) return;
           finished = true;
           if (pollTimer) clearInterval(pollTimer);
+          if (mutTimer) { clearTimeout(mutTimer); mutTimer = 0; }
           if (observer) observer.disconnect();
           if (err) reject(err);
           else resolve(finalText);
@@ -2711,12 +2713,6 @@
           }
         }
 
-        let mutTimer = 0;
-        const origFinish = finish;
-        finish = function (err, finalMd) {
-          if (mutTimer) { clearTimeout(mutTimer); mutTimer = 0; }
-          return origFinish(err, finalMd);
-        };
         observer = new MutationObserver(function () {
           if (mutTimer) return;
           mutTimer = setTimeout(function () {

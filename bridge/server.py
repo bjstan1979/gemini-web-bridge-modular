@@ -390,12 +390,12 @@ class BridgeState:
         profile_id: Optional[str] = None,
     ) -> Optional[ExtensionConnection]:
         deadline = time.monotonic() + max(0.0, timeout_s)
+        target_profile = profile_id or self.active_profile_id()
         while True:
-            ext = self.get_active_extension()
-            if ext is not None and (not profile_id or ext.profile_id == profile_id):
-                return ext
-            if ext is not None and not any(c.profile_id == profile_id for c in self.extensions.values()):
-                return ext
+            matching = [c for c in self.extensions.values() if c.profile_id == target_profile]
+            if matching:
+                matching.sort(key=lambda c: (c.editor_ready, bool(c.url), c.last_seen), reverse=True)
+                return matching[0]
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
@@ -804,6 +804,34 @@ async def _save_extension_files(files_payload: List[Dict[str, Any]]) -> List[Dic
     return saved
 
 
+def _progress_matches_turn(
+    prog: Dict[str, Any],
+    *,
+    turn_id: str,
+    prompt_text: str,
+    out_text_acc: str,
+) -> bool:
+    """Return True only when a post-reconnect progress snapshot clearly belongs to `turn_id`."""
+    if not isinstance(prog, dict) or prog.get("phase") != "completed":
+        return False
+    if prog.get("isGenerating"):
+        return False
+    local_active = prog.get("localActiveTurn")
+    if isinstance(local_active, dict) and local_active.get("turnId") == turn_id:
+        return False
+    ans_preview = str(prog.get("answerPreview") or "").strip()
+    if not ans_preview:
+        return False
+    acc = (out_text_acc or "").strip()
+    if acc:
+        return ans_preview.startswith(acc[: min(len(acc), 80)])
+    norm_prog_prompt = " ".join(str(prog.get("lastUserPrompt") or "").split())
+    norm_submitted = " ".join((prompt_text or "").split())
+    if not norm_prog_prompt or not norm_submitted:
+        return False
+    return norm_prog_prompt == norm_submitted or norm_submitted in norm_prog_prompt or norm_prog_prompt in norm_submitted
+
+
 async def execute_web_turn(
     ext: ExtensionConnection,
     prompt_text: str,
@@ -917,13 +945,20 @@ async def execute_web_turn(
                 rebound_probe_at = 0.0
             except asyncio.TimeoutError:
                 if ext.client_id not in state.extensions:
-                    rebound = None
-                    for cand_ext in state.extensions.values():
-                        if cand_ext.profile_id == expected_profile:
-                            rebound = cand_ext
-                            break
-                    if rebound is None:
-                        rebound = state.get_active_extension()
+                    matching = [
+                        cand_ext
+                        for cand_ext in state.extensions.values()
+                        if cand_ext.profile_id == expected_profile
+                    ]
+                    rebound = (
+                        sorted(
+                            matching,
+                            key=lambda c: (c.editor_ready, bool(c.url), c.last_seen),
+                            reverse=True,
+                        )[0]
+                        if matching
+                        else None
+                    )
                     if rebound is not None:
                         logger.info(
                             "Rebound active turn %s from %s to reconnected extension %s",
@@ -959,7 +994,12 @@ async def execute_web_turn(
                             timeout_s=10.0,
                         )
                         prog = (prog_resp.get("progress") if isinstance(prog_resp, dict) else None) or {}
-                        if isinstance(prog, dict) and prog.get("phase") == "completed" and prog.get("answerPreview"):
+                        if _progress_matches_turn(
+                            prog,
+                            turn_id=turn_id,
+                            prompt_text=prompt_text,
+                            out_text_acc=out_text_acc,
+                        ):
                             logger.info("Recovered completed turn %s via progress probe after WS reconnect", turn_id)
                             await q.put(
                                 {

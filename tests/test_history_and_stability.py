@@ -239,3 +239,105 @@ def test_sdk_ask_stream_separates_thought_from_text() -> None:
     assert events[0]["text"] == ""
     assert events[1]["text"] == "Final answer"
     assert events[1]["thought"] == ""
+
+
+def test_wait_for_extension_respects_profile_isolation() -> None:
+    """wait_for_extension must never fall back to a different profile's extension."""
+    other_ext = srv.ExtensionConnection(
+        ws=object(),
+        client_id="ext_personal",
+        profile_id="personal",
+        url="https://gemini.google.com/app",
+    )
+    srv.state.extensions.clear()
+    srv.state.extensions[other_ext.client_id] = other_ext
+
+    res = asyncio.run(srv.state.wait_for_extension(timeout_s=0.1, profile_id="work"))
+    assert res is None
+
+    res_same = asyncio.run(srv.state.wait_for_extension(timeout_s=0.1, profile_id="personal"))
+    assert res_same is other_ext
+
+
+def test_progress_matches_turn_rejects_stale_previous_turn() -> None:
+    stale_prog = {
+        "phase": "completed",
+        "isGenerating": False,
+        "lastUserPrompt": "Old question from turn 4",
+        "answerPreview": "Old answer from turn 4",
+    }
+    assert srv._progress_matches_turn(
+        stale_prog,
+        turn_id="turn_5",
+        prompt_text="New question for turn 5",
+        out_text_acc="",
+    ) is False
+
+    matched_by_prompt = {
+        "phase": "completed",
+        "isGenerating": False,
+        "lastUserPrompt": "New question for turn 5",
+        "answerPreview": "Fresh answer for turn 5",
+    }
+    assert srv._progress_matches_turn(
+        matched_by_prompt,
+        turn_id="turn_5",
+        prompt_text="New question for turn 5",
+        out_text_acc="",
+    ) is True
+
+    matched_by_prefix = {
+        "phase": "completed",
+        "isGenerating": False,
+        "lastUserPrompt": "",
+        "answerPreview": "Partial streamed answer plus remaining tail",
+    }
+    assert srv._progress_matches_turn(
+        matched_by_prefix,
+        turn_id="turn_5",
+        prompt_text="New question for turn 5",
+        out_text_acc="Partial streamed answer",
+    ) is True
+
+
+def test_cli_stream_rich_does_not_repost_after_http_200_read_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        bridge_cli,
+        "_fetch_progress_report",
+        lambda *_a, **_kw: (False, {}),
+    )
+
+    class MidStreamFailResp:
+        status_code = 200
+
+        def iter_bytes(self, chunk_size: int = 128):
+            raise httpx.ReadError("connection reset after HTTP 200")
+            yield b""  # pragma: no cover
+
+        def read(self) -> bytes:
+            return b""
+
+    class OnceClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        @contextmanager
+        def stream(self, method: str, url: str, **kwargs: Any):
+            self.calls += 1
+            yield MidStreamFailResp()
+
+    client = OnceClient()
+    console = Console(record=True)
+    rc = bridge_cli.stream_rich(
+        console,
+        client,  # type: ignore[arg-type]
+        "http://127.0.0.1:18765",
+        "tok",
+        "hi",
+        trace_mode="hidden",
+    )
+    assert rc == 1
+    assert client.calls == 1, "must not re-POST prompt after server already accepted with HTTP 200"

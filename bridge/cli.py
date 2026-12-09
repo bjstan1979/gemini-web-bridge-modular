@@ -619,8 +619,10 @@ def stream_plain(
     retry_delays = (0.6, 1.5)
     try:
         for attempt in range(len(retry_delays) + 1):
+            headers_received = False
             try:
                 with client.stream("POST", url, headers=headers, json=payload, timeout=None) as resp:
+                    headers_received = True
                     if resp.status_code != 200:
                         err_txt = resp.read().decode("utf-8", errors="replace")
                         if json_output:
@@ -649,7 +651,8 @@ def stream_plain(
                                         sys.stdout.flush()
                 break
             except transient_errors:
-                if not answer_chunks and not thought_chunks and attempt < len(retry_delays):
+                # Only retry before the server accepts the request; retrying after HTTP 200 could duplicate a turn.
+                if not headers_received and not answer_chunks and not thought_chunks and attempt < len(retry_delays):
                     time.sleep(retry_delays[attempt])
                     continue
                 raise
@@ -1780,8 +1783,10 @@ def stream_rich(
         )
         retry_delays = (0.6, 1.5)
         for attempt in range(len(retry_delays) + 1):
+            headers_received = False
             try:
                 with client.stream("POST", url, headers=headers, json=payload, timeout=None) as resp:
+                    headers_received = True
                     if resp.status_code != 200:
                         clear_spinner()
                         err_body = resp.read().decode("utf-8", errors="replace")
@@ -1802,24 +1807,36 @@ def stream_rich(
                         _process_sse_line(buf)
                 break
             except transient_errors:
-                if not has_output and attempt < len(retry_delays):
+                # Only retry POST before the server accepts the stream; never duplicate an in-flight turn.
+                if not headers_received and not has_output and attempt < len(retry_delays):
                     time.sleep(retry_delays[attempt])
                     continue
-                if has_output:
+                if has_output or headers_received:
                     # Attempt lightweight recovery of the completed answer via /api/progress
                     recovered = ""
                     try:
                         ok_p, prog_data = _fetch_progress_report(client, base_url, "", full=True)
                         if ok_p and isinstance(prog_data, dict) and prog_data.get("phase") == "completed":
-                            ans_full = str((prog_data.get("content") or {}).get("answer_preview") or "")
+                            content = prog_data.get("content") or {}
+                            ans_full = str(content.get("answer_preview") or "")
                             emitted = "".join(answer_chunks)
-                            if ans_full and len(ans_full) > len(emitted) and ans_full.startswith(emitted):
+                            if emitted and ans_full and len(ans_full) > len(emitted) and ans_full.startswith(emitted):
                                 recovered = ans_full[len(emitted):]
+                            elif not emitted and ans_full:
+                                norm_p = " ".join(str(content.get("last_user_prompt") or "").split())
+                                norm_req = " ".join((prompt or "").split())
+                                if norm_p and norm_req and (norm_p == norm_req or norm_req in norm_p or norm_p in norm_req):
+                                    recovered = ans_full
                     except Exception:
                         recovered = ""
                     if recovered:
                         if not has_answer:
                             clear_spinner()
+                            if not hide_thoughts:
+                                cinfo = _get_console_cursor_info()
+                                if last_trace_store is not None and cinfo is not None:
+                                    last_trace_store["thought_y"] = cinfo[0]
+                                renderer.finalize_collapsed_thought_summary()
                             has_answer = True
                         answer_chunks.append(recovered)
                         renderer.emit_answer(recovered)
