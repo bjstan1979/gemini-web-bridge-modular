@@ -1436,6 +1436,7 @@
 
   async function inspectConversationProgress(msg) {
     const target = String((msg && msg.target) || '').trim();
+    const explicitTabId = Number(msg && msg.tabId) || 0;
     const exact = !!(msg && msg.exact);
     const full = exact || !!(msg && msg.full);
     const openIfClosed = !(msg && msg.openIfClosed === false);
@@ -1447,6 +1448,39 @@
       return /^https:\/\/([^/]+\.)?gemini\.google\.com(?:\/u\/\d+)?\/app(?:[/?#]|$)/i.test(t.url || '');
     });
     const primaryTab = await findGeminiTab(false);
+
+    if (!target && explicitTabId > 0) {
+      let slotTab = (allTabs || []).find(function (t) { return t && t.id === explicitTabId; }) || null;
+      if (!slotTab) {
+        try {
+          const fetched = await chrome.tabs.get(explicitTabId);
+          if (fetched && fetched.id) slotTab = fetched;
+        } catch (e) { /* tab closed */ }
+      }
+      if (!slotTab || !slotTab.id) {
+        return {
+          ok: false,
+          phase: 'no_tab',
+          source: 'slot_tab',
+          tabId: explicitTabId,
+          error: 'Slot tab ' + explicitTabId + ' is no longer open.'
+        };
+      }
+      const prog = await ensureContentScriptAndSend(slotTab, {
+        type: 'BRIDGE_CONVERSATION_PROGRESS',
+        payload: { full: full, exact: exact }
+      });
+      return {
+        ok: !!(prog && prog.ok),
+        phase: (prog && prog.phase) || 'unknown',
+        source: (primaryTab && slotTab.id === primaryTab.id) ? 'active_tab' : 'slot_tab',
+        tabId: slotTab.id,
+        tabActive: !!slotTab.active,
+        matchedConversation: null,
+        progress: prog || {},
+        error: (prog && prog.error) || ''
+      };
+    }
 
     if (!target) {
       if (!primaryTab || !primaryTab.id) {

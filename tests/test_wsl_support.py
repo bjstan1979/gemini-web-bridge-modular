@@ -831,3 +831,41 @@ def test_native_win_helper_smoke_focus_rpc() -> None:
         assert isinstance(fg.get("hwnd"), int)
     finally:
         worker.shutdown()
+
+
+def test_wsl_launcher_includes_disable_native_win_occlusion_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """cmd_start_engine must pass --disable-features=CalculateNativeWinOcclusion to Chrome."""
+    import bridge.wsl_launcher as wsl_launcher
+
+    fake_root = tmp_path / "occ_test"
+    fake_root.mkdir(parents=True, exist_ok=True)
+    (fake_root / "config.json").write_text(json.dumps({"host": "127.0.0.1", "port": 19891}), encoding="utf-8")
+
+    captured_args: List[str] = []
+    monkeypatch.setattr(wsl_launcher, "_ensure_bootstrap_js", lambda *_a, **_kw: None)
+    monkeypatch.setattr(wsl_launcher, "ensure_bridge_running", lambda *_a, **_kw: {"ok": True})
+    monkeypatch.setattr(wsl_proc, "sync_wsl_extension_mirror", lambda _r: r"C:\ext")
+    monkeypatch.setattr(wsl_proc, "find_windows_browser_exe", lambda *_a, **_kw: ("/mnt/c/chrome.exe", r"C:\chrome.exe"))
+    monkeypatch.setattr(wsl_proc, "resolve_wsl_windows_profile_dir", lambda *_a, **_kw: r"C:\prof\default")
+    monkeypatch.setattr(wsl_launcher, "_win_op", lambda *_a, **_kw: {"ok": True, "pids": []})
+    monkeypatch.setattr(
+        wsl_launcher,
+        "_launch_windows_browser",
+        lambda _h, _p, _exe, _prof, args, **_kw: captured_args.extend(args) or True,
+    )
+
+    rc = wsl_launcher.cmd_start_engine(fake_root, off_screen=True, quiet=True)
+    assert rc == 0
+    assert "--disable-features=CalculateNativeWinOcclusion" in captured_args
+    assert "--disable-background-timer-throttling" in captured_args
+
+
+def test_ask_gemini_web_sh_supports_session_flag() -> None:
+    """scripts/wsl/ask-gemini-web.sh must have valid bash syntax and parse --session."""
+    script = Path(__file__).resolve().parents[1] / "scripts" / "wsl" / "ask-gemini-web.sh"
+    res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    content = script.read_text(encoding="utf-8")
+    assert "--session)" in content
+    assert "--session=*)" in content
+    assert 'cmd+=(--session "$session_id")' in content

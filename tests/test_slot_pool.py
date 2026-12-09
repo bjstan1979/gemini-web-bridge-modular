@@ -351,3 +351,124 @@ def test_ws_extension_resolves_slot_window_ready_and_closed_messages() -> None:
 
     assert "ENSURE_SLOT_WINDOW" in received_types
     assert "CLOSE_SLOT_WINDOW" in received_types
+
+
+def test_reconcile_final_text_tail_avoids_duplicating_markdown_reflow() -> None:
+    """Bold/formatting reflow near the start of finalText must NOT re-emit the whole body."""
+    from bridge import server as srv
+
+    streamed = (
+        "1. 窗口遮挡与后台渲染节流**：即使每槽位独占独立窗口，在宿主机锁屏时仍可能触发遮挡检测。\n"
+        "2. **Profile 并发锁冲突**：建议引入限流退避。\n"
+        "[Subagent-A 完成]"
+    )
+    final_same = (
+        "1. **窗口遮挡与后台渲染节流**：即使每槽位独占独立窗口，在宿主机锁屏时仍可能触发遮挡检测。\n"
+        "2. **Profile 并发锁冲突**：建议引入限流退避。\n"
+        "[Subagent-A 完成]"
+    )
+    assert srv._reconcile_final_text_tail(streamed, final_same) == ""
+
+    # When genuine trailing text IS added after an earlier markdown reflow, emit ONLY the new tail.
+    final_with_tail = final_same + "\n附注：已核验。"
+    assert srv._reconcile_final_text_tail(streamed, final_with_tail) == "\n附注：已核验。"
+
+    # Basic cases: empty streamed, exact prefix extension, identical text
+    assert srv._reconcile_final_text_tail("", "hello") == "hello"
+    assert srv._reconcile_final_text_tail("hello", "hello world") == " world"
+    assert srv._reconcile_final_text_tail("hello", "hello") == ""
+
+    # Early divergence where ending changed slightly must never duplicate the whole body
+    long_streamed = "Alpha " + ("x" * 120) + " end-v1"
+    long_final = "**Alpha** " + ("x" * 120) + " end-v2!"
+    tail = srv._reconcile_final_text_tail(long_streamed, long_final)
+    assert len(tail) < 30
+
+
+def test_api_progress_routes_by_session_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    """GET /api/progress with X-Bridge-Session routes to the bound slot tab and never leaks slot_0."""
+    from fastapi.testclient import TestClient
+    from bridge import server as srv
+
+    token = "test-progress-session-token"
+    monkeypatch.setattr(srv.state, "token", token)
+    monkeypatch.setattr(srv.state, "extensions", {})
+    monkeypatch.setattr(
+        srv.state,
+        "slot_pool",
+        SlotPool(
+            primary_lock=srv.state.turn_lock,
+            primary_session=srv.state.session,
+            session_factory=srv.SessionMetrics,
+            max_slots=3,
+        ),
+    )
+
+    dummy_ext = srv.ExtensionConnection(
+        client_id="ext_prog",
+        ws=None,  # type: ignore[arg-type]
+        profile_id=srv.state.active_profile_id(),
+        editor_ready=True,
+        url="https://gemini.google.com/app",
+    )
+    srv.state.extensions["ext_prog"] = dummy_ext
+
+    # Bind agent-a to slot_1 with open tab_id=201
+    res = srv.state.slot_pool.reserve("agent-a")
+    assert res.slot is not None
+    res.slot.tab_id = 201
+    res.slot.window_id = 51
+
+    sent_payloads: List[Dict[str, Any]] = []
+
+    async def fake_send_ext_request(_ext, payload, timeout_s=30.0):
+        sent_payloads.append(dict(payload))
+        return {
+            "type": "CONVERSATION_PROGRESS",
+            "ok": True,
+            "phase": "generating",
+            "source": "slot_tab",
+            "tabId": payload.get("tabId"),
+            "tabActive": True,
+            "progress": {
+                "ok": True,
+                "phase": "generating",
+                "isGenerating": True,
+                "conversationId": "conv_agent_a",
+                "title": "Agent A Task",
+                "url": "https://gemini.google.com/app/conv_agent_a",
+                "answerChars": 42,
+                "answerPreview": "Working on A...",
+            },
+        }
+
+    monkeypatch.setattr(srv.state, "send_ext_request", fake_send_ext_request)
+
+    with TestClient(srv.app) as client:
+        # 1) Bound session routes directly to tabId=201 / slot_1
+        r1 = client.get(
+            "/api/progress",
+            headers={"x-goog-api-key": token, "X-Bridge-Session": "agent-a"},
+        )
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["ok"] is True
+        assert d1["session_key"] == "agent-a"
+        assert d1["slot_id"] == "slot_1"
+        assert d1["tab_id"] == 201
+        assert d1["phase"] == "generating"
+        assert len(sent_payloads) == 1
+        assert sent_payloads[0].get("tabId") == 201
+        assert sent_payloads[0].get("slotId") == "slot_1"
+
+        # 2) Unbound session returns idle without querying slot_0
+        r2 = client.get(
+            "/api/progress",
+            headers={"x-goog-api-key": token, "X-Bridge-Session": "agent-never-started"},
+        )
+        assert r2.status_code == 200
+        d2 = r2.json()
+        assert d2["ok"] is True
+        assert d2["source"] == "unbound_session"
+        assert d2["phase"] == "idle"
+        assert len(sent_payloads) == 1  # did NOT call extension for slot_0!

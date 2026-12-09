@@ -650,20 +650,121 @@ def format_usage_markdown(official_override: Optional[Dict[str, Any]] = None) ->
     return "\n".join(lines)
 
 
+def _reconcile_final_text_tail(streamed_text: str, final_text: str) -> str:
+    """Return only genuinely unstreamed trailing text from `final_text`.
+
+    During live DOM streaming, Gemini Web often reflows earlier inline markdown
+    (e.g. retroactively wrapping `"1. 标题"` into `"1. **标题**"`). The content
+    script's `computeMarkdownDelta` intentionally skips already-emitted text when
+    that happens, leaving `final_text` slightly longer than `streamed_text` while
+    differing near the start. Naive prefix-index slicing would re-emit almost the
+    entire response and duplicate the answer.
+    """
+    if not final_text or final_text == streamed_text:
+        return ""
+    if not streamed_text:
+        return final_text
+    if final_text.startswith(streamed_text):
+        return final_text[len(streamed_text):]
+
+    def _slice_final_by_plain_suffix(text: str, plain_suffix_len: int) -> str:
+        if plain_suffix_len <= 0:
+            return ""
+        need = plain_suffix_len
+        cut = len(text)
+        while cut > 0 and need > 0:
+            cut -= 1
+            if text[cut] != "*":
+                need -= 1
+        return text[cut:]
+
+    plain_streamed = streamed_text.replace("**", "")
+    plain_final = final_text.replace("**", "")
+    if not plain_final or plain_final == plain_streamed or plain_streamed.endswith(plain_final):
+        return ""
+    if plain_final.startswith(plain_streamed):
+        return _slice_final_by_plain_suffix(final_text, len(plain_final) - len(plain_streamed))
+
+    # Anchor near the end of already-streamed plain text to find only truly new suffix text.
+    search_from = max(0, len(plain_streamed) - 96)
+    for anchor_len in (24, 16, 8):
+        if len(plain_streamed) < anchor_len:
+            continue
+        anchor = plain_streamed[-anchor_len:]
+        tail_idx = plain_final.find(anchor, search_from)
+        if tail_idx != -1:
+            plain_after = plain_final[tail_idx + len(anchor):]
+            if not plain_after:
+                return ""
+            return _slice_final_by_plain_suffix(final_text, len(plain_after))
+
+    # Whitespace & inline emphasis normalization fallback (e.g. single-* or spacing reflow).
+    norm_streamed = re.sub(r"\s+", " ", re.sub(r"[*_`]+", "", streamed_text)).strip()
+    norm_final = re.sub(r"\s+", " ", re.sub(r"[*_`]+", "", final_text)).strip()
+    if not norm_final or norm_final == norm_streamed or norm_streamed.endswith(norm_final):
+        return ""
+    if len(norm_streamed) >= 12 and norm_final.endswith(norm_streamed[-12:]):
+        return ""
+
+    # Last-resort prefix fallback ONLY when the divergence is strictly near the trailing edge
+    # (never re-emit the whole body when a reflow occurred earlier in the message).
+    if len(final_text) > len(streamed_text):
+        p = 0
+        max_p = min(len(streamed_text), len(final_text))
+        while p < max_p and streamed_text[p] == final_text[p]:
+            p += 1
+        if p >= max(0, len(streamed_text) - 24):
+            missing_tail = final_text[p:]
+            if missing_tail and not streamed_text.endswith(missing_tail):
+                return missing_tail
+    return ""
+
+
 async def query_conversation_progress(
     target: str = "",
     *,
     full: bool = False,
     open_if_closed: bool = True,
+    session_key: str = "",
 ) -> Dict[str, Any]:
     """Inspect real-time Gemini Web conversation progress without acquiring turn_lock."""
-    bridge_busy = state.turn_lock.locked()
-    bridge_turn = state.active_turn_snapshot()
-    last_turn = dict(state.last_turn_summary) if state.last_turn_summary else None
-    sess_snap = state.snapshot().get("session") or {}
+    state.slot_pool.sync_primary_refs(state.turn_lock, state.session)
+    norm_session = normalize_session_key(session_key)
+    target_slot = state.slot_pool.find_by_session_key(norm_session) if norm_session else state.slot_pool.primary
+
+    if target_slot is not None:
+        slot_snap = target_slot.snapshot()
+        bridge_busy = bool(target_slot.busy)
+        bridge_turn = slot_snap.get("active_turn") or (
+            state.active_turn_snapshot() if target_slot.is_primary else None
+        )
+        sess_snap = {
+            "turn_count": int(getattr(target_slot.session, "turn_count", 0) or 0),
+            "tool_card_count": int(getattr(target_slot.session, "tool_card_count", 0) or 0),
+            "est_input_tokens": int(getattr(target_slot.session, "est_input_tokens", 0) or 0),
+            "est_output_tokens": int(getattr(target_slot.session, "est_output_tokens", 0) or 0),
+            "has_pending_handoff": bool(getattr(target_slot.session, "pending_handoff_brief", "")),
+            "last_handoff_path": str(getattr(target_slot.session, "last_handoff_path", "") or ""),
+            "busy": bridge_busy,
+        }
+    else:
+        bridge_busy = False
+        bridge_turn = None
+        sess_snap = {
+            "turn_count": 0,
+            "tool_card_count": 0,
+            "est_input_tokens": 0,
+            "est_output_tokens": 0,
+            "has_pending_handoff": False,
+            "last_handoff_path": "",
+            "busy": False,
+        }
+    last_turn = dict(state.last_turn_summary) if (not norm_session and state.last_turn_summary) else None
     ext = state.get_active_extension()
 
     def _finalize(payload: Dict[str, Any]) -> Dict[str, Any]:
+        payload.setdefault("session_key", norm_session or "default")
+        payload.setdefault("slot_id", target_slot.slot_id if target_slot is not None else "")
         payload["markdown"] = format_progress_markdown(payload)
         return payload
 
@@ -694,15 +795,79 @@ async def query_conversation_progress(
             }
         )
 
+    # For a named session with no explicit target: never leak slot_0's active tab.
+    if norm_session and not target.strip():
+        if target_slot is None:
+            return _finalize(
+                {
+                    "ok": True,
+                    "connected": True,
+                    "phase": "idle",
+                    "bridge_busy": False,
+                    "is_generating": False,
+                    "source": "unbound_session",
+                    "tab_id": None,
+                    "tab_active": False,
+                    "matched_conversation": None,
+                    "conversation": {
+                        "id": "",
+                        "title": "",
+                        "url": "",
+                        "active_model": ext.active_model or "",
+                        "thinking_level": ext.thinking_level or "",
+                        "chat_mode": ext.chat_mode or "",
+                    },
+                    "dom": {},
+                    "content": {},
+                    "bridge_turn": None,
+                    "last_turn_summary": None,
+                    "session": sess_snap,
+                    "error": "",
+                }
+            )
+        if not target_slot.is_primary and not target_slot.tab_id:
+            return _finalize(
+                {
+                    "ok": True,
+                    "connected": True,
+                    "phase": str(bridge_turn.get("stage") or "sending") if (bridge_busy and bridge_turn) else "idle",
+                    "bridge_busy": bridge_busy,
+                    "is_generating": bool(bridge_busy),
+                    "source": "slot_lazy",
+                    "tab_id": None,
+                    "tab_active": False,
+                    "matched_conversation": None,
+                    "conversation": {
+                        "id": target_slot.conversation_id or "",
+                        "title": target_slot.conversation_title or "",
+                        "url": target_slot.url or "",
+                        "active_model": ext.active_model or "",
+                        "thinking_level": ext.thinking_level or "",
+                        "chat_mode": ext.chat_mode or "",
+                    },
+                    "dom": {},
+                    "content": {},
+                    "bridge_turn": bridge_turn,
+                    "last_turn_summary": None,
+                    "session": sess_snap,
+                    "error": "",
+                }
+            )
+
+    inspect_req: Dict[str, Any] = {
+        "type": "INSPECT_CONVERSATION_PROGRESS",
+        "target": target.strip(),
+        "full": bool(full),
+        "openIfClosed": bool(open_if_closed),
+    }
+    if not target.strip() and target_slot is not None and target_slot.tab_id:
+        inspect_req["tabId"] = int(target_slot.tab_id)
+        inspect_req["slotId"] = target_slot.slot_id
+
     try:
         resp = await state.send_ext_request(
             ext,
-            {
-                "type": "INSPECT_CONVERSATION_PROGRESS",
-                "target": target.strip(),
-                "full": bool(full),
-                "openIfClosed": bool(open_if_closed),
-            },
+            inspect_req,
             timeout_s=30.0,
         )
     except Exception as exc:
@@ -1115,9 +1280,18 @@ async def execute_web_turn(
                 if rebound_probe_at and time.monotonic() >= rebound_probe_at:
                     rebound_probe_at = 0.0
                     try:
+                        probe_req: Dict[str, Any] = {
+                            "type": "INSPECT_CONVERSATION_PROGRESS",
+                            "target": "",
+                            "full": True,
+                            "exact": True,
+                        }
+                        if active_slot.tab_id:
+                            probe_req["tabId"] = int(active_slot.tab_id)
+                            probe_req["slotId"] = active_slot.slot_id
                         prog_resp = await state.send_ext_request(
                             ext,
-                            {"type": "INSPECT_CONVERSATION_PROGRESS", "target": "", "full": True, "exact": True},
+                            probe_req,
                             timeout_s=10.0,
                         )
                         prog = (prog_resp.get("progress") if isinstance(prog_resp, dict) else None) or {}
@@ -1243,25 +1417,12 @@ async def execute_web_turn(
                         is_new_chat=ev.get("isNewChat") if "isNewChat" in ev else None,
                     )
 
-                # Emit any trailing text present in final_text that was not streamed yet
+                # Emit only genuinely unstreamed trailing text present in final_text
                 if final_text:
-                    if not out_text_acc:
-                        out_text_acc = final_text
-                        yield {"kind": "delta", "text": final_text}
-                    elif final_text.startswith(out_text_acc) and len(final_text) > len(out_text_acc):
-                        missing_tail = final_text[len(out_text_acc):]
-                        out_text_acc = final_text
+                    missing_tail = _reconcile_final_text_tail(out_text_acc, final_text)
+                    out_text_acc = final_text
+                    if missing_tail:
                         yield {"kind": "delta", "text": missing_tail}
-                    elif final_text != out_text_acc and len(final_text) > len(out_text_acc):
-                        # Reconcile any formatting reflow where final_text grew past out_text_acc
-                        p = 0
-                        max_p = min(len(out_text_acc), len(final_text))
-                        while p < max_p and out_text_acc[p] == final_text[p]:
-                            p += 1
-                        missing_tail = final_text[p:]
-                        if missing_tail and not out_text_acc.endswith(missing_tail):
-                            out_text_acc = final_text
-                            yield {"kind": "delta", "text": missing_tail}
 
                 # Append saved generated image & file links
                 if saved_media_recs:
@@ -1452,7 +1613,11 @@ async def stream_turn_chunks(
     # 1.5) /progress (aliases /live, /peek) — real-time Gemini Web conversation status without blocking turn_lock
     if directive.command == "progress":
         target_chat, full_flag = _parse_progress_args(directive.arg)
-        report = await query_conversation_progress(target=target_chat, full=full_flag)
+        report = await query_conversation_progress(
+            target=target_chat,
+            full=full_flag,
+            session_key=session_key or "",
+        )
         md = str(report.get("markdown") or format_progress_markdown(report))
         yield build_gemini_chunk(
             md,
@@ -3506,8 +3671,20 @@ async def api_list_media() -> JSONResponse:
 
 @app.get("/api/progress")
 @app.get("/api/live")
-async def api_conversation_progress(target: str = "", full: bool = False, open_if_closed: bool = True) -> JSONResponse:
-    report = await query_conversation_progress(target=target, full=full, open_if_closed=open_if_closed)
+async def api_conversation_progress(
+    request: Request,
+    target: str = "",
+    full: bool = False,
+    open_if_closed: bool = True,
+    session: str = "",
+) -> JSONResponse:
+    req_session = (session or request.headers.get("x-bridge-session") or "").strip()
+    report = await query_conversation_progress(
+        target=target,
+        full=full,
+        open_if_closed=open_if_closed,
+        session_key=req_session,
+    )
     return JSONResponse(report)
 
 

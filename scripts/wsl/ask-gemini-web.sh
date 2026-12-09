@@ -5,7 +5,9 @@
 #   git diff | ask-gemini-web.sh "Review this diff"
 #   ask-gemini-web.sh --raw "question"        # pass /raw prefix (skip MCP connectors)
 #   ask-gemini-web.sh --web "search query"    # pass /web prefix (native Google Search)
+#   ask-gemini-web.sh --session agent-a "question"  # run in an isolated concurrent Chrome window slot
 #   ask-gemini-web.sh --progress [target] [--full]  # inspect live conversation progress (active tab or target)
+#   ask-gemini-web.sh --session agent-a --progress  # inspect live progress for a named concurrent session
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -36,6 +38,7 @@ BASE="http://${HOST}:${PORT}"
 mode="ask"
 prefix=""
 full_flag=""
+session_id=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --raw)
@@ -44,6 +47,18 @@ while [[ $# -gt 0 ]]; do
       ;;
     --web)
       prefix="/web"
+      shift
+      ;;
+    --session)
+      if [[ $# -lt 2 ]]; then
+        echo "ERROR: --session requires a session name." >&2
+        exit 2
+      fi
+      session_id="$2"
+      shift 2
+      ;;
+    --session=*)
+      session_id="${1#--session=}"
       shift
       ;;
     --progress|--live)
@@ -72,15 +87,36 @@ fi
 
 if [[ "$mode" == "progress" ]]; then
   target_parts=()
-  for arg in "$@"; do
-    if [[ "$arg" == "--full" ]]; then
-      full_flag="--full"
-    else
-      target_parts+=("$arg")
-    fi
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --full)
+        full_flag="--full"
+        shift
+        ;;
+      --session)
+        if [[ $# -lt 2 ]]; then
+          echo "ERROR: --session requires a session name." >&2
+          exit 2
+        fi
+        session_id="$2"
+        shift 2
+        ;;
+      --session=*)
+        session_id="${1#--session=}"
+        shift
+        ;;
+      *)
+        target_parts+=("$1")
+        shift
+        ;;
+    esac
   done
   target="${target_parts[*]:-}"
-  cmd=("$PY" "$ROOT/bridge/cli.py" --progress)
+  cmd=("$PY" "$ROOT/bridge/cli.py")
+  if [[ -n "$session_id" ]]; then
+    cmd+=(--session "$session_id")
+  fi
+  cmd+=(--progress)
   if [[ -n "$target" ]]; then
     cmd+=("$target")
   fi
@@ -93,7 +129,7 @@ if [[ "$mode" == "progress" ]]; then
 fi
 
 if [[ $# -lt 1 ]]; then
-  echo "Usage: $0 [--raw|--web] <question> | [--progress [target] [--full]]" >&2
+  echo "Usage: $0 [--session <id>] [--raw|--web] <question> | [--session <id>] --progress [target] [--full]" >&2
   exit 2
 fi
 
@@ -103,4 +139,9 @@ if [[ -n "$prefix" ]]; then
   question="${prefix} ${question}"
 fi
 
-"$PY" "$ROOT/bridge/cli.py" -p "$question" --json
+cmd=("$PY" "$ROOT/bridge/cli.py")
+if [[ -n "$session_id" ]]; then
+  cmd+=(--session "$session_id")
+fi
+cmd+=(-p "$question" --json)
+"${cmd[@]}"

@@ -607,6 +607,15 @@ async function testBridgeWsIndependentSlotWindowIsolation() {
             promptRoutedTabs.push({ tabId, turnId: msg.payload.turnId });
             return cb({ ok: true });
           }
+          if (msg.type === 'BRIDGE_CONVERSATION_PROGRESS') {
+            return cb({
+              ok: true,
+              phase: tabId === 201 ? 'generating' : 'empty',
+              isGenerating: tabId === 201,
+              conversationId: tabId === 201 ? 'sec_conv' : 'primary_conv',
+              url: (tabsMap.get(tabId) || {}).url || '',
+            });
+          }
           return cb({ ok: true });
         },
       },
@@ -668,6 +677,26 @@ async function testBridgeWsIndependentSlotWindowIsolation() {
       () => {}
     );
     assert.equal(sentMsgs.filter((m) => m.type === 'HELLO').length, helloCountBefore, 'secondary TAB_READY must not emit primary HELLO');
+
+    // 3b) INSPECT_CONVERSATION_PROGRESS with explicit tabId=201 inspects slot_1 tab, not primary tab 10
+    wsSock.onmessage({
+      data: JSON.stringify({
+        type: 'INSPECT_CONVERSATION_PROGRESS',
+        target: '',
+        tabId: 201,
+        slotId: 'slot_1',
+        requestId: 'req_prog_slot1',
+      }),
+    });
+    const d1c = Date.now() + 2000;
+    while (Date.now() < d1c && !sentMsgs.some((m) => m.requestId === 'req_prog_slot1')) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const progResp = sentMsgs.find((m) => m.requestId === 'req_prog_slot1');
+    assert.ok(progResp && progResp.ok === true);
+    assert.equal(progResp.source, 'slot_tab');
+    assert.equal(progResp.tabId, 201);
+    assert.equal(progResp.phase, 'generating');
 
     // 4) CLOSE_SLOT_WINDOW removes the dedicated Chrome window cleanly
     wsSock.onmessage({ data: JSON.stringify({ type: 'CLOSE_SLOT_WINDOW', slotId: 'slot_1', requestId: 'req_close_1' }) });

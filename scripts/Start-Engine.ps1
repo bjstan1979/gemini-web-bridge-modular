@@ -176,6 +176,7 @@ $browserArgs = @(
     "--disable-background-timer-throttling",
     "--disable-backgrounding-occluded-windows",
     "--disable-renderer-backgrounding",
+    "--disable-features=CalculateNativeWinOcclusion",
     "--window-size=1280,900"
 )
 if ($OffScreen) {
