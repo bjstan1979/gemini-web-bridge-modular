@@ -1,0 +1,3 @@
+# Ensure POSIX / macOS shell launchers always keep LF line endings across OSes
+*.sh text eol=lf
+*.command text eol=lf

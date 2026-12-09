@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="580" viewBox="0 0 920 580">
+  <defs>
+    <style>
+      .mono { font-family: 'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace; }
+      .sans { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; }
+    </style>
+  </defs>
+  <!-- Terminal window frame -->
+  <rect x="0" y="0" width="920" height="580" rx="12" fill="#0b0f17" stroke="#1e293b" stroke-width="1.5"/>
+  <!-- Title bar -->
+  <rect x="0" y="0" width="920" height="36" rx="12" fill="#131926"/>
+  <rect x="0" y="24" width="920" height="12" fill="#131926"/>
+  <circle cx="22" cy="18" r="5.5" fill="#ef4444"/>
+  <circle cx="42" cy="18" r="5.5" fill="#f59e0b"/>
+  <circle cx="62" cy="18" r="5.5" fill="#22c55e"/>
+  <text x="460" y="22" text-anchor="middle" fill="#94a3b8" font-size="12.5" class="sans">Gemini Web Bridge CLI — Standalone TUI</text>
+
+  <!-- 16x12 Pixel Hammer & Sickle Emblem (scaled 7px/pixel at x=28, y=54) -->
+  <g transform="translate(28, 54)">
+    <!-- Row 0: .....SSSSSS..... -->
+    <rect x="35" y="0" width="42" height="7" fill="#facc15"/>
+    <!-- Row 1: ...SSS....SSS... -->
+    <rect x="21" y="7" width="21" height="7" fill="#facc15"/>
+    <rect x="70" y="7" width="21" height="7" fill="#facc15"/>
+    <!-- Row 2: ....HHH.....SS.. -->
+    <rect x="28" y="14" width="21" height="7" fill="#ef4444"/>
+    <rect x="84" y="14" width="14" height="7" fill="#facc15"/>
+    <!-- Row 3: ...HHHHH....SS.. -->
+    <rect x="21" y="21" width="35" height="7" fill="#ef4444"/>
+    <rect x="84" y="21" width="14" height="7" fill="#facc15"/>
+    <!-- Row 4: ..HHHH......SS.. -->
+    <rect x="14" y="28" width="28" height="7" fill="#ef4444"/>
+    <rect x="84" y="28" width="14" height="7" fill="#facc15"/>
+    <!-- Row 5: ...HH.hh....SS.. -->
+    <rect x="21" y="35" width="14" height="7" fill="#ef4444"/>
+    <rect x="42" y="35" width="14" height="7" fill="#fb923c"/>
+    <rect x="84" y="35" width="14" height="7" fill="#facc15"/>
+    <!-- Row 6: .......hh..SS... -->
+    <rect x="49" y="42" width="14" height="7" fill="#fb923c"/>
+    <rect x="77" y="42" width="14" height="7" fill="#facc15"/>
+    <!-- Row 7: ....SS..XXSS.... -->
+    <rect x="28" y="49" width="14" height="7" fill="#facc15"/>
+    <rect x="56" y="49" width="14" height="7" fill="#fde047"/>
+    <rect x="70" y="49" width="14" height="7" fill="#facc15"/>
+    <!-- Row 8: ...SSSSSXXh..... -->
+    <rect x="21" y="56" width="35" height="7" fill="#facc15"/>
+    <rect x="56" y="56" width="14" height="7" fill="#fde047"/>
+    <rect x="70" y="56" width="7" height="7" fill="#fb923c"/>
+    <!-- Row 9: ..SS..SS..hh.... -->
+    <rect x="14" y="63" width="14" height="7" fill="#facc15"/>
+    <rect x="42" y="63" width="14" height="7" fill="#facc15"/>
+    <rect x="70" y="63" width="14" height="7" fill="#fb923c"/>
+    <!-- Row 10: .SS........hh... -->
+    <rect x="7" y="70" width="14" height="7" fill="#facc15"/>
+    <rect x="77" y="70" width="14" height="7" fill="#fb923c"/>
+    <!-- Row 11: ............h... -->
+    <rect x="84" y="77" width="7" height="7" fill="#fb923c"/>
+  </g>
+
+  <!-- Banner metadata -->
+  <text x="164" y="68" font-size="14" font-weight="700" fill="#60a5fa" class="mono">Gemini Web Bridge CLI <tspan fill="#94a3b8" font-weight="400">v1.0.0</tspan></text>
+  <text x="164" y="88" font-size="13" fill="#94a3b8" class="mono">Standalone Open-Source TUI  ·  profile: default</text>
+  <text x="164" y="108" font-size="13" fill="#cbd5e1" class="mono">Neon  ·  Task  ·  http://127.0.0.1:18765</text>
+  <text x="164" y="128" font-size="12.5" fill="#64748b" class="mono">C:\Projects\my-workspace</text>
+  <text x="164" y="146" font-size="12" fill="#64748b" class="mono">Type / menu  ·  Ctrl+T 查看轨迹  ·  F2 隐藏/切换  ·  Enter 发送</text>
+
+  <!-- Divider -->
+  <line x1="20" y1="166" x2="900" y2="166" stroke="#334155" stroke-width="1"/>
+
+  <!-- User prompt -->
+  <text x="24" y="190" font-size="14" fill="#60a5fa" font-weight="700" class="mono">❯ <tspan fill="#f1f5f9" font-weight="400">Write a compact Python async health check using httpx</tspan></text>
+
+  <!-- Collapsed Thinking summary line -->
+  <text x="24" y="222" font-size="13" fill="#60a5fa" class="mono">✦ <tspan fill="#64748b" font-style="italic">Thought for 3s · 4 steps (Ctrl+T 查看轨迹 · F2 隐藏/切换)</tspan></text>
+
+  <!-- Answer prose -->
+  <text x="24" y="252" font-size="13.5" fill="#e2e8f0" class="mono">Here is a concise async health probe using <tspan fill="#7dd3fc" font-weight="600">httpx.AsyncClient</tspan>:</text>
+
+  <!-- One-Dark Code Block -->
+  <rect x="24" y="268" width="868" height="154" rx="6" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+  <text x="36" y="288" font-size="12.5" fill="#475569" class="mono">╭─ <tspan fill="#7dd3fc">python</tspan> ──────────────────────────────────────────────────────────</text>
+  <text x="36" y="310" font-size="13" class="mono"><tspan fill="#475569">│  </tspan><tspan fill="#c678dd">import</tspan><tspan fill="#abb2bf"> asyncio, httpx</tspan></text>
+  <text x="36" y="330" font-size="13" class="mono"><tspan fill="#475569">│  </tspan><tspan fill="#c678dd">async def</tspan><tspan fill="#61afef"> check_health</tspan><tspan fill="#abb2bf">(url: </tspan><tspan fill="#e5c07b">str</tspan><tspan fill="#abb2bf">) -&gt; </tspan><tspan fill="#e5c07b">bool</tspan><tspan fill="#abb2bf">:</tspan></text>
+  <text x="36" y="350" font-size="13" class="mono"><tspan fill="#475569">│      </tspan><tspan fill="#c678dd">async with</tspan><tspan fill="#abb2bf"> httpx.AsyncClient(timeout=</tspan><tspan fill="#d19a66">3.0</tspan><tspan fill="#abb2bf">) </tspan><tspan fill="#c678dd">as</tspan><tspan fill="#abb2bf"> client:</tspan></text>
+  <text x="36" y="370" font-size="13" class="mono"><tspan fill="#475569">│          </tspan><tspan fill="#abb2bf">resp = </tspan><tspan fill="#c678dd">await</tspan><tspan fill="#abb2bf"> client.get(url)</tspan></text>
+  <text x="36" y="390" font-size="13" class="mono"><tspan fill="#475569">│          </tspan><tspan fill="#c678dd">return</tspan><tspan fill="#abb2bf"> resp.status_code == </tspan><tspan fill="#d19a66">200</tspan></text>
+  <text x="36" y="410" font-size="12.5" fill="#475569" class="mono">╰────────────────────────────────────────────────────────────────────</text>
+
+  <!-- Bullet notes -->
+  <text x="24" y="446" font-size="13" class="mono"><tspan fill="#60a5fa">• </tspan><tspan fill="#f8fafc" font-weight="700">Non-blocking</tspan><tspan fill="#e2e8f0">: uses an async context manager to reuse connections cleanly.</tspan></text>
+  <text x="24" y="468" font-size="13" class="mono"><tspan fill="#60a5fa">• </tspan><tspan fill="#f8fafc" font-weight="700">Bounded timeout</tspan><tspan fill="#e2e8f0">: fails fast after </tspan><tspan fill="#7dd3fc">3.0s</tspan><tspan fill="#e2e8f0"> instead of hanging indefinitely.</tspan></text>
+
+  <!-- Next prompt divider & input -->
+  <line x1="20" y1="494" x2="900" y2="494" stroke="#334155" stroke-width="1"/>
+  <text x="24" y="518" font-size="14" fill="#60a5fa" font-weight="700" class="mono">❯ <tspan fill="#94a3b8">/</tspan><tspan fill="#60a5fa">▎</tspan></text>
+
+  <!-- Sticky Dark-Navy Bottom Status Bar -->
+  <rect x="0" y="544" width="920" height="36" rx="0" fill="#0b1120"/>
+  <rect x="0" y="568" width="920" height="12" rx="12" fill="#0b1120"/>
+  <line x1="0" y1="544" x2="920" y2="544" stroke="#1e293b" stroke-width="1"/>
+  <text x="16" y="566" font-size="12.5" class="mono">
+    <tspan fill="#22c55e" font-weight="700">● 网页桥</tspan>
+    <tspan fill="#475569"> │ </tspan>
+    <tspan fill="#22c55e">网页余 <tspan font-weight="700">85%</tspan></tspan>
+    <tspan fill="#64748b"> · </tspan>
+    <tspan fill="#22c55e">周余 96%</tspan>
+    <tspan fill="#475569"> │ </tspan>
+    <tspan fill="#60a5fa">上下文 3轮/2%</tspan>
+    <tspan fill="#475569"> │ </tspan>
+    <tspan fill="#c084fc" font-weight="700">Neon</tspan>
+    <tspan fill="#64748b"> · </tspan>
+    <tspan fill="#e2e8f0">Task</tspan>
+    <tspan fill="#64748b">  (/help)</tspan>
+  </text>
+</svg>

@@ -1,0 +1,3196 @@
+"""Local FastAPI bridge server: Gemini v1beta API <-> Chrome Extension WS <-> Companion GUI."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import os
+import re
+import secrets
+import shlex
+import subprocess
+import sys
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
+
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from bridge.gemini_sse import (
+    DEFAULT_MODELS,
+    MAX_ATTACH_BYTES,
+    build_gemini_chunk,
+    estimate_tokens,
+    extract_latest_user_turn,
+    format_sse_frame,
+    parse_slash_directive,
+)
+from bridge.core.auth import (
+    COMPANION_COOKIE_NAME,
+    derive_companion_session_token,
+    enforce_api_write_guard,
+    verify_bridge_auth,
+)
+from bridge.core.formatting import (
+    _close_unbalanced_fences,
+    _format_bytes,
+    _parse_download_selector,
+    _parse_progress_args,
+    format_progress_markdown,
+)
+from bridge.core.models import (
+    _CONV_ID_RE,
+    _GENERIC_CONV_TITLE_RE,
+    ExtensionConnection,
+    SessionMetrics,
+    _extract_conv_id,
+    _reset_extension_to_new_chat,
+    _update_extension_conversation_meta,
+)
+from bridge.media_store import MediaStore
+from bridge.routes.media_stream import build_media_stream_router
+from bridge.features.updater import (
+    APP_VERSION as BRIDGE_VERSION,
+    MIN_EXTENSION_VERSION,
+    check_for_updates,
+    is_extension_outdated,
+    read_cached_update_status,
+)
+from bridge.protocols.openai_chat import (
+    build_openai_chat_completion,
+    build_openai_models_response,
+    build_openai_stream_chunk,
+    format_openai_sse_done,
+    format_openai_sse_frame,
+    openai_chat_to_gemini_body,
+)
+
+PROJECT_ROOT = Path(os.environ.get("GEMINI_BRIDGE_ROOT", Path(__file__).resolve().parent.parent)).resolve()
+CONFIG_PATH = PROJECT_ROOT / "config.json"
+SECRETS_PATH = PROJECT_ROOT / "secrets.json"
+MEDIA_DIR = PROJECT_ROOT / "media"
+HANDOFFS_DIR = PROJECT_ROOT / "handoffs"
+LOGS_DIR = PROJECT_ROOT / "logs"
+PROFILES_DIR = PROJECT_ROOT / "profiles"
+USAGE_LEDGER_PATH = LOGS_DIR / "usage.jsonl"
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+LOGS_DIR.mkdir(parents=True, exist_ok=True)
+HANDOFFS_DIR.mkdir(parents=True, exist_ok=True)
+MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("gemini_bridge")
+
+
+def load_or_create_token() -> str:
+    if SECRETS_PATH.exists():
+        try:
+            data = json.loads(SECRETS_PATH.read_text(encoding="utf-8"))
+            tok = data.get("bridge_token")
+            if isinstance(tok, str) and tok.strip():
+                return tok.strip()
+        except Exception:
+            pass
+    tok = "gwb_" + secrets.token_urlsafe(32)
+    SECRETS_PATH.write_text(json.dumps({"bridge_token": tok}, indent=2) + "\n", encoding="utf-8")
+    try:
+        os.chmod(SECRETS_PATH, 0o600)
+    except OSError:
+        pass
+    return tok
+
+
+def load_config() -> Dict[str, Any]:
+    if CONFIG_PATH.exists():
+        try:
+            return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("Failed to parse config.json, using defaults: %s", exc)
+    return {
+        "host": "127.0.0.1",
+        "port": 18765,
+        "profiles": {
+            "root_dir": str(PROFILES_DIR),
+            "active": "default",
+            "items": {
+                "default": {
+                    "label": "Main Account",
+                    "mcp_app_name": "Local Shell Mcp",
+                    "chip_query": "Local",
+                }
+            },
+        },
+        "mcp_prefix": {
+            "mode": "manual",
+            "app_name": "Local Shell Mcp",
+            "chip_query": "Local",
+            "trigger_chip": True,
+            "fallback_plain_prefix": "@Local Shell Mcp ",
+            "extra_prefix": "",
+            "extra_prefix_scope": "first_turn",
+        },
+        "media": {"auto_open_image": False, "min_capture_px": 128},
+        "stream": {"settle_ms": 1000, "turn_timeout_s": 600},
+        "context_guard": {
+            "soft_warn_turns": 30,
+            "soft_warn_tokens": 120000,
+            "hard_warn_turns": 60,
+            "hard_warn_tokens": 250000,
+            "est_tokens_per_tool_card": 2000,
+            "auto_handoff": False,
+            "handoff_prompt": (
+                "Summarize our current session into a compact handoff brief (<1200 words) for a fresh chat: "
+                "1) Goal & constraints, 2) Completed actions & verified facts (exact paths/hosts/ports), "
+                "3) Pending items & open errors, 4) Immediate next step. Do not call any tools."
+            ),
+        },
+    }
+
+
+def save_config(cfg: Dict[str, Any]) -> None:
+    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+class BridgeState:
+    def __init__(self) -> None:
+        self.token: str = load_or_create_token()
+        self.config: Dict[str, Any] = load_config()
+        media_host = str(self.config.get("host") or "127.0.0.1")
+        media_port = int(self.config.get("port") or 18765)
+        self.media_store = MediaStore(MEDIA_DIR, base_http_url=f"http://{media_host}:{media_port}")
+        self.turn_lock = asyncio.Lock()
+        self.download_lock = asyncio.Lock()
+        self.extensions: Dict[str, ExtensionConnection] = {}
+        self.companions: List[WebSocket] = []
+        self.session = SessionMetrics()
+        self.active_turn_queues: Dict[str, asyncio.Queue[Dict[str, Any]]] = {}
+        self.pending_requests: Dict[str, asyncio.Future[Dict[str, Any]]] = {}
+        self.official_usage: Dict[str, Dict[str, Any]] = {}  # profile_id -> usage dict
+        self.quota_notices: Dict[str, Dict[str, Any]] = {}  # profile_id -> notice dict
+        self.active_turn: Optional[Dict[str, Any]] = None
+        self.last_turn_summary: Optional[Dict[str, Any]] = None
+        self.started_at: float = time.time()
+
+    def active_turn_snapshot(self) -> Optional[Dict[str, Any]]:
+        cur = self.active_turn
+        if not cur:
+            return None
+        snap = dict(cur)
+        snap["elapsed_s"] = round(max(0.0, time.time() - float(cur.get("started_at") or time.time())), 1)
+        return snap
+
+    def active_profile_id(self) -> str:
+        return str((self.config.get("profiles") or {}).get("active") or "default")
+
+    def get_active_extension(self) -> Optional[ExtensionConnection]:
+        if not self.extensions:
+            return None
+        target_profile = self.active_profile_id()
+        # Never fall back to another account's extension when the selected profile is offline.
+        matching = [c for c in self.extensions.values() if c.profile_id == target_profile]
+        if not matching:
+            return None
+        matching.sort(key=lambda c: (c.editor_ready, bool(c.url), c.last_seen), reverse=True)
+        return matching[0]
+
+    def resolve_prefix_settings(self) -> Dict[str, Any]:
+        mcp = dict(self.config.get("mcp_prefix") or {})
+        profiles_cfg = self.config.get("profiles") or {}
+        items = profiles_cfg.get("items") or {}
+        active_id = self.active_profile_id()
+        prof = items.get(active_id) or {}
+        if prof.get("mcp_app_name"):
+            mcp["app_name"] = prof["mcp_app_name"]
+            mcp["fallback_plain_prefix"] = f"@{prof['mcp_app_name']} "
+        if prof.get("chip_query"):
+            mcp["chip_query"] = prof["chip_query"]
+        return mcp
+
+    def record_usage_event(
+        self,
+        profile_id: str,
+        model_label: str,
+        tool_cards: int,
+        est_in: int,
+        est_out: int,
+    ) -> None:
+        entry = {
+            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "profile_id": profile_id or "default",
+            "model_label": model_label or "Unknown",
+            "turns": 1,
+            "tool_cards": int(tool_cards),
+            "est_in_tokens": int(est_in),
+            "est_out_tokens": int(est_out),
+        }
+        try:
+            with USAGE_LEDGER_PATH.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except Exception as exc:
+            logger.warning("Failed to append usage.jsonl: %s", exc)
+
+    def summarize_usage(self, profile_id: Optional[str] = None) -> Dict[str, Any]:
+        pid = profile_id or self.active_profile_id()
+        now_utc = datetime.now(timezone.utc)
+        cutoff_5h = now_utc - timedelta(hours=5)
+        today_local = datetime.now().date()
+
+        rolling_5h = {"turns": 0, "tool_cards": 0, "est_tokens": 0, "by_model": {}}
+        today = {"turns": 0, "tool_cards": 0, "est_tokens": 0, "by_model": {}}
+
+        if USAGE_LEDGER_PATH.exists():
+            try:
+                for line in USAGE_LEDGER_PATH.read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    ev = json.loads(line)
+                    if ev.get("profile_id") != pid:
+                        continue
+                    ts_str = ev.get("ts")
+                    if not ts_str:
+                        continue
+                    dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    model = ev.get("model_label") or "Unknown"
+                    turns = int(ev.get("turns") or 1)
+                    tools = int(ev.get("tool_cards") or 0)
+                    toks = int(ev.get("est_in_tokens") or 0) + int(ev.get("est_out_tokens") or 0)
+
+                    if dt >= cutoff_5h:
+                        rolling_5h["turns"] += turns
+                        rolling_5h["tool_cards"] += tools
+                        rolling_5h["est_tokens"] += toks
+                        bm = rolling_5h["by_model"].setdefault(model, {"turns": 0, "tool_cards": 0, "est_tokens": 0})
+                        bm["turns"] += turns
+                        bm["tool_cards"] += tools
+                        bm["est_tokens"] += toks
+
+                    if dt.astimezone().date() == today_local:
+                        today["turns"] += turns
+                        today["tool_cards"] += tools
+                        today["est_tokens"] += toks
+                        bm2 = today["by_model"].setdefault(model, {"turns": 0, "tool_cards": 0, "est_tokens": 0})
+                        bm2["turns"] += turns
+                        bm2["tool_cards"] += tools
+                        bm2["est_tokens"] += toks
+            except Exception as exc:
+                logger.warning("Usage ledger read error: %s", exc)
+
+        return {
+            "profile_id": pid,
+            "official": self.official_usage.get(pid),
+            "quota_notice": self.quota_notices.get(pid),
+            "rolling_5h": rolling_5h,
+            "today": today,
+        }
+
+    def snapshot(self) -> Dict[str, Any]:
+        ext = self.get_active_extension()
+        cg = self.config.get("context_guard") or {}
+        t_per_card = int(cg.get("est_tokens_per_tool_card") or 2000)
+        est_total = self.session.total_est_tokens(t_per_card)
+        soft_tok = int(cg.get("soft_warn_tokens") or 120000)
+        hard_tok = int(cg.get("hard_warn_tokens") or 250000)
+        soft_turns = int(cg.get("soft_warn_turns") or 30)
+        hard_turns = int(cg.get("hard_warn_turns") or 60)
+
+        level = "ok"
+        if self.session.turn_count >= hard_turns or est_total >= hard_tok:
+            level = "hard"
+        elif self.session.turn_count >= soft_turns or est_total >= soft_tok:
+            level = "soft"
+
+        cached_update = read_cached_update_status(
+            PROJECT_ROOT,
+            current_version=BRIDGE_VERSION,
+            config=self.config,
+        )
+        ext_outdated = bool(ext and is_extension_outdated(ext.version, MIN_EXTENSION_VERSION))
+
+        return {
+            "ok": True,
+            "bridge_version": BRIDGE_VERSION,
+            "min_extension_version": MIN_EXTENSION_VERSION,
+            "extension_outdated": ext_outdated,
+            "update": cached_update.to_dict() if cached_update else None,
+            "uptime_s": int(time.time() - self.started_at),
+            "active_profile": self.active_profile_id(),
+            "extension_connected": ext is not None,
+            "connected_extensions": [
+                {
+                    "client_id": c.client_id,
+                    "profile_id": c.profile_id,
+                    "url": c.url,
+                    "active_model": c.active_model,
+                    "conversation_id": getattr(c, "conversation_id", ""),
+                    "conversation_title": getattr(c, "conversation_title", ""),
+                    "is_new_chat": getattr(c, "is_new_chat", True),
+                    "editor_ready": c.editor_ready,
+                }
+                for c in self.extensions.values()
+            ],
+            "extension": (
+                {
+                    "client_id": ext.client_id,
+                    "profile_id": ext.profile_id,
+                    "version": ext.version,
+                    "tab_id": ext.tab_id,
+                    "url": ext.url,
+                    "active_model": ext.active_model,
+                    "thinking_level": ext.thinking_level,
+                    "available_models": ext.available_models,
+                    "available_thinking_levels": ext.available_thinking_levels,
+                    "chat_mode": ext.chat_mode,
+                    "conversation_id": getattr(ext, "conversation_id", ""),
+                    "conversation_title": getattr(ext, "conversation_title", ""),
+                    "is_new_chat": getattr(ext, "is_new_chat", True),
+                    "aa_stats": ext.aa_stats,
+                    "editor_ready": ext.editor_ready,
+                }
+                if ext
+                else None
+            ),
+            "config": self.config,
+            "session": {
+                "turn_count": self.session.turn_count,
+                "tool_card_count": self.session.tool_card_count,
+                "est_input_tokens": self.session.est_input_tokens,
+                "est_output_tokens": self.session.est_output_tokens,
+                "est_total_tokens": est_total,
+                "guard_level": level,
+                "soft_warn_turns": soft_turns,
+                "soft_warn_tokens": soft_tok,
+                "hard_warn_turns": hard_turns,
+                "hard_warn_tokens": hard_tok,
+                "has_pending_handoff": bool(self.session.pending_handoff_brief),
+                "last_handoff_path": self.session.last_handoff_path,
+                "busy": self.turn_lock.locked(),
+            },
+            "active_turn": self.active_turn_snapshot(),
+            "last_turn_summary": dict(self.last_turn_summary) if self.last_turn_summary else None,
+            "usage": self.summarize_usage(),
+            "media_count": len(self.media_store.list_media()),
+        }
+
+    async def broadcast_companion(self, payload: Dict[str, Any]) -> None:
+        if not self.companions:
+            return
+        dead: List[WebSocket] = []
+        raw = json.dumps(payload, ensure_ascii=False)
+        for ws in list(self.companions):
+            try:
+                await ws.send_text(raw)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            if ws in self.companions:
+                self.companions.remove(ws)
+
+    async def send_ext_request(
+        self,
+        ext: ExtensionConnection,
+        message: Dict[str, Any],
+        timeout_s: float = 25.0,
+    ) -> Dict[str, Any]:
+        req_id = "req_" + uuid.uuid4().hex[:10]
+        message["requestId"] = req_id
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
+        self.pending_requests[req_id] = fut
+        try:
+            logger.info("WS -> ext (%s): type=%s req=%s", ext.client_id, message.get("type"), req_id)
+            await ext.ws.send_text(json.dumps(message, ensure_ascii=False))
+            return await asyncio.wait_for(fut, timeout=timeout_s)
+        finally:
+            self.pending_requests.pop(req_id, None)
+
+
+state = BridgeState()
+app = FastAPI(title="Gemini Web Local Bridge", version="1.0.0")
+
+
+# CORS alone does not stop a cross-origin web page from POSTing to localhost.
+# Restrict browser-originated control requests to this bridge's own Companion UI.
+def _companion_origins() -> List[str]:
+    port = int(state.config.get("port") or 18765)
+    return [f"http://127.0.0.1:{port}", f"http://localhost:{port}"]
+
+
+def _trusted_companion_origin(origin: str) -> bool:
+    return origin in _companion_origins()
+
+
+@app.middleware("http")
+async def restrict_browser_control_origins(request: Request, call_next):
+    origin = request.headers.get("origin")
+    if request.url.path.startswith("/api/") and origin and not _trusted_companion_origin(origin):
+        return JSONResponse({"detail": "Untrusted browser origin."}, status_code=403)
+    return await call_next(request)
+
+
+@app.on_event("startup")
+async def _start_periodic_usage_sync() -> None:
+    async def _loop() -> None:
+        while True:
+            interval = int((state.config.get("usage") or {}).get("auto_sync_interval_s") or 300)
+            await asyncio.sleep(max(60, interval))
+            ext = state.get_active_extension()
+            if not ext or state.turn_lock.locked():
+                continue
+            try:
+                logger.info("Periodic auto-sync of official Usage limits...")
+                await state.send_ext_request(ext, {"type": "FETCH_OFFICIAL_USAGE"}, timeout_s=35.0)
+            except Exception as exc:
+                logger.debug("Periodic auto usage sync skipped: %s", exc)
+
+    asyncio.create_task(_loop())
+    from bridge import wsl_proc
+    if wsl_proc.is_wsl():
+        wsl_proc.get_win_worker().warm_up_async()
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_companion_origins(),
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+if STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+app.include_router(build_media_stream_router(lambda: state))
+
+
+@app.middleware("http")
+async def _unified_api_write_guard(request: Request, call_next: Any) -> Any:
+    if request.url.path.startswith("/api/") and request.method.upper() not in {"GET", "HEAD", "OPTIONS"}:
+        try:
+            enforce_api_write_guard(request, state.token, state.config)
+        except HTTPException as exc:
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+    return await call_next(request)
+
+
+def verify_api_auth(request: Request) -> None:
+    verify_bridge_auth(request, state.token)
+
+
+def format_status_markdown() -> str:
+    snap = state.snapshot()
+    ext = snap["extension"]
+    sess = snap["session"]
+    mcp = state.resolve_prefix_settings()
+    usage = snap["usage"]
+    official = usage.get("official") or {}
+    r5 = usage["rolling_5h"]
+    td = usage["today"]
+    notice = usage.get("quota_notice")
+
+    lines = [
+        "### Gemini Web Bridge Status",
+        f"- **Bridge**: healthy (`127.0.0.1:{state.config.get('port', 18765)}`, uptime {snap['uptime_s']}s)",
+        f"- **Extension WS**: {'connected' if snap['extension_connected'] else 'DISCONNECTED'}",
+        f"- **Active Profile**: `{snap['active_profile']}`",
+        f"- **Active Gemini Web Model**: `{(ext or {}).get('active_model') or 'Unknown'}` | **Thinking Level**: `{(ext or {}).get('thinking_level') or 'Default'}` | **Mode**: `{(ext or {}).get('chat_mode') or 'Chat'}`",
+        f"- **Active Tab**: `{(ext or {}).get('url') or 'None'}`",
+        f"- **MCP Prefix**: mode=`{mcp.get('mode', 'always')}`, app=`{mcp.get('app_name', 'Local Shell Mcp')}`, trigger_chip=`{mcp.get('trigger_chip', True)}`",
+        f"- **Session Context**: {sess['turn_count']} turns, {sess['tool_card_count']} tool cards, ~{sess['est_total_tokens']:,} est tokens (`{sess['guard_level']}`)",
+        f"- **Local Ledger**: 5h={r5['turns']} turns / ~{r5['est_tokens']:,} tok | Today={td['turns']} turns / ~{td['est_tokens']:,} tok",
+    ]
+    if official.get("currentPct") is not None or official.get("weeklyPct") is not None:
+        lines.append(
+            f"- **Official Usage Limits**: Current={official.get('currentPct', '?')}% ({official.get('currentReset') or 'n/a'}) | "
+            f"Weekly={official.get('weeklyPct', '?')}% ({official.get('weeklyReset') or 'n/a'})"
+        )
+    if notice:
+        lines.append(f"- **Quota Notice**: {notice.get('message')}")
+    aa = (ext or {}).get("aa_stats") or {}
+    lines.append(
+        f"- **Always Allow Clicks**: today={aa.get('todayClicks', 0)}, total={aa.get('totalClicks', 0)} | **Saved Media**: {snap['media_count']}"
+    )
+    return "\n".join(lines)
+
+
+def format_usage_markdown(official_override: Optional[Dict[str, Any]] = None) -> str:
+    usage = state.summarize_usage()
+    off = official_override or usage.get("official") or {}
+    r5 = usage["rolling_5h"]
+    td = usage["today"]
+    notice = usage.get("quota_notice")
+
+    lines = [f"### Usage Report (`profile={usage['profile_id']}`)"]
+    if off and (off.get("currentPct") is not None or off.get("weeklyPct") is not None):
+        lines.append("#### Official Gemini Web Usage Limits")
+        cur_pct = f"{off['currentPct']}% used" if off.get("currentPct") is not None else "n/a"
+        wk_pct = f"{off['weeklyPct']}% used" if off.get("weeklyPct") is not None else "n/a"
+        lines.append(f"- **Current usage**: `{cur_pct}` ({off.get('currentReset') or 'reset time unavailable'})")
+        lines.append(f"- **Weekly limit**: `{wk_pct}` ({off.get('weeklyReset') or 'reset time unavailable'})")
+        lines.append(f"- *Synced at*: `{off.get('fetchedAt', '')}`")
+    else:
+        note = off.get("note") or off.get("error") or "Not yet synced (click Refresh in Companion UI or ensure signed into Gemini Web)."
+        lines.append(f"#### Official Gemini Web Usage Limits\n- {note}")
+
+    if notice:
+        lines.append(f"- **Active Rate-Limit Banner**: {notice.get('message')}")
+
+    lines.append("#### Local Per-Profile Ledger")
+    lines.append(
+        f"- **Last 5 hours**: {r5['turns']} turns, {r5['tool_cards']} tool cards, ~{r5['est_tokens']:,} est tokens"
+    )
+    for model_name, stats in r5["by_model"].items():
+        lines.append(f"  - `{model_name}`: {stats['turns']} turns, {stats['tool_cards']} tools, ~{stats['est_tokens']:,} tok")
+    lines.append(
+        f"- **Today**: {td['turns']} turns, {td['tool_cards']} tool cards, ~{td['est_tokens']:,} est tokens"
+    )
+    for model_name, stats in td["by_model"].items():
+        lines.append(f"  - `{model_name}`: {stats['turns']} turns, {stats['tool_cards']} tools, ~{stats['est_tokens']:,} tok")
+    return "\n".join(lines)
+
+
+async def query_conversation_progress(
+    target: str = "",
+    *,
+    full: bool = False,
+    open_if_closed: bool = True,
+) -> Dict[str, Any]:
+    """Inspect real-time Gemini Web conversation progress without acquiring turn_lock."""
+    bridge_busy = state.turn_lock.locked()
+    bridge_turn = state.active_turn_snapshot()
+    last_turn = dict(state.last_turn_summary) if state.last_turn_summary else None
+    sess_snap = state.snapshot().get("session") or {}
+    ext = state.get_active_extension()
+
+    def _finalize(payload: Dict[str, Any]) -> Dict[str, Any]:
+        payload["markdown"] = format_progress_markdown(payload)
+        return payload
+
+    if ext is None:
+        return _finalize(
+            {
+                "ok": False,
+                "connected": False,
+                "phase": "disconnected",
+                "bridge_busy": bridge_busy,
+                "is_generating": False,
+                "source": "none",
+                "matched_conversation": None,
+                "conversation": {
+                    "id": "",
+                    "title": "",
+                    "url": "",
+                    "active_model": "",
+                    "thinking_level": "",
+                    "chat_mode": "",
+                },
+                "dom": {},
+                "content": {},
+                "bridge_turn": bridge_turn,
+                "last_turn_summary": last_turn,
+                "session": sess_snap,
+                "error": "Chrome extension is not connected to local bridge.",
+            }
+        )
+
+    try:
+        resp = await state.send_ext_request(
+            ext,
+            {
+                "type": "INSPECT_CONVERSATION_PROGRESS",
+                "target": target.strip(),
+                "full": bool(full),
+                "openIfClosed": bool(open_if_closed),
+            },
+            timeout_s=30.0,
+        )
+    except Exception as exc:
+        return _finalize(
+            {
+                "ok": False,
+                "connected": True,
+                "phase": "error",
+                "bridge_busy": bridge_busy,
+                "is_generating": False,
+                "source": "error",
+                "matched_conversation": None,
+                "conversation": {
+                    "id": "",
+                    "title": "",
+                    "url": ext.url or "",
+                    "active_model": ext.active_model or "",
+                    "thinking_level": ext.thinking_level or "",
+                    "chat_mode": ext.chat_mode or "",
+                },
+                "dom": {},
+                "content": {},
+                "bridge_turn": bridge_turn,
+                "last_turn_summary": last_turn,
+                "session": sess_snap,
+                "error": f"Failed to inspect Gemini Web progress: {exc}",
+            }
+        )
+
+    prog = resp.get("progress") if isinstance(resp.get("progress"), dict) else {}
+    matched = resp.get("matchedConversation") if isinstance(resp.get("matchedConversation"), dict) else None
+    dom_ok = bool(resp.get("ok", True)) and bool(prog.get("ok", True))
+
+    conv_id = str(prog.get("conversationId") or (matched or {}).get("id") or "")
+    conv_url = str(prog.get("url") or (matched or {}).get("url") or (ext.url if not target else "") or "")
+    conv_title = str(prog.get("title") or (matched or {}).get("title") or "")
+    active_model = str(prog.get("activeModel") or ext.active_model or "")
+    thinking_level = str(prog.get("thinkingLevel") or ext.thinking_level or "")
+    chat_mode = str(prog.get("chatMode") or ext.chat_mode or "")
+
+    phase = str(prog.get("phase") or resp.get("phase") or ("unknown" if dom_ok else "error"))
+    is_generating = bool(prog.get("isGenerating"))
+    # If the bridge itself is actively executing a turn on this conversation, reflect that
+    # if DOM hasn't shown completion/stop-button transitions yet.
+    if (
+        bridge_busy
+        and bridge_turn
+        and (not conv_url or not bridge_turn.get("target_url") or conv_url == bridge_turn.get("target_url"))
+        and phase in {"idle", "empty", "waiting_response", "loading"}
+    ):
+        phase = str(bridge_turn.get("stage") or "sending")
+        is_generating = True
+
+    err_msg = str(resp.get("error") or prog.get("error") or "")
+    return _finalize(
+        {
+            "ok": dom_ok and not err_msg,
+            "connected": True,
+            "phase": phase,
+            "bridge_busy": bridge_busy,
+            "is_generating": is_generating,
+            "source": str(resp.get("source") or "active_tab"),
+            "tab_id": resp.get("tabId"),
+            "tab_active": bool(resp.get("tabActive", False)),
+            "matched_conversation": matched,
+            "conversation": {
+                "id": conv_id,
+                "title": conv_title,
+                "url": conv_url,
+                "active_model": active_model,
+                "thinking_level": thinking_level,
+                "chat_mode": chat_mode,
+            },
+            "dom": {
+                "editor_ready": bool(prog.get("editorReady")),
+                "user_turn_count": int(prog.get("userTurnCount") or 0),
+                "response_count": int(prog.get("responseCount") or 0),
+                "stop_visible": bool(prog.get("stopVisible")),
+                "spinning": bool(prog.get("spinning")),
+                "active_confirmation_cards": int(prog.get("activeConfirmationCards") or 0),
+                "confirmation_cards": prog.get("confirmationCards") or [],
+                "tool_cards_in_last_turn": int(prog.get("toolCardsInLastTurn") or 0),
+                "tool_cards": prog.get("toolCards") or [],
+                "generated_files": prog.get("generatedFiles") or [],
+                "generated_files_in_last_turn": int(prog.get("generatedFilesInLastTurn") or 0),
+                "has_images_in_last_turn": int(prog.get("hasImagesInLastTurn") or 0),
+                "page_error": prog.get("pageError"),
+                "local_active_turn": prog.get("localActiveTurn"),
+                "inspected_at": prog.get("inspectedAt") or "",
+            },
+            "content": {
+                "last_user_prompt": str(prog.get("lastUserPrompt") or ""),
+                "thought_header": str(prog.get("thoughtHeader") or ""),
+                "thought_chars": int(prog.get("thoughtChars") or 0),
+                "thought_preview": str(prog.get("thoughtPreview") or ""),
+                "answer_chars": int(prog.get("answerChars") or 0),
+                "answer_preview": str(prog.get("answerPreview") or ""),
+            },
+            "bridge_turn": bridge_turn,
+            "last_turn_summary": last_turn,
+            "session": sess_snap,
+            "error": err_msg,
+        }
+    )
+
+
+async def _save_extension_files(files_payload: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Accept pre-streamed HTTP binary uploads or decode legacy base64 payloads into MediaStore."""
+    saved: List[Dict[str, Any]] = []
+    for f in files_payload:
+        if not isinstance(f, dict):
+            continue
+        if f.get("alreadySaved") and isinstance(f.get("mediaRecord"), dict):
+            rec_fname = str(f["mediaRecord"].get("filename") or "")
+            if rec_fname and state.media_store.resolve_safe_path(rec_fname):
+                saved.append(f["mediaRecord"])
+                continue
+        b64 = f.get("dataBase64")
+        if not b64 or not isinstance(b64, str):
+            continue
+        if len(b64) > int(MAX_ATTACH_BYTES * 1.4):
+            continue
+        try:
+            raw_bytes = base64.b64decode(b64)
+        except Exception:
+            continue
+        if len(raw_bytes) > MAX_ATTACH_BYTES:
+            continue
+        try:
+            rec = state.media_store.save_downloaded_file(
+                raw_bytes,
+                filename=str(f.get("filename") or ""),
+                mime_type=str(f.get("mimeType") or "application/octet-stream"),
+                source="gemini_file",
+                alt=str(f.get("filename") or "Generated File"),
+            )
+        except Exception:
+            continue
+        saved.append(rec)
+        await state.broadcast_companion({"type": "MEDIA_ADDED", "item": rec})
+    return saved
+
+
+async def execute_web_turn(
+    ext: ExtensionConnection,
+    prompt_text: str,
+    images: List[Dict[str, Any]],
+    *,
+    apply_prefix: bool,
+    new_chat: bool = False,
+    model_alias: str = "gemini-web",
+    count_in_session: bool = True,
+) -> AsyncGenerator[Dict[str, Any], None]:
+    """Send a prompt to Gemini Web via extension WS and yield typed events."""
+    turn_id = "turn_" + uuid.uuid4().hex[:12]
+    q: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
+    state.active_turn_queues[turn_id] = q
+
+    mcp = state.resolve_prefix_settings()
+    stream_cfg = state.config.get("stream") or {}
+    media_cfg = state.config.get("media") or {}
+    timeout_s = float(stream_cfg.get("turn_timeout_s") or 600)
+
+    payload = {
+        "type": "SEND_PROMPT",
+        "turnId": turn_id,
+        "text": prompt_text,
+        "images": images,
+        "newChat": new_chat,
+        "settleMs": max(800, int(stream_cfg.get("settle_ms") or 1000)),
+        "turnTimeoutS": int(timeout_s),
+        "minCapturePx": int(media_cfg.get("min_capture_px") or 128),
+        "autoDownloadFiles": bool(media_cfg.get("auto_download_files", True)),
+        "preferredMode": str(state.config.get("gemini_mode") or "task").lower(),
+        "prefixConfig": {
+            "apply": apply_prefix,
+            "app_name": mcp.get("app_name", "Local Shell Mcp"),
+            "chip_query": mcp.get("chip_query", "Local"),
+            "trigger_chip": bool(mcp.get("trigger_chip", True)),
+            "fallback_plain_prefix": mcp.get("fallback_plain_prefix", "@Local Shell Mcp "),
+            "extra_prefix": mcp.get("extra_prefix", ""),
+            "extra_prefix_scope": mcp.get("extra_prefix_scope", "first_turn"),
+        },
+    }
+
+    in_tokens = estimate_tokens(prompt_text) + len(images) * 258
+    out_text_acc = ""
+    thought_text_acc = ""
+    turn_tool_cards = 0
+    turn_terminal_recorded = False
+    started_at = time.time()
+    emitted_tool_notice = False
+    emitted_approval_notice = False
+    saved_media_recs: List[Dict[str, Any]] = []
+    saved_file_recs: List[Dict[str, Any]] = []
+
+    turn_tracker: Dict[str, Any] = {
+        "turn_id": turn_id,
+        "started_at": started_at,
+        "stage": "sending",
+        "stage_detail": "",
+        "prompt_preview": (prompt_text or "").strip()[:240],
+        "new_chat": bool(new_chat),
+        "thought_chars": 0,
+        "thought_tail": "",
+        "text_chars": 0,
+        "text_tail": "",
+        "tool_cards": 0,
+        "saved_images": 0,
+        "saved_files": 0,
+        "target_url": str(ext.url or ""),
+    }
+    state.active_turn = turn_tracker
+
+    def _record_terminal(status: str, *, text_len: int = 0, tool_cards: int = 0, error: str = "") -> None:
+        nonlocal turn_terminal_recorded
+        turn_terminal_recorded = True
+        finished_at = time.time()
+        state.last_turn_summary = {
+            "turn_id": turn_id,
+            "status": status,
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "elapsed_s": round(max(0.0, finished_at - started_at), 1),
+            "prompt_preview": turn_tracker["prompt_preview"],
+            "thought_chars": len(thought_text_acc),
+            "text_chars": text_len or len(out_text_acc),
+            "tool_cards": tool_cards,
+            "saved_images": len(saved_media_recs),
+            "saved_files": len(saved_file_recs),
+            "error": error,
+        }
+
+    try:
+        await ext.ws.send_text(json.dumps(payload, ensure_ascii=False))
+        deadline = time.monotonic() + timeout_s + 15.0
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                state.session.last_failed_prompt = prompt_text
+                err_txt = f"Bridge timed out after {int(timeout_s)}s."
+                _record_terminal("timeout", error=err_txt)
+                yield {"kind": "error", "code": "timeout", "error": err_txt}
+                return
+
+            try:
+                ev = await asyncio.wait_for(q.get(), timeout=min(remaining, 15.0))
+            except asyncio.TimeoutError:
+                if ext.client_id not in state.extensions:
+                    state.session.last_failed_prompt = prompt_text
+                    err_txt = "Extension WebSocket disconnected mid-turn."
+                    _record_terminal("disconnected", error=err_txt)
+                    yield {"kind": "error", "code": "ws_disconnected", "error": err_txt}
+                    return
+                continue
+
+            ev_type = ev.get("type")
+            if ev_type == "TURN_STAGE":
+                stage = str(ev.get("stage") or "")
+                turn_tracker["stage"] = stage or turn_tracker["stage"]
+                turn_tracker["stage_detail"] = str(ev.get("detail") or "")
+                if stage == "tool_call":
+                    emitted_approval_notice = False
+                    if not emitted_tool_notice:
+                        emitted_tool_notice = True
+                        yield {"kind": "delta", "text": "\n> [Gemini Web: invoking MCP tool...]\n\n"}
+                elif stage == "waiting_approval":
+                    if not emitted_approval_notice:
+                        emitted_approval_notice = True
+                        yield {
+                            "kind": "delta",
+                            "text": "\n> [Gemini Web: waiting for tool confirmation in browser (click Allow to continue)...]\n\n",
+                        }
+                elif stage in {"thinking", "generating"}:
+                    emitted_approval_notice = False
+                elif stage == "chip_fallback":
+                    logger.warning("Turn %s chip fallback: %s", turn_id, ev.get("detail"))
+            elif ev_type == "THOUGHT_DELTA":
+                t_delta = ev.get("delta") or ""
+                if t_delta:
+                    thought_text_acc += t_delta
+                    turn_tracker["thought_chars"] = len(thought_text_acc)
+                    turn_tracker["thought_tail"] = thought_text_acc[-600:]
+                    if turn_tracker["stage"] == "sending":
+                        turn_tracker["stage"] = "thinking"
+                    yield {"kind": "thought", "text": t_delta}
+            elif ev_type == "STREAM_DELTA":
+                delta = ev.get("delta") or ""
+                if delta:
+                    out_text_acc += delta
+                    turn_tracker["text_chars"] = len(out_text_acc)
+                    turn_tracker["text_tail"] = out_text_acc[-1200:]
+                    turn_tracker["stage"] = "generating"
+                    yield {"kind": "delta", "text": delta}
+            elif ev_type == "OUTPUT_IMAGES":
+                imgs = ev.get("images") or []
+                auto_open = bool(media_cfg.get("auto_open_image", False))
+                for img in imgs:
+                    b64 = img.get("dataBase64")
+                    if not b64:
+                        continue
+                    rec = state.media_store.save_base64_image(
+                        b64,
+                        mime_type=img.get("mimeType") or "image/png",
+                        source="gemini",
+                        alt=img.get("alt") or "Generated Image",
+                    )
+                    saved_media_recs.append(rec)
+                    if auto_open:
+                        open_local_path(Path(rec["path"]))
+                    await state.broadcast_companion({"type": "MEDIA_ADDED", "item": rec})
+                turn_tracker["saved_images"] = len(saved_media_recs)
+            elif ev_type == "OUTPUT_FILES":
+                saved_file_recs.extend(await _save_extension_files(ev.get("files") or []))
+                turn_tracker["saved_files"] = len(saved_file_recs)
+            elif ev_type == "TURN_ERROR":
+                code = ev.get("code") or "turn_error"
+                err_msg = ev.get("error") or "Unknown Gemini Web error"
+                state.session.last_failed_prompt = prompt_text
+                state.session.last_error = f"[{code}] {err_msg}"
+                _record_terminal("error", error=f"[{code}] {err_msg}")
+                yield {"kind": "error", "code": code, "error": err_msg}
+                return
+            elif ev_type == "TURN_DONE":
+                final_text = ev.get("finalText") or out_text_acc
+                tool_cards = int(ev.get("toolCards") or 0)
+                turn_tool_cards = tool_cards
+                if ev.get("activeModel"):
+                    ext.active_model = str(ev["activeModel"])
+                if (
+                    ev.get("url") is not None
+                    or ev.get("conversationId") is not None
+                    or ev.get("conversationTitle") is not None
+                    or "isNewChat" in ev
+                ):
+                    _update_extension_conversation_meta(
+                        ext,
+                        url=str(ev["url"]) if ev.get("url") is not None else None,
+                        conversation_id=str(ev["conversationId"]) if ev.get("conversationId") is not None else None,
+                        conversation_title=str(ev["conversationTitle"]) if ev.get("conversationTitle") is not None else None,
+                        is_new_chat=ev.get("isNewChat") if "isNewChat" in ev else None,
+                    )
+
+                # Emit any trailing text present in final_text that was not streamed yet
+                if final_text:
+                    if not out_text_acc:
+                        out_text_acc = final_text
+                        yield {"kind": "delta", "text": final_text}
+                    elif final_text.startswith(out_text_acc) and len(final_text) > len(out_text_acc):
+                        missing_tail = final_text[len(out_text_acc):]
+                        out_text_acc = final_text
+                        yield {"kind": "delta", "text": missing_tail}
+                    elif final_text != out_text_acc and len(final_text) > len(out_text_acc):
+                        # Reconcile any formatting reflow where final_text grew past out_text_acc
+                        p = 0
+                        max_p = min(len(out_text_acc), len(final_text))
+                        while p < max_p and out_text_acc[p] == final_text[p]:
+                            p += 1
+                        missing_tail = final_text[p:]
+                        if missing_tail and not out_text_acc.endswith(missing_tail):
+                            out_text_acc = final_text
+                            yield {"kind": "delta", "text": missing_tail}
+
+                # Append saved generated image & file links
+                if saved_media_recs:
+                    img_lines = ["\n"]
+                    for idx, rec in enumerate(saved_media_recs, start=1):
+                        img_lines.append(f"[Generated Image {idx}]({rec['file_url']})")
+                    yield {"kind": "delta", "text": "\n".join(img_lines) + "\n"}
+                if saved_file_recs:
+                    file_lines = ["\n"]
+                    for rec in saved_file_recs:
+                        sz = _format_bytes(int(rec.get("size_bytes") or 0))
+                        file_lines.append(
+                            f"[Generated File: {rec['filename']} ({sz})]({rec['file_url']}) (`{rec['path']}`)"
+                        )
+                    yield {"kind": "delta", "text": "\n".join(file_lines) + "\n"}
+
+                out_tokens = estimate_tokens(final_text)
+                if count_in_session:
+                    state.session.turn_count += 1
+                    state.session.tool_card_count += tool_cards
+                    state.session.est_input_tokens += in_tokens
+                    state.session.est_output_tokens += out_tokens
+                    state.session.last_error = ""
+                    state.record_usage_event(
+                        profile_id=ext.profile_id or state.active_profile_id(),
+                        model_label=ext.active_model or model_alias,
+                        tool_cards=tool_cards,
+                        est_in=in_tokens,
+                        est_out=out_tokens,
+                    )
+
+                _record_terminal("done", text_len=len(final_text or out_text_acc), tool_cards=tool_cards)
+                await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+                yield {
+                    "kind": "done",
+                    "final_text": final_text,
+                    "tool_cards": tool_cards,
+                    "in_tokens": in_tokens,
+                    "out_tokens": out_tokens,
+                }
+                return
+    finally:
+        state.active_turn_queues.pop(turn_id, None)
+        if not turn_terminal_recorded:
+            _record_terminal(
+                "cancelled",
+                tool_cards=turn_tool_cards,
+                error="Turn interrupted or caller disconnected before completion.",
+            )
+        if state.active_turn and state.active_turn.get("turn_id") == turn_id:
+            state.active_turn = None
+
+
+async def perform_handoff(ext: ExtensionConnection) -> Tuple[bool, str, str]:
+    """Summarize current Gemini Web session, save handoff markdown, open fresh chat, reset counters."""
+    cg = state.config.get("context_guard") or {}
+    handoff_prompt = str(
+        cg.get("handoff_prompt")
+        or "Summarize our current session into a compact handoff brief (<1200 words) for a fresh chat. Do not call any tools."
+    )
+
+    summary_parts: List[str] = []
+    final_summary = ""
+    async for ev in execute_web_turn(
+        ext,
+        handoff_prompt,
+        [],
+        apply_prefix=False,
+        new_chat=False,
+        count_in_session=False,
+    ):
+        if ev["kind"] == "delta":
+            summary_parts.append(ev["text"])
+        elif ev["kind"] == "error":
+            return False, f"Handoff summary failed: {ev['error']}", ""
+        elif ev["kind"] == "done":
+            final_summary = ev.get("final_text") or "".join(summary_parts)
+
+    final_summary = final_summary.strip()
+    if not final_summary:
+        return False, "Handoff summary returned empty text.", ""
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    handoff_file = HANDOFFS_DIR / f"{stamp}.md"
+    handoff_doc = (
+        f"# Gemini Web Session Handoff ({stamp})\n\n"
+        f"- Profile: `{state.active_profile_id()}`\n"
+        f"- Previous turns: {state.session.turn_count}\n"
+        f"- Previous est tokens: ~{state.session.total_est_tokens(int(cg.get('est_tokens_per_tool_card') or 2000)):,}\n\n"
+        f"---\n\n"
+        f"{final_summary}\n"
+    )
+    handoff_file.write_text(handoff_doc, encoding="utf-8")
+
+    # Open a fresh chat to clear DOM bloat & reset context counters
+    handoff_url = ""
+    try:
+        new_resp = await state.send_ext_request(ext, {"type": "NEW_CHAT"}, timeout_s=20.0)
+        if isinstance(new_resp, dict) and new_resp.get("url"):
+            handoff_url = str(new_resp["url"])
+    except Exception as exc:
+        logger.warning("NEW_CHAT after handoff returned warning: %s", exc)
+
+    _reset_extension_to_new_chat(ext, handoff_url)
+    state.session.reset()
+    state.session.pending_handoff_brief = final_summary
+    state.session.last_handoff_path = str(handoff_file.resolve())
+    await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+    return True, final_summary, str(handoff_file.resolve())
+
+
+async def apply_default_mode_to_new_chat(ext: ExtensionConnection) -> str:
+    """Re-apply the configured default Chat/Task mode right after a fresh /app chat.
+
+    Gemini re-renders the Chat/Task pill toggle asynchronously on a new conversation
+    and tends to fall back to Chat. The preferredMode carried on SEND_PROMPT only
+    fixes this when the user sends the first message, so callers creating a new chat
+    (/new, handoff, companion New Chat) invoke this to make the chosen default
+    effective immediately, before the first turn.
+    Returns the applied mode label (e.g. "Task") or "" when nothing was changed.
+    """
+    desired = str(state.config.get("gemini_mode") or "task").lower()
+    if desired not in {"chat", "task"}:
+        return ""
+    # NOTE: don't gate on ext.url here. Right after NEW_CHAT the cached url may
+    # still point at the old /app/<id>; switchChatMode() on the extension side
+    # already navigates to /app and waits for the pill toggle to render.
+    try:
+        resp = await state.send_ext_request(
+            ext, {"type": "SWITCH_CHAT_MODE", "target": desired}, timeout_s=12.0
+        )
+        if resp and resp.get("ok"):
+            ext.chat_mode = str(resp.get("chatMode") or desired.title())
+            await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+            return ext.chat_mode
+    except Exception as exc:
+        logger.warning("Failed to apply default mode %s after new chat: %s", desired, exc)
+    return ""
+
+
+def context_guard_footer() -> str:
+    cg = state.config.get("context_guard") or {}
+    t_per_card = int(cg.get("est_tokens_per_tool_card") or 2000)
+    est_total = state.session.total_est_tokens(t_per_card)
+    soft_turns = int(cg.get("soft_warn_turns") or 30)
+    soft_tok = int(cg.get("soft_warn_tokens") or 120000)
+    hard_turns = int(cg.get("hard_warn_turns") or 60)
+    hard_tok = int(cg.get("hard_warn_tokens") or 250000)
+
+    if state.session.turn_count >= hard_turns or est_total >= hard_tok:
+        return (
+            f"\n\n> [Context HARD limit: ~{est_total // 1000}K est / {state.session.turn_count} turns — "
+            f"strongly recommend running `/handoff` now to roll over to a fresh chat]"
+        )
+    if state.session.turn_count >= soft_turns or est_total >= soft_tok:
+        return (
+            f"\n\n> [Context: ~{est_total // 1000}K est / {state.session.turn_count} turns — "
+            f"run `/handoff` to roll over to a fresh chat]"
+        )
+    return ""
+
+
+async def stream_turn_chunks(
+    body: Dict[str, Any],
+    model_alias: str,
+) -> AsyncGenerator[Dict[str, Any], None]:
+    """Core turn processor yielding Gemini GenerateContentResponse chunks."""
+    parsed = extract_latest_user_turn(body)
+    if parsed.dropped_bytes:
+        logger.info("Dropped %d bytes of agy tools/systemInstruction for model=%s", parsed.dropped_bytes, model_alias)
+    # agy interactive TUI fires a parallel background request on gemini-*-flash-lite-* (e.g.
+    # gemini-3.1-flash-lite-preview) for title/summary generation ~500ms before the real user turn.
+    # Always short-circuit it locally so it never steals turn_lock or hits Gemini Web!
+    if parsed.is_agy_aux_request or "flash-lite" in model_alias.lower():
+        logger.info("Short-circuited agy internal auxiliary request (model=%s, len=%d)", model_alias, len(parsed.text))
+        title_snippet = (parsed.text or "Gemini Web Session").strip().splitlines()[0][:40]
+        yield build_gemini_chunk(
+            title_snippet or "Gemini Web Session",
+            finish_reason="STOP",
+            usage_metadata={"promptTokenCount": 8, "candidatesTokenCount": 4, "totalTokenCount": 12},
+            model_version=model_alias,
+        )
+        return
+    logger.info("Extracted latest user text (len=%d)", len(parsed.text))
+
+    if parsed.image_errors:
+        err_md = "**Attachment error:**\n" + "\n".join(f"- {e}" for e in parsed.image_errors)
+        yield build_gemini_chunk(err_md, finish_reason="STOP", model_version=model_alias)
+        return
+
+    directive = parse_slash_directive(parsed.text)
+
+    # 1) /status — instant local report, does not touch Gemini Web
+    if directive.command == "status":
+        md = format_status_markdown()
+        yield build_gemini_chunk(
+            md,
+            finish_reason="STOP",
+            usage_metadata={"promptTokenCount": estimate_tokens(parsed.text), "candidatesTokenCount": estimate_tokens(md), "totalTokenCount": estimate_tokens(parsed.text) + estimate_tokens(md)},
+            model_version=model_alias,
+        )
+        return
+
+    # 1.5) /progress (aliases /live, /peek) — real-time Gemini Web conversation status without blocking turn_lock
+    if directive.command == "progress":
+        target_chat, full_flag = _parse_progress_args(directive.arg)
+        report = await query_conversation_progress(target=target_chat, full=full_flag)
+        md = str(report.get("markdown") or format_progress_markdown(report))
+        yield build_gemini_chunk(
+            md,
+            finish_reason="STOP",
+            usage_metadata={"promptTokenCount": estimate_tokens(parsed.text), "candidatesTokenCount": estimate_tokens(md), "totalTokenCount": estimate_tokens(parsed.text) + estimate_tokens(md)},
+            model_version=model_alias,
+        )
+        return
+
+    ext = state.get_active_extension()
+
+    # 2) /usage — pull official Gemini Web Usage limits if connected + local ledger
+    if directive.command == "usage":
+        official_override = None
+        if ext is not None:
+            try:
+                resp = await state.send_ext_request(ext, {"type": "FETCH_OFFICIAL_USAGE"}, timeout_s=35.0)
+                if resp and resp.get("type") == "OFFICIAL_USAGE":
+                    official_override = resp
+                    state.official_usage[state.active_profile_id()] = resp
+                    await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+            except Exception as exc:
+                logger.warning("FETCH_OFFICIAL_USAGE failed: %s", exc)
+        md = format_usage_markdown(official_override)
+        yield build_gemini_chunk(md, finish_reason="STOP", model_version=model_alias)
+        return
+
+    if ext is None:
+        msg = (
+            "**Gemini Web Bridge is not connected to Chrome extension.**\n\n"
+            "1. Launch the Gemini Engine window via `启动Gemini引擎.cmd`.\n"
+            "2. Ensure the `Always Allow + Gemini Bridge` extension is loaded and a `https://gemini.google.com/app` tab is open.\n"
+            "3. Run `/status` to verify connection."
+        )
+        yield build_gemini_chunk(msg, finish_reason="STOP", model_version=model_alias)
+        return
+
+    # 3) /model or /model <name>
+    if directive.command == "model":
+        if not directive.arg:
+            try:
+                resp = await state.send_ext_request(ext, {"type": "LIST_MODELS"}, timeout_s=15.0)
+                active_m = resp.get("activeModel") or ext.active_model or "Unknown"
+                models = resp.get("models") or ext.available_models or []
+                err = resp.get("error") or ""
+                lines = [f"**Active Gemini Web Model**: `{active_m}`"]
+                if models:
+                    lines.append("\n**Available Models:**")
+                    active_tok = active_m.strip().lower()
+                    for m in models:
+                        ml = m.lower()
+                        is_active = bool(
+                            active_tok
+                            and (
+                                ml == active_tok
+                                or re.search(rf"(?<![a-z0-9]){re.escape(active_tok)}(?![a-z0-9])", ml)
+                            )
+                        )
+                        marker = " *(active)*" if is_active else ""
+                        lines.append(f"- `{m}`{marker}")
+                if err:
+                    lines.append(f"\n> Note: {err}")
+                example_hint = "`/model Neon` or `/model Hydrogen`" if any("neon" in m.lower() or "hydrogen" in m.lower() for m in models) else "`/model Pro` or `/model Thinking`"
+                lines.append(f"\nUse `/model <name>` (fuzzy match, e.g. {example_hint}) to switch.")
+                yield build_gemini_chunk("\n".join(lines), finish_reason="STOP", model_version=model_alias)
+            except Exception as exc:
+                yield build_gemini_chunk(f"Failed to query models: `{exc}`", finish_reason="STOP", model_version=model_alias)
+            return
+        else:
+            try:
+                resp = await state.send_ext_request(
+                    ext,
+                    {"type": "SWITCH_MODEL", "target": directive.arg},
+                    timeout_s=15.0,
+                )
+                if resp.get("switched"):
+                    ext.active_model = resp.get("activeModel") or directive.arg
+                    await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+                    yield build_gemini_chunk(
+                        f"Switched Gemini Web model to **`{ext.active_model}`**.",
+                        finish_reason="STOP",
+                        model_version=model_alias,
+                    )
+                else:
+                    yield build_gemini_chunk(
+                        f"Could not switch model to `{directive.arg}`: {resp.get('error') or 'no matching option'}",
+                        finish_reason="STOP",
+                        model_version=model_alias,
+                    )
+            except Exception as exc:
+                yield build_gemini_chunk(f"Model switch failed: `{exc}`", finish_reason="STOP", model_version=model_alias)
+            return
+
+    # 3.4) /think or /think <level> (Low / Medium / High / Max / Auto)
+    if directive.command == "think":
+        target_lvl = directive.arg.strip()
+        try:
+            resp = await state.send_ext_request(
+                ext,
+                {"type": "SWITCH_THINKING", "target": target_lvl},
+                timeout_s=15.0,
+            )
+            if resp.get("thinkingLevel"):
+                ext.thinking_level = str(resp["thinkingLevel"])
+            if resp.get("activeModel"):
+                ext.active_model = str(resp["activeModel"])
+            if isinstance(resp.get("levels"), list):
+                ext.available_thinking_levels = [str(x) for x in resp["levels"]]
+            await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+
+            if not target_lvl:
+                lines = [
+                    f"**Active Thinking Level**: `{ext.thinking_level or 'Default'}` (Model: `{ext.active_model or 'Unknown'}`)"
+                ]
+                lvls = ext.available_thinking_levels
+                if lvls:
+                    lines.append("\n**Available Thinking Levels:**")
+                    for lv in lvls:
+                        mark = " *(active)*" if lv.lower() == (ext.thinking_level or "").lower() else ""
+                        lines.append(f"- `{lv}`{mark}")
+                    lines.append("\nUse `/think low`, `/think medium`, or `/think high` (or `!think ...` in TUI) to switch.")
+                elif resp.get("error"):
+                    lines.append(f"\n> Note: {resp['error']}")
+                else:
+                    lines.append("\nUse `/think low`, `/think medium`, or `/think high` (or `!think ...` in TUI) to switch.")
+                yield build_gemini_chunk("\n".join(lines), finish_reason="STOP", model_version=model_alias)
+            elif resp.get("switched"):
+                yield build_gemini_chunk(
+                    f"Switched Thinking Level to **`{ext.thinking_level}`** (Model: `{ext.active_model}`).",
+                    finish_reason="STOP",
+                    model_version=model_alias,
+                )
+            else:
+                yield build_gemini_chunk(
+                    f"Could not switch Thinking Level to `{target_lvl}`: {resp.get('error') or 'no matching option'}",
+                    finish_reason="STOP",
+                    model_version=model_alias,
+                )
+        except Exception as exc:
+            yield build_gemini_chunk(f"Thinking level command failed: `{exc}`", finish_reason="STOP", model_version=model_alias)
+        return
+
+    # 3.5) /mode or /mode chat|task
+    if directive.command == "mode":
+        target_mode = directive.arg.strip().lower()
+        if not target_mode:
+            yield build_gemini_chunk(
+                f"**Active Gemini Web Mode**: `{ext.chat_mode or 'Chat'}` (default: `{state.config.get('gemini_mode', 'chat')}`).\n\nUse `/mode chat` or `/mode task` (or `!mode chat` / `!mode task`) to switch.",
+                finish_reason="STOP",
+                model_version=model_alias,
+            )
+            return
+        if target_mode not in {"chat", "task"}:
+            yield build_gemini_chunk(
+                f"Unsupported mode `{directive.arg}`. Use `chat` or `task`.",
+                finish_reason="STOP",
+                model_version=model_alias,
+            )
+            return
+        try:
+            resp = await state.send_ext_request(ext, {"type": "SWITCH_CHAT_MODE", "target": target_mode}, timeout_s=12.0)
+            if resp.get("ok"):
+                ext.chat_mode = resp.get("chatMode") or target_mode.title()
+                state.config["gemini_mode"] = target_mode
+                save_config(state.config)
+                await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+                yield build_gemini_chunk(
+                    f"Switched Gemini Web mode to **`{ext.chat_mode}`**.",
+                    finish_reason="STOP",
+                    model_version=model_alias,
+                )
+            else:
+                yield build_gemini_chunk(
+                    f"Could not switch mode to `{target_mode}`: {resp.get('error') or 'toggle button not found on page'}",
+                    finish_reason="STOP",
+                    model_version=model_alias,
+                )
+        except Exception as exc:
+            yield build_gemini_chunk(f"Mode switch failed: `{exc}`", finish_reason="STOP", model_version=model_alias)
+        return
+
+    # 3.6) /history (aliases /chats, /resume) — list or switch to a historical Gemini Web conversation
+    if directive.command == "history":
+        target_chat = directive.arg.strip()
+        if not target_chat:
+            try:
+                resp = await state.send_ext_request(ext, {"type": "LIST_CONVERSATIONS"}, timeout_s=15.0)
+                items = resp.get("items") or []
+                if not items:
+                    yield build_gemini_chunk(
+                        "未在左侧边栏找到历史会话（请确认已登录 `https://gemini.google.com/app` 且至少有一条历史对话）。",
+                        finish_reason="STOP",
+                        model_version=model_alias,
+                    )
+                    return
+                lines = ["**Gemini 网页端最近历史会话：**\n"]
+                for idx, it in enumerate(items, start=1):
+                    mark = " *(当前)*" if it.get("active") else ""
+                    title = str(it.get("title") or it.get("id") or "Untitled")
+                    lines.append(f"{idx}. **{title}**{mark}")
+                lines.append("\n输入 `/history <序号>`（例如 `/history 2`）或 `/resume <关键词>` 即可切换并续接该历史会话。")
+                yield build_gemini_chunk("\n".join(lines), finish_reason="STOP", model_version=model_alias)
+            except Exception as exc:
+                yield build_gemini_chunk(f"获取历史会话列表失败: `{exc}`", finish_reason="STOP", model_version=model_alias)
+            return
+        else:
+            try:
+                resp = await state.send_ext_request(
+                    ext,
+                    {"type": "OPEN_CONVERSATION", "target": target_chat},
+                    timeout_s=35.0,
+                )
+                if resp.get("ok"):
+                    item = resp.get("item") or {}
+                    state.session.reset()
+                    _update_extension_conversation_meta(
+                        ext,
+                        url=str(item["url"]) if item.get("url") else None,
+                        conversation_id=str(item.get("id") or "") if item.get("id") is not None else None,
+                        conversation_title=str(item.get("title") or target_chat),
+                        is_new_chat=False,
+                        prefer_provided_title=True,
+                    )
+                    await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+                    title_disp = item.get("title") or target_chat
+                    out_parts = [f"已切换到历史会话：**{title_disp}**"]
+                    last_prompt = " ".join(str(resp.get("lastUserPrompt") or "").split())
+                    last_reply = str(resp.get("lastReply") or "").strip()
+                    last_reply_chars = int(resp.get("lastReplyChars") or 0)
+                    phase = str(resp.get("phase") or "").strip()
+                    if not last_reply and phase != "empty" and ("lastReply" not in resp or int(resp.get("responseCount") or 0) > 0):
+                        try:
+                            prog_resp = await state.send_ext_request(
+                                ext,
+                                {"type": "INSPECT_CONVERSATION_PROGRESS", "target": "", "full": True},
+                                timeout_s=8.0,
+                            )
+                            prog = (prog_resp.get("progress") if isinstance(prog_resp, dict) else None) or {}
+                            if isinstance(prog, dict):
+                                last_reply = str(prog.get("answerPreview") or "").strip()
+                                last_reply_chars = int(prog.get("answerChars") or len(last_reply))
+                                if not last_prompt:
+                                    last_prompt = " ".join(str(prog.get("lastUserPrompt") or "").split())
+                                if not phase:
+                                    phase = str(prog.get("phase") or "").strip()
+                        except Exception:
+                            pass
+                    if last_prompt:
+                        if len(last_prompt) > 160:
+                            last_prompt = last_prompt[:160] + "..."
+                        out_parts.append(f"\n> **上一条提问：** {last_prompt}")
+                    if last_reply:
+                        out_parts.append("\n### Gemini 最后一条回复\n\n" + _close_unbalanced_fences(last_reply))
+                        if last_reply_chars > len(last_reply):
+                            out_parts.append("\n*(内容过长已截断；输入 `/progress --full` 可查看最新摘要)*")
+                    elif phase in {"thinking", "generating", "tool_call", "waiting_approval", "waiting_response"}:
+                        out_parts.append(f"\n*(当前会话仍在进行中：`{phase}`，可输入 `/progress` 查看实时进度)*")
+                    else:
+                        out_parts.append("\n*(该历史会话暂无可显示的 Gemini 回复内容)*")
+
+                    out_parts.append("\n\n---\n接下来直接输入消息即可在该历史会话中继续对话。")
+                    yield build_gemini_chunk(
+                        "\n".join(out_parts),
+                        finish_reason="STOP",
+                        model_version=model_alias,
+                    )
+                else:
+                    yield build_gemini_chunk(
+                        f"切换历史会话失败：{resp.get('error') or '未找到匹配会话'}",
+                        finish_reason="STOP",
+                        model_version=model_alias,
+                    )
+            except Exception as exc:
+                yield build_gemini_chunk(f"切换历史会话失败: `{exc}`", finish_reason="STOP", model_version=model_alias)
+            return
+
+    # 3.7) /download — list or download generated files from current Gemini Web chat
+    if directive.command == "download":
+        op, selector = _parse_download_selector(directive.arg)
+        if op == "list":
+            try:
+                resp = await state.send_ext_request(ext, {"type": "LIST_GENERATED_FILES"}, timeout_s=20.0)
+                items = resp.get("files") or []
+                if not items:
+                    yield build_gemini_chunk(
+                        "当前 Gemini 对话中未检测到可下载的生成文件。",
+                        finish_reason="STOP",
+                        model_version=model_alias,
+                    )
+                    return
+                lines = ["**当前 Gemini 对话中的可下载文件：**\n"]
+                for it in items:
+                    idx = it.get("index")
+                    fname = str(it.get("filename") or "gemini_file")
+                    ftype = str(it.get("fileType") or "").strip()
+                    tidx = it.get("turnIndex")
+                    meta_bits = [b for b in [ftype, f"turn {tidx}" if tidx else ""] if b]
+                    meta_str = f" *({', '.join(meta_bits)})*" if meta_bits else ""
+                    lines.append(f"{idx}. `{fname}`{meta_str}")
+                lines.append("\n输入 `/download` 下载最新文件，`/download <序号|文件名>` 指定下载，或 `/download all` 下载全部。")
+                yield build_gemini_chunk("\n".join(lines), finish_reason="STOP", model_version=model_alias)
+            except Exception as exc:
+                yield build_gemini_chunk(f"获取可下载文件列表失败: `{exc}`", finish_reason="STOP", model_version=model_alias)
+            return
+
+        try:
+            async with state.download_lock:
+                resp = await state.send_ext_request(
+                    ext,
+                    {"type": "DOWNLOAD_GENERATED_FILES", "selector": selector},
+                    timeout_s=90.0,
+                )
+            saved_recs = await _save_extension_files(resp.get("files") or [])
+            errors = [str(e) for e in (resp.get("errors") or []) if e]
+            if not saved_recs:
+                err_msg = resp.get("error") or (errors[0] if errors else "未在当前对话找到匹配的生成文件。")
+                yield build_gemini_chunk(f"下载失败：{err_msg}", finish_reason="STOP", model_version=model_alias)
+                return
+            await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+            lines = [f"### 已下载 {len(saved_recs)} 个文件到本地\n"]
+            for rec in saved_recs:
+                sz = _format_bytes(int(rec.get("size_bytes") or 0))
+                lines.append(f"- [{rec['filename']} ({sz})]({rec['file_url']}) — `{rec['path']}`")
+            if errors:
+                lines.append("\n**部分文件下载失败：**")
+                for e in errors:
+                    lines.append(f"- `{e}`")
+            yield build_gemini_chunk("\n".join(lines), finish_reason="STOP", model_version=model_alias)
+        except Exception as exc:
+            yield build_gemini_chunk(f"下载生成文件失败: `{exc}`", finish_reason="STOP", model_version=model_alias)
+        return
+
+    # Serialize actual chat mutations / generations with turn_lock
+    # Never raise HTTPException inside an already-started StreamingResponse generator!
+    if state.turn_lock.locked():
+        yield build_gemini_chunk(
+            "**Gemini Web tab is busy generating another response.** Please wait a moment and try again.",
+            finish_reason="STOP",
+            model_version=model_alias,
+        )
+        return
+
+    async with state.turn_lock:
+        ext = state.get_active_extension()
+        if ext is None:
+            yield build_gemini_chunk(
+                "**Gemini Web Bridge is not connected.** The selected profile is offline.",
+                finish_reason="STOP",
+                model_version=model_alias,
+            )
+            return
+        # 4) /new or /new <prompt>
+        if directive.command == "new":
+            try:
+                opened = await state.send_ext_request(ext, {"type": "NEW_CHAT"}, timeout_s=45.0)
+                if opened.get("type") != "NEW_CHAT_DONE" or not opened.get("ok"):
+                    detail = str(opened.get("error") or "Could not open a fresh Gemini Web conversation.")[:200]
+                    yield build_gemini_chunk(f"Failed to open new chat: {detail}", finish_reason="STOP", model_version=model_alias)
+                    return
+            except Exception as exc:
+                yield build_gemini_chunk(f"Failed to open new chat: `{exc}`", finish_reason="STOP", model_version=model_alias)
+                return
+            _reset_extension_to_new_chat(ext, str(opened.get("url") or ""))
+            state.session.reset()
+            state.session.pending_handoff_brief = ""
+            # Re-apply the configured default Chat/Task mode immediately on the
+            # fresh chat (Gemini's pill toggle falls back to Chat otherwise).
+            applied_mode = await apply_default_mode_to_new_chat(ext)
+            mode_note = f" Default mode set to **{applied_mode}**." if applied_mode else ""
+            await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+            if not directive.arg and not parsed.images:
+                yield build_gemini_chunk(
+                    "Opened a fresh Gemini Web chat and reset session counters to 0." + mode_note,
+                    finish_reason="STOP", model_version=model_alias,
+                )
+                return
+            # Fall through to send the remaining prompt
+            prompt_to_send = directive.arg
+            apply_prefix = _should_apply_prefix(None)
+        # 5) /handoff or /handoff <next_prompt>
+        elif directive.command == "handoff":
+            yield build_gemini_chunk("> [Handoff: summarizing current chat before rolling over...]\n\n", model_version=model_alias)
+            ok, summary_or_err, handoff_path = await perform_handoff(ext)
+            if not ok:
+                yield build_gemini_chunk(f"**Handoff failed:** {summary_or_err}", finish_reason="STOP", model_version=model_alias)
+                return
+            file_link = f"file:///{Path(handoff_path).as_posix()}"
+            if not directive.arg and not parsed.images:
+                msg = (
+                    f"### Session Handoff Complete\n"
+                    f"- Saved brief: [{Path(handoff_path).name}]({file_link})\n"
+                    f"- Opened a fresh Gemini Web chat and reset counters to `0`.\n"
+                    f"- Your next turn will automatically receive this handoff brief.\n\n"
+                    f"---\n{summary_or_err}"
+                )
+                yield build_gemini_chunk(msg, finish_reason="STOP", model_version=model_alias)
+                return
+            # Immediately seed the fresh chat with brief + next_prompt
+            yield build_gemini_chunk(
+                f"> [Handoff saved to [{Path(handoff_path).name}]({file_link}); continuing in fresh chat...]\n\n",
+                model_version=model_alias,
+            )
+            brief = state.session.pending_handoff_brief
+            state.session.pending_handoff_brief = ""
+            prompt_to_send = f"[Session Handoff Brief]\n{brief}\n\n[User Request]\n{directive.arg}"
+            apply_prefix = _should_apply_prefix(None)
+        else:
+            # Normal turn or /raw, /web, /mcp
+            if directive.command == "raw":
+                prompt_to_send = directive.arg
+                apply_prefix = False
+            elif directive.command == "web":
+                prompt_to_send = (
+                    "Use native Google Search to find accurate, up-to-date information and include clickable "
+                    "Markdown citation links for your sources.\n\n"
+                    f"{directive.arg}"
+                )
+                apply_prefix = False
+            elif directive.command == "mcp":
+                prompt_to_send = directive.arg
+                apply_prefix = True
+            else:
+                prompt_to_send = parsed.text
+                apply_prefix = _should_apply_prefix(None)
+
+            # Optional auto_handoff if hard limit reached before a normal turn
+            cg = state.config.get("context_guard") or {}
+            t_per_card = int(cg.get("est_tokens_per_tool_card") or 2000)
+            est_now = state.session.total_est_tokens(t_per_card)
+            hard_turns = int(cg.get("hard_warn_turns") or 60)
+            hard_tok = int(cg.get("hard_warn_tokens") or 250000)
+            if cg.get("auto_handoff") and (
+                state.session.turn_count >= hard_turns
+                or est_now >= hard_tok
+            ):
+                yield build_gemini_chunk(
+                    f"> [Auto-Handoff: context limit reached ({state.session.turn_count} turns / ~{est_now // 1000}K est tok) — summarizing and rolling over to a fresh chat...]\n\n",
+                    model_version=model_alias,
+                )
+                ok, _, h_path = await perform_handoff(ext)
+                if ok:
+                    h_link = f"file:///{Path(h_path).as_posix()}"
+                    yield build_gemini_chunk(
+                        f"> [Auto-Handoff complete: saved [{Path(h_path).name}]({h_link}), opened fresh chat & reset counters to 0. Continuing your request...]\n\n",
+                        model_version=model_alias,
+                    )
+                else:
+                    yield build_gemini_chunk("> [Auto-Handoff skipped due to summary error; continuing current chat.]\n\n", model_version=model_alias)
+
+            # Preserve external client context (e.g. T3 Code / stateless API clients):
+            # - Inject concise systemInstruction on turn 0 (or whenever full history is re-seeded)
+            # - Inject prior conversation history when client sends multi-turn contents into a
+            #   fresh or out-of-sync Gemini Web chat
+            context_blocks: List[str] = []
+            need_history = bool(
+                parsed.history_text
+                and (state.session.turn_count == 0 or parsed.history_turns > state.session.turn_count * 2 + 1)
+            )
+            if parsed.system_text and (state.session.turn_count == 0 or need_history):
+                context_blocks.append(f"[System Context]\n{parsed.system_text}")
+            if need_history:
+                context_blocks.append(f"[Previous Conversation Context]\n{parsed.history_text}")
+            if context_blocks:
+                prompt_to_send = "\n\n".join(context_blocks) + f"\n\n[Current User Request]\n{prompt_to_send}"
+
+            # If a previous /handoff queued a brief, prepend it once on the fresh chat
+            if state.session.pending_handoff_brief:
+                brief = state.session.pending_handoff_brief
+                state.session.pending_handoff_brief = ""
+                prompt_to_send = f"[Session Handoff Brief]\n{brief}\n\n[User Request]\n{prompt_to_send}"
+
+        # Execute the turn on Gemini Web
+        usage_meta = {"promptTokenCount": estimate_tokens(prompt_to_send), "candidatesTokenCount": 0, "totalTokenCount": estimate_tokens(prompt_to_send)}
+        async for ev in execute_web_turn(
+            ext,
+            prompt_to_send,
+            parsed.images,
+            apply_prefix=apply_prefix,
+            new_chat=False,
+            model_alias=model_alias,
+        ):
+            if ev["kind"] == "thought":
+                yield build_gemini_chunk(ev["text"], thought=True, model_version=model_alias)
+            elif ev["kind"] == "delta":
+                yield build_gemini_chunk(ev["text"], model_version=model_alias)
+            elif ev["kind"] == "error":
+                code = ev.get("code", "error")
+                hint = ""
+                if code == "context_limit":
+                    hint = "\n\n> Your last prompt was cached. Run `/handoff` or `/new` to open a fresh chat and continue cleanly."
+                yield build_gemini_chunk(
+                    f"\n\n**Gemini Web Error (`{code}`):** {ev.get('error')}{hint}",
+                    finish_reason="STOP",
+                    usage_metadata=usage_meta,
+                    model_version=model_alias,
+                )
+                return
+            elif ev["kind"] == "done":
+                in_t = int(ev.get("in_tokens") or 0)
+                out_t = int(ev.get("out_tokens") or 0)
+                usage_meta = {
+                    "promptTokenCount": in_t,
+                    "candidatesTokenCount": out_t,
+                    "totalTokenCount": in_t + out_t,
+                }
+                footer = context_guard_footer()
+                yield build_gemini_chunk(
+                    footer,
+                    finish_reason="STOP",
+                    usage_metadata=usage_meta,
+                    model_version=model_alias,
+                )
+                return
+
+
+def _should_apply_prefix(override: Optional[bool]) -> bool:
+    if override is not None:
+        return override
+    mcp = state.resolve_prefix_settings()
+    mode = str(mcp.get("mode") or "always").lower()
+    if mode == "always":
+        return True
+    if mode == "first_turn":
+        return state.session.turn_count == 0
+    return False
+
+
+# ------------------------------------------------------------------ Gemini API
+
+
+@app.get("/v1beta/models")
+async def list_gemini_models_v1beta(request: Request) -> JSONResponse:
+    verify_api_auth(request)
+    return JSONResponse({"models": DEFAULT_MODELS})
+
+
+@app.get("/v1/models")
+async def list_models_v1(request: Request) -> JSONResponse:
+    verify_api_auth(request)
+    # Return standard OpenAI format for Bearer-auth clients (Cline, Aider, Cherry Studio, etc.);
+    # keep Gemini format when explicitly called with x-goog-api-key.
+    if request.headers.get("x-goog-api-key") and not request.headers.get("authorization"):
+        return JSONResponse({"models": DEFAULT_MODELS})
+    return JSONResponse(build_openai_models_response())
+
+
+@app.post("/v1/chat/completions")
+async def openai_chat_completions(request: Request):
+    verify_api_auth(request)
+    body = await request.json()
+    model_name = str(body.get("model") or "gemini-web").strip() or "gemini-web"
+    stream = bool(body.get("stream", False))
+    stream_opts = body.get("stream_options") or {}
+    include_usage = bool(isinstance(stream_opts, dict) and stream_opts.get("include_usage"))
+
+    gemini_body = openai_chat_to_gemini_body(body)
+    completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+    created = int(time.time())
+
+    if stream:
+        async def openai_sse_gen() -> AsyncGenerator[str, None]:
+            sent_role = False
+            last_usage: Optional[Dict[str, int]] = None
+            async for chunk in stream_turn_chunks(gemini_body, model_name):
+                if chunk.get("usageMetadata"):
+                    last_usage = chunk["usageMetadata"]
+                cands = chunk.get("candidates") or []
+                if not cands:
+                    continue
+                parts = (cands[0].get("content") or {}).get("parts") or []
+                for p in parts:
+                    if not isinstance(p, dict):
+                        continue
+                    txt = p.get("text") or ""
+                    if not txt:
+                        continue
+                    role_val = "assistant" if not sent_role else None
+                    sent_role = True
+                    if p.get("thought"):
+                        frame = build_openai_stream_chunk(
+                            completion_id,
+                            model_name,
+                            created,
+                            reasoning_content=txt,
+                            role=role_val,
+                        )
+                    else:
+                        frame = build_openai_stream_chunk(
+                            completion_id,
+                            model_name,
+                            created,
+                            content=txt,
+                            role=role_val,
+                        )
+                    yield format_openai_sse_frame(frame)
+
+            yield format_openai_sse_frame(
+                build_openai_stream_chunk(
+                    completion_id,
+                    model_name,
+                    created,
+                    finish_reason="stop",
+                    usage_metadata=last_usage if include_usage else None,
+                )
+            )
+            yield format_openai_sse_done()
+
+        return StreamingResponse(
+            openai_sse_gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    answer_parts: List[str] = []
+    thought_parts: List[str] = []
+    last_usage: Optional[Dict[str, int]] = None
+    async for chunk in stream_turn_chunks(gemini_body, model_name):
+        if chunk.get("usageMetadata"):
+            last_usage = chunk["usageMetadata"]
+        cands = chunk.get("candidates") or []
+        if not cands:
+            continue
+        parts = (cands[0].get("content") or {}).get("parts") or []
+        for p in parts:
+            if not isinstance(p, dict):
+                continue
+            txt = p.get("text") or ""
+            if not txt:
+                continue
+            if p.get("thought"):
+                thought_parts.append(txt)
+            else:
+                answer_parts.append(txt)
+
+    return JSONResponse(
+        build_openai_chat_completion(
+            model=model_name,
+            content="".join(answer_parts),
+            reasoning_content="".join(thought_parts),
+            usage_metadata=last_usage,
+            completion_id=completion_id,
+        )
+    )
+
+
+@app.get("/v1beta/models/{model_name}")
+@app.get("/v1/models/{model_name}")
+async def get_gemini_model(model_name: str, request: Request) -> JSONResponse:
+    verify_api_auth(request)
+    for m in DEFAULT_MODELS:
+        if m["name"] == f"models/{model_name}" or m["name"] == model_name:
+            return JSONResponse(m)
+    return JSONResponse(
+        {
+            "name": f"models/{model_name}",
+            "version": "1.0",
+            "displayName": f"Gemini Web Bridge ({model_name})",
+            "inputTokenLimit": 1048576,
+            "outputTokenLimit": 65536,
+            "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"],
+        }
+    )
+
+
+@app.post("/v1beta/models/{model_action:path}")
+@app.post("/v1/models/{model_action:path}")
+async def handle_gemini_model_action(model_action: str, request: Request):
+    verify_api_auth(request)
+    if ":" not in model_action:
+        raise HTTPException(status_code=404, detail="Unsupported model endpoint.")
+    model_name, action = model_action.rsplit(":", 1)
+    body = await request.json()
+
+    if action == "countTokens":
+        parsed = extract_latest_user_turn(body)
+        return JSONResponse({"totalTokens": estimate_tokens(parsed.text) + len(parsed.images) * 258})
+
+    if action == "streamGenerateContent":
+        alt = (request.query_params.get("alt") or "").lower()
+        if alt == "sse":
+            async def sse_gen() -> AsyncGenerator[str, None]:
+                async for chunk in stream_turn_chunks(body, model_name):
+                    yield format_sse_frame(chunk)
+
+            return StreamingResponse(
+                sse_gen(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
+        else:
+            # JSON array stream fallback
+            async def json_arr_gen() -> AsyncGenerator[str, None]:
+                yield "["
+                first = True
+                async for chunk in stream_turn_chunks(body, model_name):
+                    if not first:
+                        yield ",\n"
+                    first = False
+                    yield json.dumps(chunk, ensure_ascii=False)
+                yield "]"
+
+            return StreamingResponse(json_arr_gen(), media_type="application/json")
+
+    if action == "generateContent":
+        texts: List[str] = []
+        last_usage: Optional[Dict[str, int]] = None
+        async for chunk in stream_turn_chunks(body, model_name):
+            cands = chunk.get("candidates") or []
+            if cands:
+                parts = (cands[0].get("content") or {}).get("parts") or []
+                for p in parts:
+                    if isinstance(p, dict) and p.get("text") and not p.get("thought"):
+                        texts.append(p["text"])
+            if chunk.get("usageMetadata"):
+                last_usage = chunk["usageMetadata"]
+        return JSONResponse(
+            build_gemini_chunk(
+                "".join(texts),
+                finish_reason="STOP",
+                usage_metadata=last_usage,
+                model_version=model_name,
+            )
+        )
+
+    raise HTTPException(status_code=404, detail=f"Unknown Gemini action: {action}")
+
+
+# --------------------------------------------------------------- Extension WS
+
+
+@app.websocket("/ws/extension")
+async def extension_websocket(ws: WebSocket) -> None:
+    token = ws.query_params.get("token") or ""
+    if not token or not secrets.compare_digest(token, state.token):
+        await ws.close(code=4001, reason="Unauthorized")
+        return
+
+    await ws.accept()
+    profile_id = ws.query_params.get("profileId") or state.active_profile_id()
+    conn = ExtensionConnection(
+        ws=ws,
+        client_id="ext_" + uuid.uuid4().hex[:8],
+        profile_id=profile_id,
+    )
+    state.extensions[conn.client_id] = conn
+    logger.info("Extension connected: client_id=%s profile_id=%s", conn.client_id, conn.profile_id)
+    await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+
+    # Post-connect automation:
+    # 1) Immediately switch to configured default mode (e.g. Task) on a fresh /app page
+    # 2) Auto-sync official Gemini Web Usage limits shortly after connect
+    async def _initial_post_connect_sync(c: ExtensionConnection) -> None:
+        # Wait briefly for initial HELLO/editor_ready
+        for _ in range(15):
+            await asyncio.sleep(0.4)
+            if c.client_id not in state.extensions:
+                return
+            if c.editor_ready or c.url:
+                break
+
+        desired_mode = str(state.config.get("gemini_mode") or "task").lower()
+        if (
+            desired_mode in {"chat", "task"}
+            and c.chat_mode.lower() != desired_mode
+            and not state.turn_lock.locked()
+            and (not c.url or c.url.rstrip("/").endswith("/app"))
+        ):
+            for _attempt in range(4):
+                if c.client_id not in state.extensions or state.turn_lock.locked():
+                    break
+                if c.chat_mode.lower() == desired_mode:
+                    break
+                try:
+                    logger.info("Auto-switching fresh Gemini Web tab to default mode=%s (attempt %d)", desired_mode, _attempt + 1)
+                    resp = await state.send_ext_request(c, {"type": "SWITCH_CHAT_MODE", "target": desired_mode}, timeout_s=12.0)
+                    if resp and resp.get("ok"):
+                        c.chat_mode = str(resp.get("chatMode") or desired_mode.title())
+                        await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+                        break
+                except Exception as exc:
+                    logger.debug("Initial auto mode switch attempt failed: %s", exc)
+                await asyncio.sleep(1.2)
+
+        await asyncio.sleep(2.5)
+        if c.client_id not in state.extensions:
+            return
+        pid = c.profile_id or state.active_profile_id()
+        if pid in state.official_usage:
+            return
+        if state.turn_lock.locked():
+            return
+        try:
+            logger.info("Auto-syncing official Usage limits for profile=%s", pid)
+            await state.send_ext_request(c, {"type": "FETCH_OFFICIAL_USAGE"}, timeout_s=35.0)
+        except Exception as exc:
+            logger.debug("Initial auto usage sync skipped: %s", exc)
+
+    asyncio.create_task(_initial_post_connect_sync(conn))
+
+    try:
+        while True:
+            raw = await ws.receive_text()
+            try:
+                msg = json.loads(raw)
+            except Exception:
+                continue
+
+            conn.last_seen = time.time()
+            mtype = msg.get("type")
+            if mtype != "PING":
+                logger.info("WS <- ext (%s): type=%s req=%s turn=%s", conn.client_id, mtype, msg.get("requestId"), msg.get("turnId"))
+
+            if mtype == "PING":
+                await ws.send_text(json.dumps({"type": "PONG", "ts": time.time()}))
+                continue
+
+            if mtype == "HELLO":
+                if msg.get("clientId"):
+                    # Keep key stable in dict while updating metadata
+                    conn.version = str(msg.get("version") or conn.version)
+                if msg.get("profileId"):
+                    conn.profile_id = str(msg["profileId"])
+                if msg.get("tabId") is not None:
+                    conn.tab_id = msg.get("tabId")
+                if (
+                    msg.get("url") is not None
+                    or msg.get("conversationId") is not None
+                    or msg.get("conversationTitle") is not None
+                    or "isNewChat" in msg
+                ):
+                    _update_extension_conversation_meta(
+                        conn,
+                        url=str(msg["url"]) if msg.get("url") is not None else None,
+                        conversation_id=str(msg["conversationId"]) if msg.get("conversationId") is not None else None,
+                        conversation_title=str(msg["conversationTitle"]) if msg.get("conversationTitle") is not None else None,
+                        is_new_chat=msg.get("isNewChat") if "isNewChat" in msg else None,
+                    )
+                if msg.get("activeModel") is not None:
+                    conn.active_model = str(msg.get("activeModel") or "")
+                if msg.get("thinkingLevel") is not None:
+                    conn.thinking_level = str(msg.get("thinkingLevel") or "")
+                if msg.get("chatMode"):
+                    incoming_mode = str(msg.get("chatMode"))
+                    # Never let a stale fallback "Chat" overwrite "Task" while inside a /app/<id> conversation
+                    if not (
+                        conn.chat_mode == "Task"
+                        and incoming_mode == "Chat"
+                        and conn.url
+                        and not conn.url.rstrip("/").endswith("/app")
+                    ):
+                        conn.chat_mode = incoming_mode
+                if isinstance(msg.get("availableModels"), list) and msg["availableModels"]:
+                    conn.available_models = [str(x) for x in msg["availableModels"]]
+                if isinstance(msg.get("availableThinkingLevels"), list) and msg["availableThinkingLevels"]:
+                    conn.available_thinking_levels = [str(x) for x in msg["availableThinkingLevels"]]
+                if isinstance(msg.get("aaStats"), dict):
+                    conn.aa_stats = msg["aaStats"]
+                if isinstance(msg.get("userTurns"), int) and msg["userTurns"] > state.session.turn_count:
+                    # Auto-recognize existing turns if attached to an already-populated Gemini Web chat
+                    state.session.turn_count = msg["userTurns"]
+                    if state.session.est_input_tokens == 0:
+                        state.session.est_input_tokens = msg["userTurns"] * 1200
+                conn.editor_ready = bool(msg.get("editorReady", conn.editor_ready))
+                req_id = msg.get("requestId")
+                if req_id and req_id in state.pending_requests and not state.pending_requests[req_id].done():
+                    state.pending_requests[req_id].set_result(msg)
+                await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+                continue
+
+            if mtype == "OFFICIAL_USAGE":
+                pid = conn.profile_id or state.active_profile_id()
+                state.official_usage[pid] = msg
+                req_id = msg.get("requestId")
+                if req_id and req_id in state.pending_requests and not state.pending_requests[req_id].done():
+                    state.pending_requests[req_id].set_result(msg)
+                await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+                continue
+
+            if mtype == "QUOTA_NOTICE":
+                pid = conn.profile_id or state.active_profile_id()
+                state.quota_notices[pid] = {
+                    "message": msg.get("message", ""),
+                    "resetAt": msg.get("resetAt", ""),
+                    "ts": datetime.now().isoformat(timespec="seconds"),
+                }
+                await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+                continue
+
+            if mtype in {"MODELS_LIST", "THINKING_RESULT", "CHAT_MODE_RESULT", "CONVERSATIONS_LIST", "CONVERSATION_OPENED", "CONVERSATION_PROGRESS", "STOP_TURN_RESULT", "DOM_INSPECT_RESULT", "NEW_CHAT_DONE", "UPLOAD_RESULT", "GENERATED_FILES_LIST", "DOWNLOAD_FILES_RESULT", "RELOAD_ACK", "COMMAND_ERROR"}:
+                if mtype == "MODELS_LIST":
+                    if msg.get("activeModel"):
+                        conn.active_model = str(msg["activeModel"])
+                    if isinstance(msg.get("models"), list) and msg["models"]:
+                        conn.available_models = [str(x) for x in msg["models"]]
+                elif mtype == "THINKING_RESULT":
+                    if msg.get("thinkingLevel"):
+                        conn.thinking_level = str(msg["thinkingLevel"])
+                    if msg.get("activeModel"):
+                        conn.active_model = str(msg["activeModel"])
+                    if isinstance(msg.get("levels"), list) and msg["levels"]:
+                        conn.available_thinking_levels = [str(x) for x in msg["levels"]]
+                elif mtype == "CHAT_MODE_RESULT" and msg.get("chatMode"):
+                    conn.chat_mode = str(msg["chatMode"])
+                req_id = msg.get("requestId")
+                if req_id and req_id in state.pending_requests and not state.pending_requests[req_id].done():
+                    state.pending_requests[req_id].set_result(msg)
+                await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+                continue
+
+            # Turn-scoped streaming events
+            turn_id = msg.get("turnId")
+            if turn_id and turn_id in state.active_turn_queues:
+                await state.active_turn_queues[turn_id].put(msg)
+
+    except WebSocketDisconnect:
+        logger.info("Extension disconnected: client_id=%s", conn.client_id)
+    except Exception as exc:
+        logger.warning("Extension WS error (%s): %s", conn.client_id, exc)
+    finally:
+        state.extensions.pop(conn.client_id, None)
+        await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+
+
+# --------------------------------------------------------------- Companion UI
+
+
+@app.get("/")
+async def companion_index() -> FileResponse:
+    index_file = STATIC_DIR / "index.html"
+    if not index_file.exists():
+        raise HTTPException(status_code=404, detail="Companion UI not built yet.")
+    resp = FileResponse(str(index_file))
+    resp.set_cookie(
+        key=COMPANION_COOKIE_NAME,
+        value=derive_companion_session_token(state.token),
+        httponly=True,
+        samesite="strict",
+        path="/",
+    )
+    return resp
+
+
+@app.get("/media/{filename}")
+async def serve_media(filename: str) -> FileResponse:
+    target = state.media_store.resolve_safe_path(filename)
+    if not target:
+        raise HTTPException(status_code=404, detail="Media file not found.")
+    return FileResponse(str(target))
+
+
+@app.websocket("/ws/companion")
+async def companion_websocket(ws: WebSocket) -> None:
+    origin = ws.headers.get("origin")
+    if origin and not _trusted_companion_origin(origin):
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    state.companions.append(ws)
+    try:
+        await ws.send_text(json.dumps({"type": "STATE", "state": state.snapshot()}, ensure_ascii=False))
+        while True:
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if ws in state.companions:
+            state.companions.remove(ws)
+
+
+@app.get("/api/health")
+async def api_health() -> JSONResponse:
+    return JSONResponse(
+        {
+            "ok": True,
+            "version": BRIDGE_VERSION,
+            "min_extension_version": MIN_EXTENSION_VERSION,
+            "extension_connected": state.get_active_extension() is not None,
+            "active_profile": state.active_profile_id(),
+            "uptime_s": int(time.time() - state.started_at),
+        }
+    )
+
+
+@app.get("/api/update/check")
+async def api_update_check(force: bool = False) -> JSONResponse:
+    res = await asyncio.to_thread(
+        check_for_updates,
+        PROJECT_ROOT,
+        current_version=BRIDGE_VERSION,
+        config=state.config,
+        force=force,
+    )
+    return JSONResponse(res.to_dict())
+
+
+@app.post("/api/extension/reload")
+async def api_reload_extension() -> JSONResponse:
+    ext = state.get_active_extension()
+    if not ext:
+        raise HTTPException(status_code=503, detail="No Gemini browser extension connected.")
+    from bridge import wsl_proc
+    if wsl_proc.is_wsl():
+        try:
+            await asyncio.to_thread(wsl_proc.sync_wsl_extension_mirror, PROJECT_ROOT)
+        except Exception as exc:
+            logger.warning("Failed to sync WSL extension mirror before reload: %s", exc)
+    old_client_id = ext.client_id
+    old_version = ext.version
+    try:
+        resp = await state.send_ext_request(ext, {"type": "RELOAD_EXTENSION"}, timeout_s=5.0)
+    except Exception as exc:
+        return JSONResponse(
+            {
+                "ok": False,
+                "reloaded": False,
+                "reconnected": False,
+                "old_version": old_version,
+                "new_version": "",
+                "error": f"扩展重载请求失败或超时: {exc}（可手动在 edge://extensions 点击刷新）",
+            }
+        )
+    if not resp.get("ok"):
+        return JSONResponse(
+            {
+                "ok": False,
+                "reloaded": False,
+                "reconnected": False,
+                "old_version": old_version,
+                "new_version": "",
+                "error": str(resp.get("error") or "Extension rejected reload request."),
+            }
+        )
+
+    deadline = time.monotonic() + 10.0
+    reconnected = None
+    while time.monotonic() < deadline:
+        await asyncio.sleep(0.2)
+        cur = state.get_active_extension()
+        if cur is not None and cur.client_id != old_client_id and cur.version and cur.version != "unknown":
+            reconnected = cur
+            break
+
+    if reconnected is not None:
+        await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+        return JSONResponse(
+            {
+                "ok": True,
+                "reloaded": True,
+                "reconnected": True,
+                "old_version": old_version,
+                "new_version": reconnected.version,
+                "extension_outdated": is_extension_outdated(reconnected.version, MIN_EXTENSION_VERSION),
+            }
+        )
+    return JSONResponse(
+        {
+            "ok": True,
+            "reloaded": True,
+            "reconnected": False,
+            "old_version": old_version,
+            "new_version": "",
+            "error": "已触发扩展重载，但 10 秒内尚未检测到重连；请稍等数秒或检查扩展页。",
+        }
+    )
+
+
+@app.get("/api/state")
+async def api_state() -> JSONResponse:
+    return JSONResponse(state.snapshot())
+
+
+@app.post("/api/config")
+async def api_update_config(request: Request) -> JSONResponse:
+    patch = await request.json()
+    if not isinstance(patch, dict):
+        raise HTTPException(status_code=400, detail="Expected JSON object.")
+
+    for section in ("mcp_prefix", "media", "stream", "context_guard", "ui"):
+        if section in patch and isinstance(patch[section], dict):
+            cur = dict(state.config.get(section) or {})
+            cur.update(patch[section])
+            state.config[section] = cur
+    if "gemini_mode" in patch and str(patch["gemini_mode"]).lower() in {"chat", "task", "keep"}:
+        state.config["gemini_mode"] = str(patch["gemini_mode"]).lower()
+
+    # Keep active profile's app_name/chip_query aligned if edited
+    if "mcp_prefix" in patch:
+        pid = state.active_profile_id()
+        items = (state.config.get("profiles") or {}).get("items") or {}
+        if pid in items and isinstance(items[pid], dict):
+            if "app_name" in patch["mcp_prefix"]:
+                items[pid]["mcp_app_name"] = patch["mcp_prefix"]["app_name"]
+            if "chip_query" in patch["mcp_prefix"]:
+                items[pid]["chip_query"] = patch["mcp_prefix"]["chip_query"]
+
+    save_config(state.config)
+    snap = state.snapshot()
+    await state.broadcast_companion({"type": "STATE", "state": snap})
+    return JSONResponse(snap)
+
+
+@app.post("/api/profiles/add")
+async def api_add_profile(request: Request) -> JSONResponse:
+    body = await request.json()
+    raw_id = str(body.get("id") or "").strip()
+    label = str(body.get("label") or raw_id).strip()
+    if not raw_id or not re.match(r"^[a-zA-Z0-9_-]{1,32}$", raw_id):
+        raise HTTPException(status_code=400, detail="Profile ID must match ^[a-zA-Z0-9_-]{1,32}$.")
+
+    profiles = state.config.setdefault("profiles", {"root_dir": str(PROFILES_DIR), "active": "default", "items": {}})
+    items = profiles.setdefault("items", {})
+    mcp = state.config.get("mcp_prefix") or {}
+    items[raw_id] = {
+        "label": label or raw_id,
+        "mcp_app_name": str(body.get("mcp_app_name") or mcp.get("app_name") or "Local Shell Mcp"),
+        "chip_query": str(body.get("chip_query") or mcp.get("chip_query") or "Local"),
+    }
+    (PROFILES_DIR / raw_id).mkdir(parents=True, exist_ok=True)
+    save_config(state.config)
+    snap = state.snapshot()
+    await state.broadcast_companion({"type": "STATE", "state": snap})
+    return JSONResponse(snap)
+
+
+@app.post("/api/profiles/switch")
+async def api_switch_profile(request: Request) -> JSONResponse:
+    body = await request.json()
+    profile_id = str(body.get("id") or "").strip()
+    launch_browser = bool(body.get("launch", True))
+    if state.turn_lock.locked():
+        raise HTTPException(status_code=409, detail="Wait for the current response before switching accounts.")
+    profiles = state.config.get("profiles") or {}
+    items = profiles.get("items") or {}
+    if profile_id not in items:
+        raise HTTPException(status_code=404, detail=f"Unknown profile '{profile_id}'.")
+
+    if profile_id != state.active_profile_id():
+        # Reset session metrics & pending handoff brief so context never leaks across accounts.
+        state.session = SessionMetrics()
+    profiles["active"] = profile_id
+    state.config["profiles"] = profiles
+    (PROFILES_DIR / profile_id).mkdir(parents=True, exist_ok=True)
+    save_config(state.config)
+
+    from bridge import wsl_proc
+
+    launched = False
+    if launch_browser and sys.platform == "darwin":
+        switch_script = PROJECT_ROOT / "scripts" / "mac" / "switch-profile.sh"
+        if switch_script.exists():
+            try:
+                subprocess.Popen(
+                    [
+                        "bash",
+                        str(switch_script),
+                        "--profile",
+                        profile_id,
+                        "--skip-config-write",
+                    ],
+                    cwd=str(PROJECT_ROOT),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                launched = True
+            except Exception as exc:
+                logger.warning("Failed to launch switch-profile.sh: %s", exc)
+    elif launch_browser and wsl_proc.is_wsl():
+        switch_script = PROJECT_ROOT / "scripts" / "wsl" / "switch-profile.sh"
+        if switch_script.exists():
+            try:
+                subprocess.Popen(
+                    [
+                        "bash",
+                        str(switch_script),
+                        "--profile",
+                        profile_id,
+                        "--skip-config-write",
+                    ],
+                    cwd=str(PROJECT_ROOT),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                launched = True
+            except Exception as exc:
+                logger.warning("Failed to launch WSL switch-profile.sh: %s", exc)
+    elif launch_browser and os.name == "nt":
+        switch_script = PROJECT_ROOT / "scripts" / "Switch-Profile.ps1"
+        if switch_script.exists():
+            try:
+                subprocess.Popen(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        str(switch_script),
+                        "-Profile",
+                        profile_id,
+                        "-SkipConfigWrite",
+                    ],
+                    cwd=str(PROJECT_ROOT),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                launched = True
+            except Exception as exc:
+                logger.warning("Failed to launch Switch-Profile.ps1: %s", exc)
+
+    snap = state.snapshot()
+    await state.broadcast_companion({"type": "STATE", "state": snap})
+    return JSONResponse({"ok": True, "launched": launched, "state": snap})
+
+
+@app.post("/api/models/list")
+async def api_list_models() -> JSONResponse:
+    ext = state.get_active_extension()
+    if not ext:
+        raise HTTPException(status_code=503, detail="Extension not connected.")
+    resp = await state.send_ext_request(ext, {"type": "LIST_MODELS"}, timeout_s=15.0)
+    return JSONResponse({"ok": True, "result": resp, "state": state.snapshot()})
+
+
+@app.post("/api/models/switch")
+async def api_switch_model(request: Request) -> JSONResponse:
+    ext = state.get_active_extension()
+    if not ext:
+        raise HTTPException(status_code=503, detail="Extension not connected.")
+    body = await _read_optional_json(request)
+    target = str(body.get("target") or "").strip()
+    if not target:
+        raise HTTPException(status_code=400, detail="Missing target model name.")
+    resp = await state.send_ext_request(ext, {"type": "SWITCH_MODEL", "target": target}, timeout_s=15.0)
+    return JSONResponse({"ok": bool(resp.get("switched")), "result": resp, "state": state.snapshot()})
+
+
+async def _read_optional_json(request: Request) -> Dict[str, Any]:
+    raw = await request.body()
+    if not raw or not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Expected JSON object.")
+    return data
+
+
+@app.post("/api/thinking/switch")
+async def api_switch_thinking(request: Request) -> JSONResponse:
+    ext = state.get_active_extension()
+    if not ext:
+        raise HTTPException(status_code=503, detail="Extension not connected.")
+    body = await _read_optional_json(request)
+    target = str(body.get("target") or "").strip()
+    resp = await state.send_ext_request(ext, {"type": "SWITCH_THINKING", "target": target}, timeout_s=15.0)
+    return JSONResponse({"ok": bool(resp.get("ok")), "result": resp, "state": state.snapshot()})
+
+
+@app.post("/api/mode/switch")
+async def api_switch_chat_mode(request: Request) -> JSONResponse:
+    ext = state.get_active_extension()
+    if not ext:
+        raise HTTPException(status_code=503, detail="Extension not connected.")
+    body = await _read_optional_json(request)
+    target = str(body.get("target") or "").strip().lower()
+    if target not in {"chat", "task"}:
+        raise HTTPException(status_code=400, detail="Mode must be 'chat' or 'task'.")
+    resp = await state.send_ext_request(ext, {"type": "SWITCH_CHAT_MODE", "target": target}, timeout_s=12.0)
+    if resp.get("ok"):
+        ext.chat_mode = str(resp.get("chatMode") or target.title())
+        state.config["gemini_mode"] = target
+        save_config(state.config)
+        await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+    return JSONResponse({"ok": bool(resp.get("ok")), "result": resp, "state": state.snapshot()})
+
+
+def _find_macos_browser_pids(profile_dir: str) -> List[int]:
+    """Find main browser PIDs strictly matching --user-data-dir=<profile_dir> without --type=."""
+    from bridge.mac_proc import find_browser_pids_from_ps
+
+    try:
+        proc = subprocess.run(
+            ["ps", "-ax", "-o", "pid=,command="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except Exception as exc:
+        logger.warning("Failed to list processes on macOS: %s", exc)
+        return []
+
+    return find_browser_pids_from_ps(proc.stdout or "", profile_dir=Path(profile_dir))
+
+
+def _control_macos_browser_visibility(profile_dir: str, action: str) -> Dict[str, Any]:
+    """Hide/show/toggle dedicated Gemini browser windows on macOS via AppleScript (System Events)."""
+    pids = _find_macos_browser_pids(profile_dir)
+    if not pids:
+        return {
+            "ok": False,
+            "windows": 0,
+            "hidden": False,
+            "error": "未找到当前账号对应的专用 Gemini 浏览器进程。(No matching Gemini browser process found.)",
+        }
+
+    pid_list_as = ", ".join(str(p) for p in pids)
+    applescript = f"""
+set targetPids to {{{pid_list_as}}}
+set act to "{action}"
+set matchedProcs to 0
+set winCount to 0
+set hiddenNow to false
+tell application "System Events"
+    set matchingProcesses to {{}}
+    repeat with pidRef in targetPids
+        set targetPid to contents of pidRef
+        set matchingProcesses to matchingProcesses & (every application process whose unix id is targetPid)
+    end repeat
+    repeat with p in matchingProcesses
+        set matchedProcs to matchedProcs + 1
+        set isVis to visible of p
+        if act is "hide" or (act is "toggle" and isVis is true) then
+            set winCount to winCount + (count of windows of p)
+            set visible of p to false
+            set hiddenNow to true
+        else
+            set visible of p to true
+            set frontmost of p to true
+            set winCount to winCount + (count of windows of p)
+            try
+                repeat with w in windows of p
+                    set pos to position of w
+                    if (item 1 of pos) < -500 or (item 2 of pos) < -500 then
+                        set position of w to {{120, 60}}
+                    end if
+                end repeat
+            end try
+            set hiddenNow to false
+        end if
+    end repeat
+end tell
+return "PROCS=" & matchedProcs & ";COUNT=" & winCount & ";HIDDEN=" & hiddenNow
+"""
+    try:
+        proc = subprocess.run(
+            ["osascript", "-e", applescript],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except Exception as exc:
+        return {"ok": False, "windows": 0, "hidden": False, "error": str(exc)}
+
+    stderr = (proc.stderr or "").strip()
+    if proc.returncode != 0:
+        low_err = stderr.lower()
+        if any(
+            tok in low_err
+            for tok in ("-1719", "-25211", "not allowed assistive access", "assistive", "1002")
+        ):
+            return {
+                "ok": False,
+                "windows": 0,
+                "hidden": False,
+                "error": (
+                    "macOS 辅助功能权限未授权：请在「系统设置 -> 隐私与安全性 -> 辅助功能」"
+                    "中勾选当前终端（Terminal / iTerm2）或 Python 后重试。"
+                    " (macOS Accessibility permission required in System Settings -> Privacy & Security -> Accessibility.)"
+                ),
+            }
+        if any(tok in low_err for tok in ("-1743", "not authorized to send apple events", "not permitted")):
+            return {
+                "ok": False,
+                "windows": 0,
+                "hidden": False,
+                "error": (
+                    "macOS 自动化权限未授权：请在「系统设置 -> 隐私与安全性 -> 自动化」"
+                    "中允许当前终端（Terminal / iTerm2）或 Python 控制 System Events 后重试。"
+                    " (macOS Automation permission required for System Events in System Settings -> Privacy & Security -> Automation.)"
+                ),
+            }
+        return {
+            "ok": False,
+            "windows": 0,
+            "hidden": False,
+            "error": stderr or f"osascript exited with code {proc.returncode}",
+        }
+
+    out = (proc.stdout or "").strip()
+    m_procs = re.search(r"PROCS=(\d+)", out)
+    m_cnt = re.search(r"COUNT=(\d+)", out)
+    m_hid = re.search(r"HIDDEN=(true|false)", out, re.IGNORECASE)
+    procs = int(m_procs.group(1)) if m_procs else (int(m_cnt.group(1)) if m_cnt else 0)
+    win_count = int(m_cnt.group(1)) if m_cnt else 0
+    hidden = (m_hid.group(1).lower() == "true") if m_hid else False
+
+    if procs == 0:
+        return {
+            "ok": False,
+            "windows": 0,
+            "hidden": False,
+            "error": "未在 System Events 中找到对应的专用浏览器图形进程。(No controllable GUI browser process found.)",
+        }
+    if win_count == 0:
+        return {
+            "ok": False,
+            "windows": 0,
+            "hidden": hidden,
+            "error": "专用浏览器进程正在运行，但当前没有可控制的可见窗口（可能仍在启动中或已关闭全部窗口）。(Browser process is running, but no controllable window was found.)",
+        }
+    return {
+        "ok": True,
+        "windows": win_count,
+        "hidden": hidden,
+        "error": "",
+    }
+
+
+@app.post("/api/browser/visibility")
+async def api_browser_visibility(request: Request) -> JSONResponse:
+    """Hide or show the dedicated Gemini Engine browser window (Win32 on Windows, AppleScript on macOS)."""
+    body = await _read_optional_json(request)
+    action = str(body.get("action") or "toggle").lower()
+    if action not in {"hide", "show", "toggle"}:
+        raise HTTPException(status_code=400, detail="action must be hide, show, or toggle")
+
+    profile_id = state.active_profile_id()
+    configured_root = str((state.config.get("profiles") or {}).get("root_dir") or "").strip()
+    profiles_base = Path(configured_root) if configured_root else PROFILES_DIR
+    profile_dir = str((profiles_base / profile_id).resolve())
+
+    from bridge import wsl_proc
+
+    if sys.platform == "darwin":
+        return JSONResponse(await asyncio.to_thread(_control_macos_browser_visibility, profile_dir, action))
+
+    running_in_wsl = wsl_proc.is_wsl()
+    if os.name != "nt" and not running_in_wsl:
+        return JSONResponse({"ok": False, "windows": 0, "hidden": False, "error": "Window visibility control is supported on Windows, WSL, and macOS only."})
+
+    ps_exe = "powershell"
+    if running_in_wsl:
+        ps_found = wsl_proc.find_powershell_exe()
+        if not ps_found:
+            return JSONResponse({
+                "ok": False,
+                "windows": 0,
+                "hidden": False,
+                "error": "未找到 Windows powershell.exe（请确认 WSL 已启用 Windows Interop）。(Windows powershell.exe not found; ensure WSL interop is enabled.)",
+            })
+        ps_exe = ps_found
+        profile_dir = wsl_proc.resolve_wsl_windows_profile_dir(PROJECT_ROOT, profile_id, configured_root)
+        # Fast path: use resident pre-compiled PowerShell WinVis worker (~15ms vs ~2,500ms cold start)
+        worker = wsl_proc.get_win_worker()
+        if not os.environ.get("PYTEST_CURRENT_TEST") or worker.is_running():
+            wresp = await asyncio.to_thread(
+                worker.request,
+                {"op": "visibility", "profile_dir": profile_dir, "action": action},
+            )
+            if wresp is not None:
+                return JSONResponse({
+                    "ok": bool(wresp.get("ok")),
+                    "windows": int(wresp.get("windows") or 0),
+                    "hidden": bool(wresp.get("hidden")),
+                    "error": str(wresp.get("error") or ""),
+                })
+
+    # Find top-level windows belonging to msedge/chrome processes launched with this profile dir
+    ps_code = f"""
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public class WinVis {{
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll", EntryPoint="GetWindowLongPtr")] public static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
+    [DllImport("user32.dll", EntryPoint="SetWindowLongPtr")] public static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowTextLength(IntPtr hWnd);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+    public struct RECT {{ public int Left; public int Top; public int Right; public int Bottom; }}
+    public static void SetTaskbarVisible(IntPtr hWnd, bool showOnTaskbar) {{
+        const int GWL_EXSTYLE = -20;
+        const long WS_EX_TOOLWINDOW = 0x00000080L;
+        const long WS_EX_APPWINDOW = 0x00040000L;
+        long ex = GetWindowLongPtr64(hWnd, GWL_EXSTYLE).ToInt64();
+        if (showOnTaskbar) {{
+            ex = (ex & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW;
+        }} else {{
+            ex = (ex & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
+        }}
+        ShowWindow(hWnd, 0);
+        SetWindowLongPtr64(hWnd, GWL_EXSTYLE, new IntPtr(ex));
+        ShowWindow(hWnd, showOnTaskbar ? 9 : 4);
+    }}
+    public static List<IntPtr> FindForPids(HashSet<uint> pids) {{
+        var res = new List<IntPtr>();
+        EnumWindows((hWnd, lp) => {{
+            uint pid;
+            GetWindowThreadProcessId(hWnd, out pid);
+            if (pids.Contains(pid) && GetWindow(hWnd, 4) == IntPtr.Zero && GetWindowTextLength(hWnd) > 0) {{
+                var cls = new StringBuilder(128);
+                GetClassName(hWnd, cls, cls.Capacity);
+                if (!string.Equals(cls.ToString(), "Chrome_WidgetWin_1", StringComparison.Ordinal)) {{
+                    return true;
+                }}
+                // Require standard top-level frame style (WS_CAPTION) to exclude borderless IME/helper overlays
+                const int GWL_STYLE = -16;
+                const long WS_CAPTION = 0x00C00000L;
+                if ((GetWindowLongPtr64(hWnd, GWL_STYLE).ToInt64() & WS_CAPTION) != WS_CAPTION) {{
+                    return true;
+                }}
+                var title = new StringBuilder(256);
+                GetWindowText(hWnd, title, title.Capacity);
+                var titleStr = title.ToString();
+                if (titleStr.IndexOf("UIProxy", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    titleStr.IndexOf("Default IME", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    titleStr.IndexOf("MSCTFIME", StringComparison.OrdinalIgnoreCase) >= 0) {{
+                    return true;
+                }}
+                res.Add(hWnd);
+            }}
+            return true;
+        }}, IntPtr.Zero);
+        return res;
+    }}
+}}
+"@
+$target = '{profile_dir.replace("'", "''")}'
+$targetRe = [regex]::Escape($target) + '(?=["\\s]|$)'
+$pids = New-Object 'System.Collections.Generic.HashSet[uint32]'
+Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" | Where-Object {{
+    $_.CommandLine -and ($_.CommandLine -imatch $targetRe) -and $_.CommandLine -notlike '*--type=*'
+}} | ForEach-Object {{ [void]$pids.Add([uint32]$_.ProcessId) }}
+$wins = [WinVis]::FindForPids($pids)
+$act = '{action}'
+$shouldHide = ($act -eq 'hide')
+if ($act -eq 'toggle') {{
+    $anyOnScreen = $false
+    foreach ($h in $wins) {{
+        $r = New-Object WinVis+RECT
+        [void][WinVis]::GetWindowRect($h, [ref]$r)
+        # Only treat as off-screen when BOTH X and Y are pushed far negative (safe with left-side secondary monitors)
+        $isOffScreen = ($r.Left -lt -2000) -and ($r.Top -lt -2000)
+        if ((-not $isOffScreen) -and [WinVis]::IsWindowVisible($h)) {{
+            $anyOnScreen = $true
+            break
+        }}
+    }}
+    $shouldHide = $anyOnScreen
+}}
+$hiddenNow = $false
+foreach ($h in $wins) {{
+    if ($shouldHide) {{
+        # Hide completely from desktop AND Windows Taskbar (WS_EX_TOOLWINDOW) while keeping non-minimized/visible off-screen
+        # so Chromium stays 100% unthrottled in the background!
+        [WinVis]::SetTaskbarVisible($h, $false)
+        [void][WinVis]::SetWindowPos($h, [IntPtr]::Zero, -2400, -2400, 1280, 900, 0x0014)
+        $hiddenNow = $true
+    }} else {{
+        [WinVis]::SetTaskbarVisible($h, $true)
+        [void][WinVis]::SetWindowPos($h, [IntPtr]::Zero, 120, 60, 1280, 900, 0x0040)
+        [void][WinVis]::SetForegroundWindow($h)
+        $hiddenNow = $false
+    }}
+}}
+Write-Output ("COUNT=" + $wins.Count + ";HIDDEN=" + $hiddenNow)
+"""
+    try:
+        # Use UTF-16LE Base64 -EncodedCommand so Chinese paths (e.g. 网页端) are 100% encoding-safe on Windows
+        encoded = base64.b64encode(ps_code.encode("utf-16-le")).decode("ascii")
+        run_kwargs: Dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "timeout": 10,
+        }
+        if os.name == "nt":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        elif Path("/mnt/c").is_dir():
+            run_kwargs["cwd"] = "/mnt/c"
+        proc = subprocess.run(
+            [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+            **run_kwargs,
+        )
+        out = (proc.stdout or "").strip()
+        m_cnt = re.search(r"COUNT=(\d+)", out)
+        m_hid = re.search(r"HIDDEN=(True|False)", out, re.IGNORECASE)
+        count = int(m_cnt.group(1)) if m_cnt else 0
+        hidden = (m_hid.group(1).lower() == "true") if m_hid else False
+        return JSONResponse({"ok": count > 0, "windows": count, "hidden": hidden, "error": "" if count > 0 else "No matching Gemini browser window found."})
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)})
+
+
+_ALLOWED_WSL_WIN_OPS = {"ping", "find_browser_pids", "launch_browser", "stop_browsers", "open_path"}
+_ALLOWED_WSL_BROWSER_EXES = {"msedge.exe", "chrome.exe"}
+_ALLOWED_WSL_WINDOW_STYLES = {"Normal", "Minimized", "Maximized", "Hidden"}
+
+
+def _norm_win_path(raw: str) -> str:
+    cleaned = raw.strip().replace("/", "\\")
+    while "\\\\" in cleaned[2:]:
+        cleaned = cleaned[:2] + cleaned[2:].replace("\\\\", "\\")
+    return cleaned.rstrip("\\").lower()
+
+
+def _is_win_subpath(child: str, parent: str) -> bool:
+    if not child or not parent:
+        return False
+    parts = [p for p in child.replace("/", "\\").split("\\") if p]
+    if ".." in parts:
+        return False
+    c_norm = _norm_win_path(child)
+    p_norm = _norm_win_path(parent)
+    if not c_norm or not p_norm:
+        return False
+    return c_norm == p_norm or c_norm.startswith(p_norm + "\\")
+
+
+def _validate_wsl_win_op(body: Dict[str, Any], wsl_proc_mod: Any) -> Dict[str, Any]:
+    op = str(body.get("op") or "").strip()
+    if op not in _ALLOWED_WSL_WIN_OPS:
+        raise HTTPException(status_code=400, detail=f"Unsupported op: {op}")
+
+    configured_root = str((state.config.get("profiles") or {}).get("root_dir") or "").strip()
+
+    if op == "ping":
+        return {"op": "ping"}
+
+    if op == "find_browser_pids":
+        return {
+            "op": "find_browser_pids",
+            "profile_dir": str(body.get("profile_dir") or "").strip(),
+            "profiles_root": str(body.get("profiles_root") or "").strip(),
+        }
+
+    if op == "launch_browser":
+        exe = str(body.get("exe") or "").strip()
+        if not exe or not wsl_proc_mod.is_windows_drive_path(exe):
+            raise HTTPException(status_code=400, detail="launch_browser requires a valid Windows drive executable path.")
+        exe_name = exe.replace("/", "\\").rsplit("\\", 1)[-1].lower()
+        if exe_name not in _ALLOWED_WSL_BROWSER_EXES:
+            raise HTTPException(status_code=400, detail=f"Disallowed browser executable: {exe_name}")
+        win_style = str(body.get("window_style") or "Normal").strip() or "Normal"
+        if win_style not in _ALLOWED_WSL_WINDOW_STYLES:
+            raise HTTPException(status_code=400, detail=f"Invalid window_style: {win_style}")
+        pdir = str(body.get("profile_dir") or "").strip()
+        expected_root = wsl_proc_mod.resolve_wsl_windows_profiles_root(PROJECT_ROOT, configured_root)
+        if not pdir or not _is_win_subpath(pdir, expected_root):
+            raise HTTPException(status_code=400, detail="profile_dir must stay within the configured profiles root.")
+        raw_args = body.get("args")
+        if raw_args is None:
+            args_list: List[str] = []
+        elif isinstance(raw_args, list) and all(isinstance(a, str) for a in raw_args):
+            args_list = list(raw_args)
+            for a in args_list:
+                if a.lower().startswith("--user-data-dir="):
+                    udd = a.split("=", 1)[1].strip()
+                    if _norm_win_path(udd) != _norm_win_path(pdir):
+                        raise HTTPException(status_code=400, detail="--user-data-dir must match profile_dir.")
+        else:
+            raise HTTPException(status_code=400, detail="args must be a list of strings.")
+        return {
+            "op": "launch_browser",
+            "exe": exe,
+            "profile_dir": pdir,
+            "args": args_list,
+            "window_style": win_style,
+        }
+
+    if op == "stop_browsers":
+        proot = str(body.get("profiles_root") or "").strip()
+        expected_root = wsl_proc_mod.resolve_wsl_windows_profiles_root(PROJECT_ROOT, configured_root)
+        if not proot or _norm_win_path(proot) != _norm_win_path(expected_root):
+            raise HTTPException(status_code=400, detail="profiles_root must match this project's profiles root.")
+        return {"op": "stop_browsers", "profiles_root": proot}
+
+    if op == "open_path":
+        target = str(body.get("path") or "").strip()
+        if not target:
+            raise HTTPException(status_code=400, detail="Missing path.")
+        host = str(state.config.get("host") or "127.0.0.1")
+        port = int(state.config.get("port") or 18765)
+        allowed_urls = {
+            f"http://{host}:{port}",
+            f"http://127.0.0.1:{port}",
+            f"http://localhost:{port}",
+        }
+        if target.rstrip("/") in allowed_urls:
+            return {"op": "open_path", "path": target}
+        media_win_root = wsl_proc_mod.wsl_to_windows_path(MEDIA_DIR)
+        if media_win_root and _is_win_subpath(target, media_win_root):
+            return {"op": "open_path", "path": target}
+        raise HTTPException(status_code=400, detail="open_path is restricted to the local Companion URL or bridge media files.")
+
+    raise HTTPException(status_code=400, detail=f"Unsupported op: {op}")
+
+
+@app.post("/api/wsl/win-op")
+async def api_wsl_win_op(request: Request) -> JSONResponse:
+    """Fast local RPC bridge to the resident Windows PowerShell worker on WSL (~10ms)."""
+    from bridge import wsl_proc
+
+    verify_api_auth(request)
+    if not wsl_proc.is_wsl():
+        raise HTTPException(status_code=400, detail="Only available on WSL.")
+    body = await _read_optional_json(request)
+    validated = _validate_wsl_win_op(body, wsl_proc)
+    resp = await asyncio.to_thread(wsl_proc.get_win_worker().request, validated)
+    if resp is None:
+        return JSONResponse({"ok": False, "error": "Resident Windows worker unavailable."})
+    return JSONResponse(resp)
+
+
+@app.post("/api/turn/stop")
+async def api_stop_turn() -> JSONResponse:
+    """Force-abort the active Gemini Web generation (clicks Stop button + unblocks active turn)."""
+    ext = state.get_active_extension()
+    # Immediately wake any waiting turn queue with TURN_ERROR so turn_lock releases cleanly
+    for tid, q in list(state.active_turn_queues.items()):
+        try:
+            await q.put({"type": "TURN_ERROR", "turnId": tid, "code": "interrupted", "error": "Interrupted by user"})
+        except Exception:
+            pass
+    clicked = False
+    if ext is not None:
+        try:
+            resp = await state.send_ext_request(ext, {"type": "STOP_TURN"}, timeout_s=5.0)
+            clicked = bool(resp.get("clickedStop"))
+        except Exception:
+            pass
+    return JSONResponse({"ok": True, "clicked_stop": clicked})
+
+
+@app.post("/api/debug/dom")
+async def api_debug_dom(request: Request) -> JSONResponse:
+    ext = state.get_active_extension()
+    if not ext:
+        raise HTTPException(status_code=503, detail="Extension not connected.")
+    body = await _read_optional_json(request)
+    resp = await state.send_ext_request(ext, {"type": "INSPECT_DOM", "action": body.get("action", "summary")}, timeout_s=15.0)
+    return JSONResponse(resp)
+
+
+@app.post("/api/usage/refresh")
+async def api_refresh_usage() -> JSONResponse:
+    ext = state.get_active_extension()
+    if not ext:
+        raise HTTPException(status_code=503, detail="Extension not connected.")
+    resp = await state.send_ext_request(ext, {"type": "FETCH_OFFICIAL_USAGE"}, timeout_s=35.0)
+    return JSONResponse({"ok": True, "official_usage": resp, "state": state.snapshot()})
+
+
+@app.post("/api/session/new")
+async def api_new_chat() -> JSONResponse:
+    ext = state.get_active_extension()
+    if not ext:
+        raise HTTPException(status_code=503, detail="Extension not connected.")
+    async with state.turn_lock:
+        resp = await state.send_ext_request(ext, {"type": "NEW_CHAT"}, timeout_s=20.0)
+        if resp.get("ok"):
+            _reset_extension_to_new_chat(ext, str(resp.get("url") or ""))
+            state.session.reset()
+            state.session.pending_handoff_brief = ""
+    # Re-apply configured default Chat/Task mode on the fresh chat (see helper).
+    if resp.get("ok"):
+        await apply_default_mode_to_new_chat(ext)
+    snap = state.snapshot()
+    await state.broadcast_companion({"type": "STATE", "state": snap})
+    return JSONResponse({"ok": bool(resp.get("ok")), "state": snap})
+
+
+@app.post("/api/session/handoff")
+async def api_handoff() -> JSONResponse:
+    ext = state.get_active_extension()
+    if not ext:
+        raise HTTPException(status_code=503, detail="Extension not connected.")
+    if state.turn_lock.locked():
+        raise HTTPException(status_code=429, detail="Busy generating another turn.")
+    async with state.turn_lock:
+        ok, summary_or_err, handoff_path = await perform_handoff(ext)
+    return JSONResponse(
+        {
+            "ok": ok,
+            "summary": summary_or_err if ok else "",
+            "error": "" if ok else summary_or_err,
+            "handoff_path": handoff_path,
+            "state": state.snapshot(),
+        }
+    )
+
+
+@app.get("/api/media")
+async def api_list_media() -> JSONResponse:
+    return JSONResponse({"items": state.media_store.list_media()})
+
+
+@app.get("/api/progress")
+@app.get("/api/live")
+async def api_conversation_progress(target: str = "", full: bool = False, open_if_closed: bool = True) -> JSONResponse:
+    report = await query_conversation_progress(target=target, full=full, open_if_closed=open_if_closed)
+    return JSONResponse(report)
+
+
+@app.get("/api/files/remote")
+async def api_list_remote_files() -> JSONResponse:
+    ext = state.get_active_extension()
+    if not ext:
+        raise HTTPException(status_code=503, detail="Extension not connected.")
+    resp = await state.send_ext_request(ext, {"type": "LIST_GENERATED_FILES"}, timeout_s=20.0)
+    return JSONResponse(
+        {
+            "ok": bool(resp.get("ok", True)),
+            "files": resp.get("files") or [],
+            "error": resp.get("error") or "",
+        }
+    )
+
+
+@app.post("/api/files/download")
+async def api_download_remote_files(request: Request) -> JSONResponse:
+    ext = state.get_active_extension()
+    if not ext:
+        raise HTTPException(status_code=503, detail="Extension not connected.")
+    body = await _read_optional_json(request)
+    selector = body.get("selector")
+    if not isinstance(selector, dict):
+        target = str(body.get("target") or "latest").strip()
+        op, parsed_sel = _parse_download_selector(target)
+        selector = {"mode": "latest"} if op == "list" else parsed_sel
+    async with state.download_lock:
+        resp = await state.send_ext_request(
+            ext,
+            {"type": "DOWNLOAD_GENERATED_FILES", "selector": selector},
+            timeout_s=90.0,
+        )
+    saved_recs = await _save_extension_files(resp.get("files") or [])
+    errors = [str(e) for e in (resp.get("errors") or []) if e]
+    if saved_recs:
+        await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+    return JSONResponse(
+        {
+            "ok": len(saved_recs) > 0,
+            "files": saved_recs,
+            "matched_count": int(resp.get("matchedCount") or len(saved_recs)),
+            "errors": errors,
+            "error": "" if saved_recs else str(resp.get("error") or (errors[0] if errors else "No matching generated files found.")),
+            "state": state.snapshot(),
+        }
+    )
+
+
+@app.post("/api/media/upload")
+async def api_upload_media(
+    file: UploadFile = File(...),
+    inject: bool = Form(True),
+) -> JSONResponse:
+    raw = await file.read(MAX_ATTACH_BYTES + 1)
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty upload.")
+    if len(raw) > MAX_ATTACH_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Upload exceeds {MAX_ATTACH_BYTES // (1024 * 1024)} MB limit.",
+        )
+    mime = file.content_type or "image/png"
+    original_name = file.filename or "upload"
+    rec = state.media_store.save_bytes(
+        raw, mime_type=mime, source="upload", alt=original_name,
+        original_filename=original_name,
+    )
+    await state.broadcast_companion({"type": "MEDIA_ADDED", "item": rec})
+
+    # Images use @img:; any other document/archive uses @attach: (same upload pipe).
+    is_image = mime.lower().startswith("image/") or Path(rec["filename"]).suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+    kind = "image" if is_image else "attachment"
+
+    injected = False
+    inject_error = ""
+    if inject:
+        ext = state.get_active_extension()
+        if ext:
+            try:
+                resp = await state.send_ext_request(
+                    ext,
+                    {
+                        "type": "UPLOAD_ONLY",
+                        "images": [
+                            {
+                                "mimeType": mime,
+                                "dataBase64": base64.b64encode(raw).decode("ascii"),
+                                "filename": rec["filename"],
+                                "kind": kind,
+                            }
+                        ],
+                    },
+                    timeout_s=25.0,
+                )
+                injected = bool(resp.get("ok"))
+                inject_error = str(resp.get("error") or "")
+            except Exception as exc:
+                inject_error = str(exc)
+        else:
+            inject_error = "Extension not connected."
+
+    path_str = rec["path"]
+    cmd = "@img" if is_image else "@attach"
+    directive = f'{cmd}:"{path_str}"' if " " in path_str else f"{cmd}:{path_str}"
+    return JSONResponse(
+        {
+            "ok": True,
+            "item": rec,
+            "injected": injected,
+            "inject_error": inject_error,
+            "img_directive": directive,  # backward-compatible key name
+            "directive": directive,
+            "kind": kind,
+        }
+    )
+
+
+def open_local_path(path: Path) -> Tuple[bool, str]:
+    """Cross-platform helper to open a local file with the OS default application."""
+    try:
+        if sys.platform == "darwin":
+            subprocess.Popen(
+                ["open", str(path)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True, ""
+        if os.name == "nt" or hasattr(os, "startfile"):
+            os.startfile(str(path))  # type: ignore[attr-defined]
+            return True, ""
+        if sys.platform.startswith("linux"):
+            from bridge import wsl_proc
+            if wsl_proc.is_wsl():
+                win_path = wsl_proc.wsl_to_windows_path(path)
+                if win_path and wsl_proc.get_win_worker().is_running():
+                    wresp = wsl_proc.get_win_worker().request({"op": "open_path", "path": win_path})
+                    if wresp and wresp.get("ok"):
+                        return True, ""
+                cmd_exe = wsl_proc.find_cmd_exe()
+                if win_path and cmd_exe:
+                    popen_kw: Dict[str, Any] = {
+                        "stdout": subprocess.DEVNULL,
+                        "stderr": subprocess.DEVNULL,
+                    }
+                    if Path("/mnt/c").is_dir():
+                        popen_kw["cwd"] = "/mnt/c"
+                    subprocess.Popen([cmd_exe, "/c", "start", "", win_path], **popen_kw)
+                    return True, ""
+            subprocess.Popen(
+                ["xdg-open", str(path)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True, ""
+        return False, f"Unsupported platform for opening local files: {sys.platform}"
+    except Exception as exc:
+        return False, str(exc)
+
+
+@app.post("/api/media/open")
+async def api_open_media(request: Request) -> JSONResponse:
+    body = await _read_optional_json(request)
+    filename = str(body.get("filename") or "")
+    target = state.media_store.resolve_safe_path(filename)
+    if not target:
+        raise HTTPException(status_code=404, detail="Media file not found.")
+    ok, err = await asyncio.to_thread(open_local_path, target)
+    if ok:
+        return JSONResponse({"ok": True})
+    return JSONResponse({"ok": False, "error": err or "Failed to open media file"})
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    cfg = load_config()
+    host = str(cfg.get("host") or "127.0.0.1")
+    port = int(cfg.get("port") or 18765)
+    pid_path = LOGS_DIR / "bridge.pid"
+    pid_path.write_text(str(os.getpid()), encoding="utf-8")
+    # Disable Uvicorn access_log so WebSocket URLs containing ?token=... are never logged.
+    # ws_max_size: base64 of a 50MB @attach: file is ~67MB, so raise uvicorn's 16MB default.
+    uvicorn.run(
+        app,
+        host=host,
+        port=port,
+        log_level="warning",
+        access_log=False,
+        ws_max_size=96 * 1024 * 1024,
+    )

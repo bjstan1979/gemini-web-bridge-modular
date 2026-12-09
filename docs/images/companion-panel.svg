@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="460" height="690" viewBox="0 0 460 690">
+  <defs>
+    <style>
+      .sans { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; }
+      .mono { font-family: 'Cascadia Code', 'Consolas', monospace; }
+    </style>
+  </defs>
+  <!-- Background -->
+  <rect x="0" y="0" width="460" height="690" rx="14" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- Header Card -->
+  <rect x="14" y="14" width="432" height="72" rx="10" fill="#172033" stroke="#26334d" stroke-width="1"/>
+  <circle cx="30" cy="36" r="5" fill="#22c55e"/>
+  <text x="44" y="41" fill="#f8fafc" font-size="14.5" font-weight="700" class="sans">Gemini Web Bridge Companion</text>
+  <text x="30" y="68" fill="#64748b" font-size="11.5" class="mono">https://gemini.google.com/app</text>
+  <!-- Header Pills -->
+  <rect x="278" y="24" width="66" height="24" rx="12" fill="#3b2f63"/>
+  <text x="311" y="40" text-anchor="middle" fill="#c4b5fd" font-size="11" font-weight="600" class="sans">Show Web</text>
+  <rect x="350" y="24" width="38" height="24" rx="12" fill="#1e293b" stroke="#334155"/>
+  <text x="369" y="40" text-anchor="middle" fill="#cbd5e1" font-size="11" class="sans">中文</text>
+  <rect x="394" y="24" width="42" height="24" rx="12" fill="#14532d"/>
+  <text x="415" y="40" text-anchor="middle" fill="#86efac" font-size="11" font-weight="600" class="mono">AA:8</text>
+
+  <!-- Card 1: Profile, Model, Thinking, Mode -->
+  <rect x="14" y="98" width="432" height="176" rx="10" fill="#172033" stroke="#26334d" stroke-width="1"/>
+  <text x="28" y="120" fill="#94a3b8" font-size="12" font-weight="600" class="sans">Account Profile, Model &amp; Mode</text>
+
+  <text x="28" y="148" fill="#94a3b8" font-size="12" class="sans">Profile</text>
+  <rect x="84" y="130" width="218" height="28" rx="6" fill="#0f172a" stroke="#334155"/>
+  <text x="96" y="148" fill="#e2e8f0" font-size="12" class="sans">default (Main Account)</text>
+  <rect x="310" y="130" width="60" height="28" rx="6" fill="#2563eb"/>
+  <text x="340" y="148" text-anchor="middle" fill="#ffffff" font-size="12" font-weight="600" class="sans">Switch</text>
+  <rect x="376" y="130" width="56" height="28" rx="6" fill="#1e293b" stroke="#334155"/>
+  <text x="404" y="148" text-anchor="middle" fill="#cbd5e1" font-size="12" class="sans">+ Add</text>
+
+  <text x="28" y="184" fill="#94a3b8" font-size="12" class="sans">Model</text>
+  <rect x="84" y="166" width="248" height="28" rx="6" fill="#0f172a" stroke="#334155"/>
+  <text x="96" y="184" fill="#e2e8f0" font-size="12" class="sans">Neon (Deeper analysis / Code)</text>
+  <rect x="340" y="166" width="56" height="28" rx="6" fill="#2563eb"/>
+  <text x="368" y="184" text-anchor="middle" fill="#ffffff" font-size="12" font-weight="600" class="sans">Apply</text>
+  <rect x="402" y="166" width="30" height="28" rx="6" fill="#1e293b" stroke="#334155"/>
+  <text x="417" y="185" text-anchor="middle" fill="#cbd5e1" font-size="13" class="sans">↻</text>
+
+  <text x="28" y="220" fill="#94a3b8" font-size="12" class="sans">Thinking</text>
+  <rect x="84" y="202" width="348" height="28" rx="6" fill="#0f172a" stroke="#334155"/>
+  <text x="142" y="220" text-anchor="middle" fill="#94a3b8" font-size="12" class="sans">Low</text>
+  <rect x="200" y="204" width="114" height="24" rx="5" fill="#2563eb"/>
+  <text x="257" y="220" text-anchor="middle" fill="#ffffff" font-size="12" font-weight="600" class="sans">Medium</text>
+  <text x="374" y="220" text-anchor="middle" fill="#94a3b8" font-size="12" class="sans">High</text>
+
+  <text x="28" y="256" fill="#94a3b8" font-size="12" class="sans">Mode</text>
+  <rect x="84" y="238" width="348" height="28" rx="6" fill="#0f172a" stroke="#334155"/>
+  <text x="171" y="256" text-anchor="middle" fill="#94a3b8" font-size="12" class="sans">Chat</text>
+  <rect x="258" y="240" width="172" height="24" rx="5" fill="#2563eb"/>
+  <text x="344" y="256" text-anchor="middle" fill="#ffffff" font-size="12" font-weight="600" class="sans">Task (Autonomous)</text>
+
+  <!-- Card 2: Context Guard -->
+  <rect x="14" y="286" width="432" height="108" rx="10" fill="#172033" stroke="#26334d" stroke-width="1"/>
+  <text x="28" y="308" fill="#94a3b8" font-size="12" font-weight="600" class="sans">Session Context Guard</text>
+  <text x="432" y="308" text-anchor="end" fill="#60a5fa" font-size="11.5" class="mono">3 turns · ~6K / 250K</text>
+  <rect x="28" y="320" width="404" height="8" rx="4" fill="#0f172a"/>
+  <rect x="28" y="320" width="42" height="8" rx="4" fill="#22c55e"/>
+  <text x="28" y="346" fill="#64748b" font-size="11.5" class="sans">Tool cards: 2</text>
+  <rect x="312" y="335" width="14" height="14" rx="3" fill="#2563eb"/>
+  <text x="319" y="346" text-anchor="middle" fill="#ffffff" font-size="11" class="sans">✓</text>
+  <text x="332" y="346" fill="#cbd5e1" font-size="11.5" class="sans">Auto Handoff</text>
+  <rect x="28" y="356" width="196" height="28" rx="6" fill="#6d28d9"/>
+  <text x="126" y="374" text-anchor="middle" fill="#ffffff" font-size="12" font-weight="600" class="sans">Handoff Rollover (/handoff)</text>
+  <rect x="236" y="356" width="196" height="28" rx="6" fill="#1e293b" stroke="#334155"/>
+  <text x="334" y="374" text-anchor="middle" fill="#e2e8f0" font-size="12" class="sans">New Chat (/new)</text>
+
+  <!-- Card 3: Official Usage & Ledger -->
+  <rect x="14" y="406" width="432" height="134" rx="10" fill="#172033" stroke="#26334d" stroke-width="1"/>
+  <text x="28" y="428" fill="#94a3b8" font-size="12" font-weight="600" class="sans">Official Usage &amp; Local Ledger</text>
+  <rect x="332" y="414" width="100" height="22" rx="5" fill="#1e293b" stroke="#334155"/>
+  <text x="382" y="429" text-anchor="middle" fill="#cbd5e1" font-size="11" class="sans">Sync Official</text>
+  <rect x="28" y="442" width="196" height="64" rx="8" fill="#0f172a" stroke="#1e293b"/>
+  <text x="40" y="460" fill="#94a3b8" font-size="11" class="sans">Current Window (Official)</text>
+  <text x="40" y="484" fill="#22c55e" font-size="18" font-weight="700" class="mono">15%</text>
+  <text x="40" y="499" fill="#64748b" font-size="10.5" class="sans">Resets at 7:30 PM</text>
+  <rect x="236" y="442" width="196" height="64" rx="8" fill="#0f172a" stroke="#1e293b"/>
+  <text x="248" y="460" fill="#94a3b8" font-size="11" class="sans">Weekly Limit (Official)</text>
+  <text x="248" y="484" fill="#22c55e" font-size="18" font-weight="700" class="mono">4%</text>
+  <text x="248" y="499" fill="#64748b" font-size="10.5" class="sans">Resets next week</text>
+  <text x="28" y="528" fill="#64748b" font-size="11.5" class="sans">Auto-sync every 5 min · Rolling 5h: 12 turns · Today: 12 turns</text>
+
+  <!-- Card 4: MCP Hot-Switch -->
+  <rect x="14" y="552" width="432" height="124" rx="10" fill="#172033" stroke="#26334d" stroke-width="1"/>
+  <text x="28" y="574" fill="#94a3b8" font-size="12" font-weight="600" class="sans">MCP Connector Auto-Prefix (Hot-Switchable)</text>
+  <rect x="28" y="586" width="404" height="28" rx="6" fill="#0f172a" stroke="#334155"/>
+  <text x="95" y="604" text-anchor="middle" fill="#94a3b8" font-size="12" class="sans">Always</text>
+  <rect x="163" y="588" width="134" height="24" rx="5" fill="#2563eb"/>
+  <text x="230" y="604" text-anchor="middle" fill="#ffffff" font-size="12" font-weight="600" class="sans">First Turn</text>
+  <text x="364" y="604" text-anchor="middle" fill="#94a3b8" font-size="12" class="sans">Manual (/mcp)</text>
+
+  <text x="28" y="644" fill="#94a3b8" font-size="11.5" class="sans">App Name</text>
+  <rect x="96" y="626" width="166" height="28" rx="6" fill="#0f172a" stroke="#334155"/>
+  <text x="106" y="644" fill="#e2e8f0" font-size="12" class="mono">Local Shell Mcp</text>
+  <text x="272" y="644" fill="#94a3b8" font-size="11.5" class="sans">Query</text>
+  <rect x="314" y="626" width="118" height="28" rx="6" fill="#0f172a" stroke="#334155"/>
+  <text x="324" y="644" fill="#e2e8f0" font-size="12" class="mono">Local</text>
+</svg>

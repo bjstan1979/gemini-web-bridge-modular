@@ -1,0 +1,37 @@
+# Python / Virtualenv
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local personal config, secrets & generated runtime bootstrap
+config.json
+secrets.json
+agy-session-settings.json
+WORK_ORDER.md
+extension/src/shared/bridge-bootstrap.js
+# ...but the token-free example template IS committed (fresh clones need it)
+!extension/src/shared/bridge-bootstrap.example.js
+
+# Browser profiles (Google login cookies & user data - NEVER commit!)
+profiles/
+
+# Personal VPS / machine-specific skills (keep generic skills only)
+gemini-skills/oci-vps-ops/
+gemini-skills/oci-vps-ops.zip
+gemini-skills/agy-all-in-one/
+
+# Runtime logs, saved media, goal state, and session handoffs
+logs/
+media/
+handoffs/
+goals/
+
+# Windows shortcuts (generated locally by Install.ps1)
+*.lnk
+
+# macOS Finder metadata
+.DS_Store
+
+# Local Bilibili promo video production workspace
+promo-video/

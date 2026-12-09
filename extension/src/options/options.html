@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Always Allow · 设置</title>
+  <link rel="stylesheet" href="options.css" />
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="brand-icon" aria-hidden="true">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            <path d="m9 12 2 2 4-4"/>
+          </svg>
+        </span>
+        <div class="brand-meta">
+          <h1>Always Allow</h1>
+          <span class="scope-tag">自动确认引擎 · v1.3.0</span>
+        </div>
+      </div>
+
+      <nav class="nav" id="sideNav" aria-label="设置导航">
+        <button class="nav-item active" data-pane="rules" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="7" height="7" rx="1"/>
+            <rect x="14" y="3" width="7" height="7" rx="1"/>
+            <rect x="14" y="14" width="7" height="7" rx="1"/>
+            <rect x="3" y="14" width="7" height="7" rx="1"/>
+          </svg>
+          <span>规则与策略</span>
+        </button>
+        <button class="nav-item" data-pane="safety" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+          </svg>
+          <span>安全与防误触</span>
+        </button>
+        <button class="nav-item" data-pane="timing" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"/>
+            <polyline points="12 7 12 12 15 15"/>
+          </svg>
+          <span>时序与限流</span>
+        </button>
+        <button class="nav-item" data-pane="diagnostics" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="4 17 10 11 4 5"/>
+            <line x1="12" y1="19" x2="20" y2="19"/>
+          </svg>
+          <span>诊断与备份</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-foot">
+        <div class="sidebar-section-label">快捷状态</div>
+        <div id="globalBox" class="quick-switches"></div>
+        <div class="shortcut-note">
+          <span>快捷键切换</span>
+          <kbd>Alt+Shift+A</kbd>
+        </div>
+      </div>
+    </aside>
+
+    <div class="workspace">
+      <header class="topbar">
+        <div class="target-picker">
+          <label class="target-label" for="targetTab">目标页面</label>
+          <select id="targetTab" aria-label="目标已授权标签页"></select>
+          <button id="refreshTabs" class="icon-tool" type="button" title="刷新已授权标签页列表">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="23 4 23 10 17 10"/>
+              <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+            </svg>
+          </button>
+          <button id="openTargetTop" class="btn subtle sm" type="button">
+            <span>打开 Gemini</span>
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
+              <polyline points="15 3 21 3 21 9"/>
+              <line x1="10" y1="14" x2="21" y2="3"/>
+            </svg>
+          </button>
+        </div>
+
+        <div class="topbar-actions">
+          <span id="dirty" class="sync-pill">已同步</span>
+          <button id="reset" class="btn subtle sm" type="button">恢复默认</button>
+          <button id="save" class="btn primary sm" type="button">保存更改</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <section class="pane active" id="pane-rules">
+          <div class="pane-head">
+            <div>
+              <h2>规则与定位策略</h2>
+              <p>内置 Gemini 规则，支持按需添加其他站点并单独授权；未授权页面不会被注入或干扰。</p>
+            </div>
+            <button id="addRule" class="btn subtle sm" type="button">+ 新增规则</button>
+          </div>
+          <div id="rulesBox"></div>
+        </section>
+
+        <section class="pane" id="pane-safety">
+          <div class="pane-head">
+            <div>
+              <h2>安全与防误触</h2>
+              <p>在真实点击前依次校验容器归属、按钮数量、禁用词与用户悬停状态。</p>
+            </div>
+          </div>
+          <div id="safetyBox" class="panel-stack"></div>
+        </section>
+
+        <section class="pane" id="pane-timing">
+          <div class="pane-head">
+            <div>
+              <h2>时序与限流</h2>
+              <p>控制流式输出期间的扫描防抖、后台心跳、点击后校验重试及全局频率上限。</p>
+            </div>
+          </div>
+          <div id="timingBox" class="panel-stack"></div>
+        </section>
+
+        <section class="pane" id="pane-diagnostics">
+          <div class="pane-head">
+            <div>
+              <h2>诊断与配置备份</h2>
+              <p>对顶部选中的已授权标签页执行只读 DOM 检测，不触发任何真实点击。</p>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>页面命中测试</h3>
+                <p id="testTip">自动匹配启用规则并报告命中的按钮、容器数量以及被拦截的候选项。</p>
+              </div>
+              <div class="btnrow">
+                <button id="testBtn" class="btn primary sm" type="button">运行诊断测试</button>
+                <button id="openTarget" class="btn subtle sm" type="button">打开 Gemini</button>
+              </div>
+            </div>
+            <div class="console-wrap" id="consoleWrap" hidden>
+              <div class="console-bar">
+                <span>诊断输出</span>
+                <button id="copyLog" class="btn-link" type="button">复制 JSON</button>
+              </div>
+              <pre id="log" class="log"></pre>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>导入与导出</h3>
+                <p>将当前草稿保存为 JSON 文件，或从备份文件恢复配置（导入后需点击「保存更改」生效）。</p>
+              </div>
+              <div class="btnrow">
+                <button id="exportBtn" class="btn subtle sm" type="button">导出 JSON</button>
+                <label class="btn subtle sm file">
+                  导入 JSON
+                  <input type="file" id="importFile" accept="application/json,.json" hidden />
+                </label>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="../shared/config.js"></script>
+  <script src="../content/core.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>

@@ -1,0 +1,46 @@
+{
+  "host": "127.0.0.1",
+  "port": 18765,
+  "check_updates": true,
+  "ui": {
+    "language": "zh"
+  },
+  "gemini_mode": "task",
+  "profiles": {
+    "root_dir": "",
+    "active": "default",
+    "items": {
+      "default": {
+        "label": "Main Account",
+        "mcp_app_name": "Local Shell Mcp",
+        "chip_query": "Local"
+      }
+    }
+  },
+  "mcp_prefix": {
+    "mode": "manual",
+    "app_name": "Local Shell Mcp",
+    "chip_query": "Local",
+    "trigger_chip": true,
+    "fallback_plain_prefix": "@Local Shell Mcp ",
+    "extra_prefix": "",
+    "extra_prefix_scope": "first_turn"
+  },
+  "media": {
+    "auto_open_image": false,
+    "min_capture_px": 128
+  },
+  "stream": {
+    "settle_ms": 1000,
+    "turn_timeout_s": 600
+  },
+  "context_guard": {
+    "soft_warn_turns": 30,
+    "soft_warn_tokens": 120000,
+    "hard_warn_turns": 60,
+    "hard_warn_tokens": 250000,
+    "est_tokens_per_tool_card": 2000,
+    "auto_handoff": true,
+    "handoff_prompt": "Summarize our current session into a compact handoff brief (<1200 words) for a fresh chat: 1) Goal & constraints, 2) Completed actions & verified facts, 3) Pending items & open errors, 4) Immediate next step. Do not call any tools."
+  }
+}

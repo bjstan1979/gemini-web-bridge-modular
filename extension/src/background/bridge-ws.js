@@ -1,0 +1,1672 @@
+/*
+ * Gemini Web Local Bridge —— MV3 Service Worker WebSocket Client
+ * -----------------------------------------------------------------
+ * Runs inside the MV3 Service Worker (exempt from gemini.google.com page CSP).
+ * Maintains a persistent WebSocket to ws://127.0.0.1:18765/ws/extension with
+ * 20-second PING/PONG heartbeat + alarm watchdog + exponential backoff reconnect.
+ * Routes bridge commands to the active gemini.google.com tab and fetches cross-origin
+ * generated images (googleusercontent.com) with credentials.
+ */
+(function (root) {
+  'use strict';
+
+  const STORAGE_KEY = 'gemini_bridge_settings';
+  const KEEPALIVE_ALARM = 'gwb-ws-keepalive';
+  const HEARTBEAT_MS = 20000;
+  const MIN_BACKOFF_MS = 1000;
+  const MAX_BACKOFF_MS = 10000;
+  const MANIFEST_VERSION = (
+    typeof chrome !== 'undefined' &&
+    chrome.runtime &&
+    typeof chrome.runtime.getManifest === 'function' &&
+    chrome.runtime.getManifest().version
+  ) || '1.4.0';
+  const EXT_VERSION = MANIFEST_VERSION + '-bridge';
+
+  let ws = null;
+  let wsConnected = false;
+  let connecting = false;
+  let backoffMs = MIN_BACKOFF_MS;
+  let reconnectTimer = 0;
+  let heartbeatTimer = 0;
+  let clientId = 'ext_' + Math.random().toString(36).slice(2, 10);
+  let lastTabInfo = {
+    tabId: null,
+    url: '',
+    activeModel: '',
+    thinkingLevel: '',
+    availableModels: [],
+    availableThinkingLevels: [],
+    chatMode: 'Chat',
+    conversationId: '',
+    conversationTitle: 'New Chat',
+    isNewChat: true
+  };
+  let urlSyncTimer = 0;
+  const tempInspectTabIds = new Set();
+
+  function isGenericConvTitle(title) {
+    const t = String(title || '').trim();
+    return !t || /^(?:New Chat|Untitled(?: Chat)?|新对话|发起新对话|Chat [a-zA-Z0-9_-]{6,8})$/i.test(t);
+  }
+
+  function log() {
+    const args = Array.prototype.slice.call(arguments);
+    args.unshift('[GeminiBridgeWS]');
+    console.log.apply(console, args);
+  }
+
+  function warn() {
+    const args = Array.prototype.slice.call(arguments);
+    args.unshift('[GeminiBridgeWS]');
+    console.warn.apply(console, args);
+  }
+
+  async function loadBridgeSettings() {
+    const boot = root.GEMINI_BRIDGE_BOOTSTRAP || {};
+    let stored = {};
+    try {
+      const res = await chrome.storage.local.get([STORAGE_KEY]);
+      stored = (res && res[STORAGE_KEY]) || {};
+    } catch (e) { /* ignore */ }
+
+    // Bootstrap written by Start-Engine.ps1 takes precedence if token is non-empty
+    const wsUrl = boot.wsUrl || stored.wsUrl || 'ws://127.0.0.1:18765/ws/extension';
+    const httpUrl = boot.httpUrl || stored.httpUrl || 'http://127.0.0.1:18765';
+    const token = boot.token || stored.token || '';
+    const profileId = boot.profileId || stored.profileId || 'default';
+
+    if (boot.token && (stored.token !== boot.token || stored.profileId !== profileId || stored.wsUrl !== wsUrl)) {
+      try {
+        await chrome.storage.local.set({
+          [STORAGE_KEY]: { wsUrl, httpUrl, token, profileId }
+        });
+      } catch (e) { /* ignore */ }
+    }
+
+    return { wsUrl, httpUrl, token, profileId };
+  }
+
+  async function getAAStats() {
+    try {
+      if (root.AAConfig && typeof root.AAConfig.loadStats === 'function') {
+        const stats = await root.AAConfig.loadStats();
+        const today = root.AAConfig.localDayKey();
+        if (stats.day !== today) {
+          return { totalClicks: stats.totalClicks || 0, todayClicks: 0, day: today, lastAt: stats.lastAt || 0 };
+        }
+        return stats;
+      }
+    } catch (e) { /* ignore */ }
+    return { totalClicks: 0, todayClicks: 0, day: '', lastAt: 0 };
+  }
+
+  function isGeminiAppUrl(url) {
+    return typeof url === 'string' && /^https:\/\/([^/]+\.)?gemini\.google(\.com)?\//i.test(url);
+  }
+
+  async function findGeminiTab(openIfMissing) {
+    try {
+      const tabs = await chrome.tabs.query({
+        url: ['https://gemini.google.com/*', 'https://*.gemini.google.com/*']
+      });
+      // Usage/settings pages can be open too, but only /app tabs have a composer.
+      const appTabs = (tabs || []).filter(function (t) {
+        return !tempInspectTabIds.has(t.id) && /^https:\/\/([^/]+\.)?gemini\.google\.com\/app(?:[/?#]|$)/i.test(t.url || '');
+      });
+      if (appTabs.length) {
+        // Prefer active tab in current window, then any active tab, then /app tab, then most recently accessed
+        const sorted = appTabs.slice().sort(function (a, b) {
+          const score = function (t) {
+            let s = 0;
+            if (t.active) s += 100;
+            if (t.url && t.url.indexOf('/app') !== -1) s += 50;
+            if (t.url && t.url.indexOf('/customize') === -1 && t.url.indexOf('/settings') === -1) s += 20;
+            if (t.id === lastTabInfo.tabId) s += 10;
+            return s;
+          };
+          return score(b) - score(a);
+        });
+        return sorted[0];
+      }
+      if (openIfMissing) {
+        const created = await chrome.tabs.create({ url: 'https://gemini.google.com/app', active: true });
+        await waitForTabComplete(created.id, 15000);
+        return created;
+      }
+    } catch (e) {
+      warn('findGeminiTab failed', e);
+    }
+    return null;
+  }
+
+  function waitForTabComplete(tabId, timeoutMs, expectedConvId) {
+    return new Promise(function (resolve) {
+      let done = false;
+      const urlMatchesExpected = function (u) {
+        if (!expectedConvId) return true;
+        return extractConvIdFromUrl(u || '') === expectedConvId;
+      };
+      const timer = setTimeout(function () {
+        if (done) return;
+        done = true;
+        chrome.tabs.onUpdated.removeListener(onUpdated);
+        resolve(false);
+      }, timeoutMs || 15000);
+
+      function onUpdated(id, info, tab) {
+        if (id === tabId && info.status === 'complete' && urlMatchesExpected((tab && tab.url) || info.url || '')) {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          chrome.tabs.onUpdated.removeListener(onUpdated);
+          setTimeout(function () { resolve(true); }, 600);
+        }
+      }
+      chrome.tabs.onUpdated.addListener(onUpdated);
+      chrome.tabs.get(tabId, function (tab) {
+        if (!chrome.runtime.lastError && tab && tab.status === 'complete' && urlMatchesExpected(tab.url || '') && !done) {
+          done = true;
+          clearTimeout(timer);
+          chrome.tabs.onUpdated.removeListener(onUpdated);
+          resolve(true);
+        }
+      });
+    });
+  }
+
+  function sendTabMessage(tabId, payload) {
+    return new Promise(function (resolve, reject) {
+      chrome.tabs.sendMessage(tabId, payload, function (resp) {
+        if (chrome.runtime.lastError) {
+          reject(new Error(chrome.runtime.lastError.message || 'tabs.sendMessage failed'));
+          return;
+        }
+        resolve(resp);
+      });
+    });
+  }
+
+  async function ensureContentScriptAndSend(tab, payload) {
+    try {
+      return await sendTabMessage(tab.id, payload);
+    } catch (err) {
+      // Content script might not have been injected yet (e.g. tab was open before extension reload)
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          files: [
+            'src/shared/config.js',
+            'src/content/core.js',
+            'src/content/engine.js',
+            'src/content/boot.js',
+            'src/content/bridge-dom.js'
+          ]
+        });
+        await new Promise(function (r) { setTimeout(r, 400); });
+        return await sendTabMessage(tab.id, payload);
+      } catch (e2) {
+        throw err;
+      }
+    }
+  }
+
+  function wsSend(obj) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      ws.send(JSON.stringify(obj));
+      return true;
+    } catch (e) {
+      warn('wsSend error', e);
+      return false;
+    }
+  }
+
+  async function sendHello(extra) {
+    const cfg = await loadBridgeSettings();
+    const aaStats = await getAAStats();
+    const tab = await findGeminiTab(false);
+    let tabStatus = null;
+    if (tab && tab.id) {
+      const prevConvId = extractConvIdFromUrl(lastTabInfo.url || '') || lastTabInfo.conversationId || '';
+      const nextTabUrl = tab.url || lastTabInfo.url || '';
+      const nextUrlConvId = extractConvIdFromUrl(nextTabUrl);
+      if (nextUrlConvId !== prevConvId) {
+        lastTabInfo.conversationId = nextUrlConvId;
+        lastTabInfo.conversationTitle = '';
+        lastTabInfo.isNewChat = !nextUrlConvId && /^https:\/\/gemini\.google\.com\/app\/?(?:[?#]|$)/i.test(nextTabUrl);
+      }
+      lastTabInfo.tabId = tab.id;
+      lastTabInfo.url = nextTabUrl;
+      try {
+        tabStatus = await ensureContentScriptAndSend(tab, { type: 'BRIDGE_DOM_STATUS' });
+        if (tabStatus && tabStatus.ok) {
+          if (tabStatus.activeModel) lastTabInfo.activeModel = tabStatus.activeModel;
+          if (tabStatus.thinkingLevel !== undefined) lastTabInfo.thinkingLevel = tabStatus.thinkingLevel;
+          if (tabStatus.chatMode) lastTabInfo.chatMode = tabStatus.chatMode;
+          if (Array.isArray(tabStatus.availableModels) && tabStatus.availableModels.length) {
+            lastTabInfo.availableModels = tabStatus.availableModels;
+          }
+          if (tabStatus.url) lastTabInfo.url = tabStatus.url;
+          const domConvId = tabStatus.conversationId !== undefined
+            ? String(tabStatus.conversationId || '')
+            : extractConvIdFromUrl(lastTabInfo.url || '');
+          const prevKnownId = lastTabInfo.conversationId || '';
+          if (domConvId !== prevKnownId) {
+            lastTabInfo.conversationTitle = '';
+          }
+          lastTabInfo.conversationId = domConvId;
+          lastTabInfo.isNewChat = Boolean(tabStatus.isNewChat);
+          const domTitle = String(tabStatus.conversationTitle || '').trim();
+          if (lastTabInfo.isNewChat) {
+            lastTabInfo.conversationTitle = 'New Chat';
+          } else if (domTitle && (!lastTabInfo.conversationTitle || isGenericConvTitle(lastTabInfo.conversationTitle) || !isGenericConvTitle(domTitle))) {
+            lastTabInfo.conversationTitle = domTitle;
+          }
+        }
+      } catch (e) { /* tab may still be loading */ }
+    }
+
+    const fallbackUrl = (tabStatus && tabStatus.url) || (tab && tab.url) || lastTabInfo.url || '';
+    const fallbackConvId = lastTabInfo.conversationId || extractConvIdFromUrl(fallbackUrl);
+    const fallbackIsNew = lastTabInfo.isNewChat && !fallbackConvId;
+
+    wsSend(Object.assign({
+      type: 'HELLO',
+      version: EXT_VERSION,
+      clientId: clientId,
+      profileId: cfg.profileId,
+      tabId: tab ? tab.id : null,
+      url: fallbackUrl,
+      activeModel: lastTabInfo.activeModel || '',
+      thinkingLevel: lastTabInfo.thinkingLevel || '',
+      availableModels: lastTabInfo.availableModels || [],
+      availableThinkingLevels: lastTabInfo.availableThinkingLevels || [],
+      chatMode: lastTabInfo.chatMode || '',
+      userTurns: (tabStatus && typeof tabStatus.userTurns === 'number') ? tabStatus.userTurns : 0,
+      conversationId: fallbackConvId,
+      conversationTitle: lastTabInfo.conversationTitle || (fallbackIsNew ? 'New Chat' : (fallbackConvId ? ('Chat ' + fallbackConvId.slice(0, 8)) : '')),
+      isNewChat: fallbackIsNew,
+      aaStats: aaStats,
+      editorReady: !!(tabStatus && tabStatus.editorReady)
+    }, extra || {}));
+  }
+
+  const MAX_GENERATED_FILE_BYTES = 50 * 1024 * 1024;
+  const tabCaptureQueues = new Map();
+
+  function isAllowedGeneratedFileUrl(rawUrl) {
+    try {
+      const u = new URL(rawUrl);
+      if (u.protocol === 'data:') return true;
+      const target = (u.protocol === 'blob:' && u.origin && u.origin !== 'null') ? new URL(u.origin) : u;
+      if (target.protocol !== 'https:') return false;
+      const host = (target.hostname || '').toLowerCase();
+      return (
+        host === 'google.com' ||
+        host.endsWith('.google.com') ||
+        host.endsWith('.googleusercontent.com') ||
+        host.endsWith('.gstatic.com') ||
+        host.endsWith('.googleapis.com') ||
+        host.endsWith('.gvt1.com')
+      );
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function arrayBufferToBase64(buf) {
+    const bytes = new Uint8Array(buf);
+    let binary = '';
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+    }
+    return btoa(binary);
+  }
+
+  async function fetchAllowedMediaBuffer(url, kindLabel) {
+    if (!isAllowedGeneratedFileUrl(url)) {
+      throw new Error('Blocked untrusted ' + kindLabel + ' URL origin');
+    }
+    const resp = await fetch(url, { credentials: 'include' });
+    if (!resp.ok) {
+      throw new Error('HTTP ' + resp.status);
+    }
+    const lenHdr = Number(resp.headers.get('content-length') || 0);
+    if (lenHdr > MAX_GENERATED_FILE_BYTES) {
+      throw new Error(kindLabel + ' exceeds 50MB limit (' + Math.round(lenHdr / 1048576) + ' MB)');
+    }
+    const buf = await resp.arrayBuffer();
+    if (buf.byteLength > MAX_GENERATED_FILE_BYTES) {
+      throw new Error(kindLabel + ' exceeds 50MB limit (' + Math.round(buf.byteLength / 1048576) + ' MB)');
+    }
+    return { resp: resp, buf: buf };
+  }
+
+  async function fetchImageAsBase64(url) {
+    const res = await fetchAllowedMediaBuffer(url, 'Image');
+    const contentType = res.resp.headers.get('content-type') || 'image/png';
+    return {
+      mimeType: contentType.split(';')[0].trim(),
+      dataBase64: arrayBufferToBase64(res.buf),
+      sizeBytes: res.buf.byteLength
+    };
+  }
+
+  function parseFilenameFromContentDisposition(cd) {
+    if (!cd) return '';
+    const extMatch = cd.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)/i);
+    if (extMatch && extMatch[1]) {
+      try {
+        return decodeURIComponent(extMatch[1].trim().replace(/^["']|["']$/g, ''));
+      } catch (e) { /* fall through */ }
+    }
+    const qMatch = cd.match(/filename\s*=\s*"([^"\r\n]+)"/i) || cd.match(/filename\s*=\s*([^;\r\n]+)/i);
+    if (qMatch && qMatch[1]) {
+      return qMatch[1].trim().replace(/^["']|["']$/g, '');
+    }
+    return '';
+  }
+
+  function parseFilenameFromUrl(rawUrl) {
+    try {
+      const u = new URL(rawUrl);
+      const qn = u.searchParams.get('filename') || u.searchParams.get('name');
+      if (qn) return qn;
+      const seg = u.pathname.split('/').filter(Boolean).pop() || '';
+      if (seg && /\.[a-z][a-z0-9]{0,7}$/i.test(seg)) return decodeURIComponent(seg);
+    } catch (e) { /* ignore */ }
+    return '';
+  }
+
+  async function uploadBinaryToBridge(buf, filename, mimeType, source) {
+    try {
+      const cfg = await loadBridgeSettings();
+      const base = String(cfg.httpUrl || 'http://127.0.0.1:18765').replace(/\/+$/, '');
+      const qs = new URLSearchParams({
+        filename: String(filename || 'gemini_file'),
+        source: String(source || 'generated')
+      });
+      const headers = {
+        'Content-Type': String(mimeType || 'application/octet-stream')
+      };
+      if (cfg.token) {
+        headers['x-goog-api-key'] = cfg.token;
+      }
+      const resp = await fetch(base + '/api/media/stream?' + qs.toString(), {
+        method: 'POST',
+        headers: headers,
+        body: buf
+      });
+      if (!resp.ok) return null;
+      const data = await resp.json();
+      if (data && data.ok && data.record) {
+        return data.record;
+      }
+    } catch (e) {
+      warn('Binary HTTP stream upload failed, falling back to WS base64:', String(e && e.message || e));
+    }
+    return null;
+  }
+
+  async function fetchGeneratedFileAsBase64(url, fallbackName) {
+    const res = await fetchAllowedMediaBuffer(url, 'File');
+    const resp = res.resp;
+    const buf = res.buf;
+    const cd = resp.headers.get('content-disposition') || '';
+    const ct = (resp.headers.get('content-type') || 'application/octet-stream').split(';')[0].trim();
+    const filename = parseFilenameFromContentDisposition(cd)
+      || fallbackName
+      || parseFilenameFromUrl(resp.url || url)
+      || 'gemini_file';
+
+    // Data plane separation: stream raw binary directly over HTTP to /api/media/stream
+    // so large files never bloat the WebSocket control plane with base64 JSON.
+    const streamedRecord = await uploadBinaryToBridge(buf, filename, ct, 'generated');
+    if (streamedRecord) {
+      return {
+        filename: streamedRecord.filename || filename,
+        mimeType: streamedRecord.mime || ct,
+        sizeBytes: Number(streamedRecord.size || buf.byteLength),
+        sourceUrl: url,
+        alreadySaved: true,
+        mediaRecord: streamedRecord
+      };
+    }
+
+    return {
+      filename: filename,
+      mimeType: ct,
+      dataBase64: arrayBufferToBase64(buf),
+      sizeBytes: buf.byteLength,
+      sourceUrl: url
+    };
+  }
+
+  function captureGeneratedFilesInTab(tabId, targets) {
+    const prev = tabCaptureQueues.get(tabId) || Promise.resolve();
+    const run = prev.catch(function () {}).then(function () {
+      return _captureGeneratedFilesInTabUnlocked(tabId, targets);
+    });
+    const cleanup = run.then(function () {}, function () {}).then(function () {
+      if (tabCaptureQueues.get(tabId) === cleanup) {
+        tabCaptureQueues.delete(tabId);
+      }
+    });
+    tabCaptureQueues.set(tabId, cleanup);
+    return run;
+  }
+
+  async function _captureGeneratedFilesInTabUnlocked(tabId, targets) {
+    if (!Array.isArray(targets) || !targets.length) {
+      return { files: [], errors: [] };
+    }
+    const directAnchors = [];
+    const pageTargets = [];
+    for (const t of targets) {
+      if (t && t.kind === 'anchor' && /^https?:\/\//i.test(t.href || '')) {
+        directAnchors.push(t);
+      } else if (t && t.id) {
+        pageTargets.push({ id: String(t.id), filename: String(t.filename || 'gemini_file') });
+      }
+    }
+
+    const files = [];
+    const errors = [];
+
+    for (const t of directAnchors) {
+      try {
+        const rec = await fetchGeneratedFileAsBase64(t.href, t.filename);
+        rec.id = t.id || '';
+        files.push(rec);
+      } catch (e) {
+        errors.push((t.filename || t.href) + ': ' + String(e && e.message || e));
+      }
+    }
+
+    if (pageTargets.length) {
+      const execRes = await chrome.scripting.executeScript({
+        target: { tabId: tabId },
+        world: 'MAIN',
+        args: [pageTargets, MAX_GENERATED_FILE_BYTES],
+        func: async function (items, maxBytes) {
+          function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+          function bufToB64(buf) {
+            const bytes = new Uint8Array(buf);
+            let bin = '';
+            const chunk = 0x8000;
+            for (let i = 0; i < bytes.length; i += chunk) {
+              bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+            }
+            return btoa(bin);
+          }
+
+          const blobMap = new Map();
+          let pending = null;
+          const origWinOpen = window.open;
+          const origAnchorClick = HTMLAnchorElement.prototype.click;
+          const origCreateObjUrl = URL.createObjectURL;
+
+          URL.createObjectURL = function (obj) {
+            const out = origCreateObjUrl.apply(this, arguments);
+            try { if (obj && typeof obj.arrayBuffer === 'function') blobMap.set(out, obj); } catch (e) {}
+            return out;
+          };
+          window.open = function (u) {
+            const url = String(u || '');
+            if (url) pending = { url: url, downloadAttr: '' };
+            return { close: function () {}, focus: function () {}, closed: false };
+          };
+          HTMLAnchorElement.prototype.click = function () {
+            const href = String(this.href || '');
+            const dl = this.getAttribute('download') || '';
+            if (href) {
+              pending = { url: href, downloadAttr: dl };
+              return;
+            }
+            return origAnchorClick.apply(this, arguments);
+          };
+
+          const results = [];
+          try {
+            for (const item of items) {
+              pending = null;
+              let el = null;
+              const tagged = document.querySelectorAll('[data-gwb-file-id]');
+              for (let ti = 0; ti < tagged.length; ti++) {
+                if (tagged[ti].getAttribute('data-gwb-file-id') === item.id) {
+                  el = tagged[ti];
+                  break;
+                }
+              }
+              if (!el) {
+                results.push({ id: item.id, filename: item.filename, error: 'Element no longer on page' });
+                continue;
+              }
+              if (el.tagName && el.tagName.toLowerCase() === 'a' && el.getAttribute('href')) {
+                pending = { url: el.href, downloadAttr: el.getAttribute('download') || '' };
+              } else {
+                const btn = el.querySelector('gem-icon-button.download-icon-button button')
+                  || el.querySelector('button')
+                  || el.querySelector('.chip-lr')
+                  || el;
+                const r = btn.getBoundingClientRect();
+                const opts = {
+                  bubbles: true,
+                  cancelable: true,
+                  composed: true,
+                  view: window,
+                  clientX: r.left + r.width / 2,
+                  clientY: r.top + r.height / 2,
+                  button: 0
+                };
+                ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(function (evType) {
+                  try { btn.dispatchEvent(new MouseEvent(evType, opts)); } catch (e) {}
+                });
+                const deadline = Date.now() + 4000;
+                while (!pending && Date.now() < deadline) {
+                  await sleep(50);
+                }
+              }
+
+              if (!pending || !pending.url) {
+                results.push({ id: item.id, filename: item.filename, error: 'No download URL captured from Gemini' });
+                continue;
+              }
+              const capUrl = pending.url;
+              const nameHint = pending.downloadAttr || item.filename;
+              if (capUrl.indexOf('blob:') === 0) {
+                try {
+                  let blobObj = blobMap.get(capUrl);
+                  if (!blobObj) {
+                    const br = await fetch(capUrl);
+                    blobObj = await br.blob();
+                  }
+                  if (blobObj.size > maxBytes) {
+                    results.push({ id: item.id, filename: nameHint, error: 'File exceeds 50MB limit' });
+                    continue;
+                  }
+                  const buf = await blobObj.arrayBuffer();
+                  results.push({
+                    id: item.id,
+                    filename: nameHint,
+                    mimeType: blobObj.type || 'application/octet-stream',
+                    dataBase64: bufToB64(buf),
+                    sizeBytes: buf.byteLength
+                  });
+                } catch (e) {
+                  results.push({ id: item.id, filename: nameHint, error: String(e && e.message || e) });
+                }
+              } else if (capUrl.indexOf('data:') === 0) {
+                const commaIdx = capUrl.indexOf(',');
+                const header = commaIdx !== -1 ? capUrl.slice(0, commaIdx) : '';
+                const b64Payload = commaIdx !== -1 ? capUrl.slice(commaIdx + 1) : '';
+                const mm = header.match(/data:([^;]+);base64/i);
+                if (mm && b64Payload) {
+                  const estBytes = Math.floor(b64Payload.length * 0.75);
+                  if (estBytes > maxBytes) {
+                    results.push({ id: item.id, filename: nameHint, error: 'File exceeds 50MB limit' });
+                  } else {
+                    results.push({
+                      id: item.id,
+                      filename: nameHint,
+                      mimeType: mm[1],
+                      dataBase64: b64Payload,
+                      sizeBytes: estBytes
+                    });
+                  }
+                } else {
+                  results.push({ id: item.id, filename: nameHint, error: 'Unsupported non-base64 data URI' });
+                }
+              } else {
+                results.push({
+                  id: item.id,
+                  filename: nameHint,
+                  downloadUrl: capUrl,
+                  downloadAttr: pending.downloadAttr || ''
+                });
+              }
+            }
+          } finally {
+            window.open = origWinOpen;
+            HTMLAnchorElement.prototype.click = origAnchorClick;
+            URL.createObjectURL = origCreateObjUrl;
+          }
+          return results;
+        }
+      });
+
+      const rawResults = (execRes && execRes[0] && execRes[0].result) || [];
+      for (const r of rawResults) {
+        if (!r) continue;
+        if (r.error) {
+          errors.push((r.filename || r.id) + ': ' + r.error);
+          continue;
+        }
+        if (r.dataBase64) {
+          files.push({
+            id: r.id,
+            filename: r.filename || 'gemini_file',
+            mimeType: r.mimeType || 'application/octet-stream',
+            dataBase64: r.dataBase64,
+            sizeBytes: Number(r.sizeBytes || 0)
+          });
+          continue;
+        }
+        if (r.downloadUrl) {
+          try {
+            const fetched = await fetchGeneratedFileAsBase64(r.downloadUrl, r.downloadAttr || r.filename);
+            fetched.id = r.id;
+            files.push(fetched);
+          } catch (e) {
+            errors.push((r.filename || r.id) + ': ' + String(e && e.message || e));
+          }
+        }
+      }
+    }
+
+    return { files: files, errors: errors };
+  }
+
+  /**
+   * Scrapes official Gemini Web "Usage limits" without disturbing the active chat tab:
+   * Opens a background tab to https://gemini.google.com/app, navigates/clicks Settings -> Usage limits
+   * (or inspects usage DOM directly), extracts currentPct/currentReset/weeklyPct/weeklyReset,
+   * and closes the temporary tab.
+   */
+  async function scrapeOfficialUsage() {
+    // First try the active tab if it already shows the usage page / numbers.
+    const activeTab = await findGeminiTab(false);
+    if (activeTab && activeTab.id) {
+      try {
+        const quick = await sendTabMessage(activeTab.id, { type: 'BRIDGE_SCRAPE_USAGE_INLINE' });
+        if (quick && quick.ok && quick.found) return quick.usage;
+      } catch (e) { /* ignore */ }
+    }
+
+    // Gemini's "Usage limits" menu item links to /usage (a real SPA route).
+    // Navigating straight there is far more reliable than clicking through the
+    // settings gear menu in a background tab (SPA menu clicks don't commit when
+    // the tab is not focused). Open a background tab, load /usage, parse numbers.
+    let tempTab = null;
+    try {
+      tempTab = await chrome.tabs.create({
+        url: 'https://gemini.google.com/usage',
+        active: false
+      });
+      await waitForTabComplete(tempTab.id, 20000);
+      await new Promise(function (r) { setTimeout(r, 2500); });
+
+      const results = await chrome.scripting.executeScript({
+        target: { tabId: tempTab.id },
+        func: async function () {
+          function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+          function norm(s) { return String(s || '').replace(/\s+/g, ' ').trim(); }
+
+          function parseUsageText(text) {
+            const cleaned = norm(text);
+            if (!cleaned) return null;
+            const result = { currentPct: null, currentReset: '', weeklyPct: null, weeklyReset: '', rawSnippet: '' };
+            function extractSection(labelRe, stopRe) {
+              const m = cleaned.match(labelRe);
+              if (!m) return { pct: null, reset: '' };
+              let slice = cleaned.slice(m.index + m[0].length, m.index + m[0].length + 140);
+              if (stopRe) { const sm = slice.match(stopRe); if (sm) slice = slice.slice(0, sm.index); }
+              const pctM = slice.match(/(\d{1,3})\s*%/);
+              const resetM = slice.match(/((?:Resets?|重置|resets?)[^%\n]{1,50}?)(?=\s+\d{1,3}\s*%|\s+Get\s|\s+Upgrade|\s+Updated|$)/i);
+              return { pct: pctM ? Number(pctM[1]) : null, reset: resetM ? norm(resetM[1]) : '' };
+            }
+            const curSec = extractSection(/(?:Current\s+usage|当前用量|当前使用量|本周期用量|当前额度)/i, /(?:Weekly\s+limit|每周限额|每周用量|每周额度)/i);
+            const wkSec = extractSection(/(?:Weekly\s+limit|每周限额|每周用量|每周额度)/i, /(?:Get\s+\d+x|Upgrade|升级|AI\s+Ultra)/i);
+            result.currentPct = curSec.pct; result.currentReset = curSec.reset;
+            result.weeklyPct = wkSec.pct; result.weeklyReset = wkSec.reset;
+            if (result.currentPct !== null || result.weeklyPct !== null) {
+              const idx = cleaned.search(/Usage\s+limits|Current\s+usage|用量限额|用量限制|使用限额|使用限制/i);
+              result.rawSnippet = idx >= 0 ? cleaned.slice(idx, idx + 320) : cleaned.slice(0, 320);
+              return result;
+            }
+            return null;
+          }
+
+          // Poll for the usage page to render its numbers.
+          for (let attempt = 0; attempt < 14; attempt++) {
+            const parsed = parseUsageText(document.body ? document.body.innerText : '');
+            if (parsed) return parsed;
+            await sleep(500);
+          }
+          const allText = norm(document.body ? document.body.innerText : '');
+          const pctBits = (allText.match(/[^。;；\n]{0,30}\d{1,3}\s*%[^。;；\n]{0,40}/g) || []).slice(0, 12);
+          return {
+            currentPct: null, currentReset: '', weeklyPct: null, weeklyReset: '', rawSnippet: '',
+            note: 'Usage limits not found on /usage page (url=' + location.href + ', pctBits=' + JSON.stringify(pctBits) + '). Page: ' + allText.slice(0, 240)
+          };
+        }
+      });
+
+      const out = (results && results[0] && results[0].result) || {};
+      out.fetchedAt = new Date().toISOString();
+      return out;
+    } finally {
+      if (tempTab && tempTab.id) {
+        try { await chrome.tabs.remove(tempTab.id); } catch (e) { /* ignore */ }
+      }
+    }
+  }
+
+  let lastConversations = [];
+
+  function extractConvIdFromUrl(urlStr) {
+    const m = String(urlStr || '').match(/\/app\/([a-zA-Z0-9_-]{6,})/);
+    return m ? m[1] : '';
+  }
+
+  function resolveConversationMatch(targetRaw, list) {
+    const target = String(targetRaw || '').trim();
+    if (!target || !Array.isArray(list)) return null;
+    if (/^\d+$/.test(target)) {
+      const idx = parseInt(target, 10) - 1;
+      if (idx >= 0 && idx < list.length) return list[idx];
+      return null;
+    }
+    const urlMatch = target.match(/^https?:\/\/(?:[^/]+\.)?gemini\.google\.com\/app\/([a-zA-Z0-9_-]{6,})/i);
+    if (urlMatch) {
+      const id = urlMatch[1];
+      const existing = list.find(function (c) { return c.id && c.id.toLowerCase() === id.toLowerCase(); });
+      return existing || { id: id, title: target, url: 'https://gemini.google.com/app/' + id };
+    }
+    const tl = target.toLowerCase();
+    return list.find(function (c) { return c.id && c.id.toLowerCase() === tl; })
+      || list.find(function (c) { return c.title && c.title.toLowerCase().indexOf(tl) !== -1; })
+      || null;
+  }
+
+  async function waitForHydratedProgress(tabObj, opts) {
+    const full = !!(opts && opts.full);
+    const timeoutMs = Number((opts && opts.timeoutMs) || 12000);
+    const expectedConvId = String((opts && opts.expectedConvId) || '');
+    const requireAnswer = !!(opts && opts.requireAnswer);
+    const deadline = Date.now() + timeoutMs;
+    let latestProg = null;
+    let respWithoutAnswerSince = 0;
+
+    const matchesExpected = function (p) {
+      if (!p || !p.ok) return false;
+      if (expectedConvId) return p.conversationId === expectedConvId;
+      return true;
+    };
+
+    while (Date.now() < deadline) {
+      try {
+        const p = await ensureContentScriptAndSend(tabObj, {
+          type: 'BRIDGE_CONVERSATION_PROGRESS',
+          payload: { full: full }
+        });
+        if (matchesExpected(p)) {
+          latestProg = p;
+          const hasAnswer = !!(p.answerPreview || Number(p.answerChars || 0) > 0);
+          const hasTurns = p.userTurnCount > 0 || p.responseCount > 0;
+          let ready = false;
+          if (requireAnswer) {
+            if (hasAnswer) {
+              ready = true;
+            } else if (hasTurns) {
+              if (!respWithoutAnswerSince) respWithoutAnswerSince = Date.now();
+              if (Date.now() - respWithoutAnswerSince >= 2500) ready = true;
+            }
+          } else if (hasTurns) {
+            ready = true;
+          }
+
+          if (ready) {
+            await new Promise(function (r) { setTimeout(r, 450); });
+            const settled = await ensureContentScriptAndSend(tabObj, {
+              type: 'BRIDGE_CONVERSATION_PROGRESS',
+              payload: { full: full }
+            });
+            if (matchesExpected(settled)) {
+              latestProg = settled;
+            }
+            break;
+          }
+        }
+      } catch (e) { /* wait for content script hydration */ }
+      await new Promise(function (r) { setTimeout(r, 400); });
+    }
+    if (!latestProg) {
+      try {
+        const fallback = await ensureContentScriptAndSend(tabObj, {
+          type: 'BRIDGE_CONVERSATION_PROGRESS',
+          payload: { full: full }
+        });
+        if (matchesExpected(fallback)) {
+          latestProg = fallback;
+        }
+      } catch (e) { /* ignore */ }
+    }
+    return latestProg;
+  }
+
+  async function inspectConversationProgress(msg) {
+    const target = String((msg && msg.target) || '').trim();
+    const full = !!(msg && msg.full);
+    const openIfClosed = !(msg && msg.openIfClosed === false);
+
+    const allTabs = await chrome.tabs.query({
+      url: ['https://gemini.google.com/*', 'https://*.gemini.google.com/*']
+    });
+    const appTabs = (allTabs || []).filter(function (t) {
+      return /^https:\/\/([^/]+\.)?gemini\.google\.com\/app(?:[/?#]|$)/i.test(t.url || '');
+    });
+    const primaryTab = await findGeminiTab(false);
+
+    if (!target) {
+      if (!primaryTab || !primaryTab.id) {
+        return {
+          ok: false,
+          phase: 'no_tab',
+          source: 'none',
+          error: 'No active https://gemini.google.com/app tab found.'
+        };
+      }
+      const prog = await ensureContentScriptAndSend(primaryTab, {
+        type: 'BRIDGE_CONVERSATION_PROGRESS',
+        payload: { full: full }
+      });
+      return {
+        ok: !!(prog && prog.ok),
+        phase: (prog && prog.phase) || 'unknown',
+        source: 'active_tab',
+        tabId: primaryTab.id,
+        tabActive: !!primaryTab.active,
+        matchedConversation: null,
+        progress: prog || {},
+        error: (prog && prog.error) || ''
+      };
+    }
+
+    const urlMatch = target.match(/^https?:\/\/(?:[^/]+\.)?gemini\.google\.com\/app\/([a-zA-Z0-9_-]{6,})/i);
+    const directId = urlMatch ? urlMatch[1] : (/^(?:c_)?[0-9a-f]{10,}$/i.test(target) ? target : '');
+
+    let matchedTab = null;
+    if (directId) {
+      matchedTab = appTabs.find(function (t) {
+        return extractConvIdFromUrl(t.url).toLowerCase() === directId.toLowerCase();
+      }) || null;
+    } else if (!/^\d+$/.test(target)) {
+      const tl = target.toLowerCase();
+      matchedTab = appTabs.find(function (t) {
+        const cleanedTitle = String(t.title || '')
+          .replace(/^(?:Google\s+)?Gemini\s*[-–|:]\s*/i, '')
+          .replace(/\s*[-–|:]\s*(?:Google\s+)?Gemini$/i, '')
+          .trim()
+          .toLowerCase();
+        return cleanedTitle && !/^(?:google\s+)?gemini$/i.test(cleanedTitle) && cleanedTitle.indexOf(tl) !== -1;
+      }) || null;
+    }
+
+    let chosen = null;
+    if (!matchedTab) {
+      if (primaryTab && primaryTab.id) {
+        const shouldRefresh = !lastConversations.length
+          || /^\d+$/.test(target)
+          || !resolveConversationMatch(target, lastConversations);
+        if (shouldRefresh) {
+          try {
+            const lr = await ensureContentScriptAndSend(primaryTab, { type: 'BRIDGE_LIST_CONVERSATIONS' });
+            if (lr && Array.isArray(lr.items)) {
+              lastConversations = lr.items;
+            }
+          } catch (e) { /* ignore */ }
+        }
+      }
+      chosen = resolveConversationMatch(target, lastConversations);
+      if (chosen && chosen.id) {
+        matchedTab = appTabs.find(function (t) {
+          return extractConvIdFromUrl(t.url).toLowerCase() === String(chosen.id).toLowerCase();
+        }) || null;
+      }
+    }
+
+    if (matchedTab && matchedTab.id) {
+      const prog = await ensureContentScriptAndSend(matchedTab, {
+        type: 'BRIDGE_CONVERSATION_PROGRESS',
+        payload: { full: full }
+      });
+      return {
+        ok: !!(prog && prog.ok),
+        phase: (prog && prog.phase) || 'unknown',
+        source: (primaryTab && matchedTab.id === primaryTab.id) ? 'active_tab' : 'open_tab',
+        tabId: matchedTab.id,
+        tabActive: !!matchedTab.active,
+        matchedConversation: chosen || {
+          id: (prog && prog.conversationId) || extractConvIdFromUrl(matchedTab.url),
+          title: (prog && prog.title) || matchedTab.title || '',
+          url: matchedTab.url || ''
+        },
+        progress: prog || {},
+        error: (prog && prog.error) || ''
+      };
+    }
+
+    const targetUrl = (chosen && chosen.url)
+      || (urlMatch ? ('https://gemini.google.com/app/' + urlMatch[1]) : (directId ? ('https://gemini.google.com/app/' + directId) : ''));
+    if (!targetUrl) {
+      return {
+        ok: false,
+        phase: 'not_found',
+        source: 'none',
+        matchedConversation: chosen,
+        error: 'No matching conversation found for "' + target + '". Run /history to see recent conversations.'
+      };
+    }
+    if (!openIfClosed) {
+      return {
+        ok: false,
+        phase: 'not_open',
+        source: 'none',
+        matchedConversation: chosen,
+        error: 'Conversation "' + target + '" is not currently open in any browser tab.'
+      };
+    }
+
+    let tempTab = null;
+    const expectedInspectId = directId || (chosen && chosen.id) || '';
+    try {
+      tempTab = await chrome.tabs.create({ url: targetUrl, active: false });
+      if (!tempTab || !tempTab.id) {
+        throw new Error('Failed to open temporary inspection tab.');
+      }
+      tempInspectTabIds.add(tempTab.id);
+      await waitForTabComplete(tempTab.id, 15000, expectedInspectId);
+      const latestProg = await waitForHydratedProgress(tempTab, {
+        full: full,
+        expectedConvId: expectedInspectId,
+        timeoutMs: 12000
+      });
+      return {
+        ok: !!(latestProg && latestProg.ok),
+        phase: (latestProg && latestProg.phase) || 'unknown',
+        source: 'temp_tab',
+        tabId: tempTab.id,
+        tabActive: false,
+        matchedConversation: chosen || {
+          id: (latestProg && latestProg.conversationId) || directId,
+          title: (latestProg && latestProg.title) || '',
+          url: targetUrl
+        },
+        progress: latestProg || {},
+        error: (latestProg && latestProg.error) || ''
+      };
+    } finally {
+      if (tempTab && tempTab.id) {
+        tempInspectTabIds.delete(tempTab.id);
+        try { await chrome.tabs.remove(tempTab.id); } catch (e) { /* ignore */ }
+      }
+    }
+  }
+
+  async function handleBridgeCommand(msg) {
+    if (!msg || typeof msg !== 'object') return;
+    const type = msg.type;
+
+    if (type === 'PONG') {
+      return;
+    }
+
+    if (type === 'GET_STATUS') {
+      await sendHello({ requestId: msg.requestId || null });
+      return;
+    }
+
+    if (type === 'FETCH_OFFICIAL_USAGE') {
+      try {
+        const usage = await scrapeOfficialUsage();
+        wsSend({
+          type: 'OFFICIAL_USAGE',
+          requestId: msg.requestId || null,
+          currentPct: usage.currentPct,
+          currentReset: usage.currentReset || '',
+          weeklyPct: usage.weeklyPct,
+          weeklyReset: usage.weeklyReset || '',
+          rawSnippet: usage.rawSnippet || '',
+          note: usage.note || '',
+          fetchedAt: usage.fetchedAt || new Date().toISOString()
+        });
+      } catch (err) {
+        wsSend({
+          type: 'OFFICIAL_USAGE',
+          requestId: msg.requestId || null,
+          error: String(err && err.message || err),
+          fetchedAt: new Date().toISOString()
+        });
+      }
+      return;
+    }
+
+    if (type === 'RELOAD_EXTENSION') {
+      wsSend({ type: 'RELOAD_ACK', requestId: msg.requestId || null, ok: true });
+      setTimeout(function () { chrome.runtime.reload(); }, 150);
+      return;
+    }
+
+    if (type === 'INSPECT_CONVERSATION_PROGRESS') {
+      try {
+        const res = await inspectConversationProgress(msg);
+        wsSend(Object.assign({
+          type: 'CONVERSATION_PROGRESS',
+          requestId: msg.requestId || null
+        }, res));
+      } catch (err) {
+        wsSend({
+          type: 'CONVERSATION_PROGRESS',
+          requestId: msg.requestId || null,
+          ok: false,
+          phase: 'error',
+          error: String(err && err.message || err)
+        });
+      }
+      return;
+    }
+
+    const tab = await findGeminiTab(type === 'NEW_CHAT' || type === 'SEND_PROMPT');
+    if (!tab || !tab.id) {
+      if (msg.turnId) {
+        wsSend({
+          type: 'TURN_ERROR',
+          turnId: msg.turnId,
+          code: 'no_tab',
+          error: 'No https://gemini.google.com tab found in Chrome profile.'
+        });
+      } else if (msg.requestId) {
+        wsSend({
+          type: 'COMMAND_ERROR',
+          requestId: msg.requestId,
+          error: 'No https://gemini.google.com tab found.'
+        });
+      }
+      return;
+    }
+
+    try {
+      // Ensure the Gemini tab is the active tab within its dedicated browser window
+      // (does NOT steal OS foreground focus from agy CLI, but guarantees composer/popover DOM works!)
+      if (!tab.active && (type === 'SEND_PROMPT' || type === 'LIST_MODELS' || type === 'SWITCH_MODEL' || type === 'SWITCH_THINKING' || type === 'SWITCH_CHAT_MODE' || type === 'INSPECT_DOM' || type === 'UPLOAD_ONLY' || type === 'NEW_CHAT' || type === 'DOWNLOAD_GENERATED_FILES')) {
+        try {
+          await chrome.tabs.update(tab.id, { active: true });
+          await new Promise(function (r) { setTimeout(r, 250); });
+        } catch (e) { /* ignore */ }
+      }
+
+      if (type === 'SEND_PROMPT') {
+        await ensureContentScriptAndSend(tab, {
+          type: 'BRIDGE_SEND_PROMPT',
+          payload: msg
+        });
+      } else if (type === 'UPLOAD_ONLY') {
+        const resp = await ensureContentScriptAndSend(tab, {
+          type: 'BRIDGE_UPLOAD_ONLY',
+          payload: msg
+        });
+        wsSend({
+          type: 'UPLOAD_RESULT',
+          requestId: msg.requestId || null,
+          ok: !!(resp && resp.ok),
+          error: (resp && resp.error) || ''
+        });
+      } else if (type === 'NEW_CHAT') {
+        let resp = await ensureContentScriptAndSend(tab, {
+          type: 'BRIDGE_NEW_CHAT',
+          payload: msg
+        });
+        // If the sidebar New Chat button wasn't found or didn't reset cleanly,
+        // navigate directly to /app and wait until the fresh editor is ready.
+        if (!resp || !resp.ok) {
+          try {
+            await chrome.tabs.update(tab.id, { url: 'https://gemini.google.com/app' });
+            await waitForTabComplete(tab.id, 20000);
+            const deadline = Date.now() + 20000;
+            while (Date.now() < deadline) {
+              const current = await chrome.tabs.get(tab.id);
+              if (/^https:\/\/gemini\.google\.com\/app\/?(?:[?#]|$)/i.test(current.url || '')) {
+                try {
+                  const status = await ensureContentScriptAndSend(current, { type: 'BRIDGE_DOM_STATUS' });
+                  if (status && status.editorReady && status.userTurns === 0) {
+                    resp = { ok: true, url: current.url };
+                    break;
+                  }
+                } catch (e) { /* wait for the page's content script */ }
+              }
+              await new Promise(function (r) { setTimeout(r, 400); });
+            }
+          } catch (e) { /* report the original failure */ }
+        }
+        if (resp && resp.ok) {
+          lastTabInfo.url = resp.url || 'https://gemini.google.com/app';
+          lastTabInfo.conversationId = '';
+          lastTabInfo.conversationTitle = 'New Chat';
+          lastTabInfo.isNewChat = true;
+        }
+        wsSend({
+          type: 'NEW_CHAT_DONE',
+          requestId: msg.requestId || null,
+          ok: !!(resp && resp.ok),
+          url: (resp && resp.url) || tab.url || '',
+          conversationId: '',
+          conversationTitle: 'New Chat',
+          isNewChat: true,
+          error: (resp && resp.error) || ''
+        });
+      } else if (type === 'LIST_MODELS') {
+        const resp = await ensureContentScriptAndSend(tab, {
+          type: 'BRIDGE_LIST_MODELS',
+          payload: msg
+        });
+        if (resp && resp.ok) {
+          lastTabInfo.activeModel = resp.activeModel || lastTabInfo.activeModel;
+          lastTabInfo.availableModels = resp.models || [];
+        }
+        wsSend({
+          type: 'MODELS_LIST',
+          requestId: msg.requestId || null,
+          activeModel: (resp && resp.activeModel) || lastTabInfo.activeModel || '',
+          models: (resp && resp.models) || [],
+          error: (resp && resp.error) || ''
+        });
+      } else if (type === 'SWITCH_MODEL') {
+        const resp = await ensureContentScriptAndSend(tab, {
+          type: 'BRIDGE_SWITCH_MODEL',
+          payload: msg
+        });
+        if (resp && resp.ok && resp.activeModel) {
+          lastTabInfo.activeModel = resp.activeModel;
+        }
+        if (resp && Array.isArray(resp.models) && resp.models.length) {
+          lastTabInfo.availableModels = resp.models;
+        }
+        wsSend({
+          type: 'MODELS_LIST',
+          requestId: msg.requestId || null,
+          switched: !!(resp && resp.switched),
+          activeModel: (resp && resp.activeModel) || lastTabInfo.activeModel || '',
+          models: (resp && resp.models) || lastTabInfo.availableModels || [],
+          error: (resp && resp.error) || ''
+        });
+      } else if (type === 'SWITCH_THINKING') {
+        const resp = await ensureContentScriptAndSend(tab, {
+          type: 'BRIDGE_SWITCH_THINKING',
+          payload: msg
+        });
+        if (resp && resp.thinkingLevel !== undefined) {
+          lastTabInfo.thinkingLevel = resp.thinkingLevel;
+        }
+        if (resp && resp.activeModel) {
+          lastTabInfo.activeModel = resp.activeModel;
+        }
+        if (resp && Array.isArray(resp.levels) && resp.levels.length) {
+          lastTabInfo.availableThinkingLevels = resp.levels;
+        }
+        wsSend({
+          type: 'THINKING_RESULT',
+          requestId: msg.requestId || null,
+          ok: !!(resp && resp.ok),
+          switched: !!(resp && resp.switched),
+          activeModel: (resp && resp.activeModel) || lastTabInfo.activeModel || '',
+          thinkingLevel: (resp && resp.thinkingLevel) || lastTabInfo.thinkingLevel || '',
+          levels: (resp && resp.levels) || lastTabInfo.availableThinkingLevels || [],
+          error: (resp && resp.error) || ''
+        });
+      } else if (type === 'SWITCH_CHAT_MODE') {
+        let resp = await ensureContentScriptAndSend(tab, {
+          type: 'BRIDGE_SWITCH_CHAT_MODE',
+          payload: msg
+        });
+        // If we were inside an existing chat (/app/<id>) and New Chat button wasn't visible,
+        // navigate the tab directly to https://gemini.google.com/app and retry cleanly!
+        if (resp && !resp.ok && resp.needsNavigateToApp) {
+          await chrome.tabs.update(tab.id, { url: 'https://gemini.google.com/app' });
+          await waitForTabComplete(tab.id, 15000);
+          await new Promise(function (r) { setTimeout(r, 1400); });
+          const freshTab = await chrome.tabs.get(tab.id);
+          resp = await ensureContentScriptAndSend(freshTab, {
+            type: 'BRIDGE_SWITCH_CHAT_MODE',
+            payload: msg
+          });
+        }
+        if (resp && resp.ok && resp.chatMode) {
+          lastTabInfo.chatMode = resp.chatMode;
+        }
+        wsSend({
+          type: 'CHAT_MODE_RESULT',
+          requestId: msg.requestId || null,
+          ok: !!(resp && resp.ok),
+          chatMode: (resp && resp.chatMode) || lastTabInfo.chatMode || '',
+          error: (resp && resp.error) || ''
+        });
+      } else if (type === 'LIST_CONVERSATIONS') {
+        const resp = await ensureContentScriptAndSend(tab, { type: 'BRIDGE_LIST_CONVERSATIONS' });
+        if (resp && Array.isArray(resp.items)) {
+          lastConversations = resp.items;
+        }
+        wsSend({
+          type: 'CONVERSATIONS_LIST',
+          requestId: msg.requestId || null,
+          ok: !!(resp && resp.ok),
+          items: (resp && resp.items) || [],
+          currentUrl: (resp && resp.currentUrl) || tab.url || '',
+          error: (resp && resp.error) || ''
+        });
+      } else if (type === 'OPEN_CONVERSATION') {
+        const target = String(msg.target || '').trim();
+        let list = lastConversations;
+        if (!list.length) {
+          const lr = await ensureContentScriptAndSend(tab, { type: 'BRIDGE_LIST_CONVERSATIONS' });
+          if (lr && Array.isArray(lr.items)) {
+            list = lr.items;
+            lastConversations = list;
+          }
+        }
+        let chosen = resolveConversationMatch(target, list);
+        if (!chosen) {
+          wsSend({
+            type: 'CONVERSATION_OPENED',
+            requestId: msg.requestId || null,
+            ok: false,
+            error: 'No matching conversation found for "' + target + '". Run /history first to see numbered chats.'
+          });
+        } else if (chosen.url) {
+          const targetConvId = chosen.id || extractConvIdFromUrl(chosen.url);
+          lastTabInfo.url = chosen.url;
+          lastTabInfo.conversationId = targetConvId;
+          lastTabInfo.conversationTitle = chosen.title || '';
+          lastTabInfo.isNewChat = false;
+          await chrome.tabs.update(tab.id, { url: chosen.url });
+          await waitForTabComplete(tab.id, 15000, targetConvId);
+          const prog = await waitForHydratedProgress(tab, {
+            full: true,
+            expectedConvId: targetConvId,
+            requireAnswer: true,
+            timeoutMs: 12000
+          });
+          await sendHello({
+            url: (prog && prog.url) || chosen.url,
+            conversationId: lastTabInfo.conversationId,
+            conversationTitle: chosen.title || (prog && prog.title) || lastTabInfo.conversationTitle,
+            isNewChat: false
+          });
+          wsSend({
+            type: 'CONVERSATION_OPENED',
+            requestId: msg.requestId || null,
+            ok: true,
+            item: chosen,
+            lastReply: (prog && prog.answerPreview) || '',
+            lastReplyChars: (prog && prog.answerChars) || 0,
+            lastUserPrompt: (prog && prog.lastUserPrompt) || '',
+            thoughtHeader: (prog && prog.thoughtHeader) || '',
+            responseCount: (prog && prog.responseCount) || 0,
+            userTurnCount: (prog && prog.userTurnCount) || 0,
+            phase: (prog && prog.phase) || ''
+          });
+        } else {
+          const clickRes = await ensureContentScriptAndSend(tab, {
+            type: 'BRIDGE_OPEN_CONVERSATION_CLICK',
+            payload: { title: chosen.title }
+          });
+          const openedOk = !!(clickRes && clickRes.ok);
+          const openedUrl = (clickRes && clickRes.url) || tab.url || '';
+          const targetConvId = chosen.id || extractConvIdFromUrl(openedUrl);
+          const prog = openedOk
+            ? await waitForHydratedProgress(tab, {
+              full: true,
+              expectedConvId: targetConvId,
+              requireAnswer: true,
+              timeoutMs: 12000
+            })
+            : null;
+          const finalOpenedUrl = (prog && prog.url) || openedUrl;
+          if (openedOk) {
+            lastTabInfo.url = finalOpenedUrl;
+            lastTabInfo.conversationId = targetConvId || (prog && prog.conversationId) || '';
+            lastTabInfo.conversationTitle = chosen.title || (prog && prog.title) || '';
+            lastTabInfo.isNewChat = false;
+            await sendHello({
+              url: lastTabInfo.url,
+              conversationId: lastTabInfo.conversationId,
+              conversationTitle: lastTabInfo.conversationTitle,
+              isNewChat: false
+            });
+          }
+          wsSend({
+            type: 'CONVERSATION_OPENED',
+            requestId: msg.requestId || null,
+            ok: openedOk,
+            item: Object.assign({}, chosen, { url: openedOk ? finalOpenedUrl : '' }),
+            lastReply: (prog && prog.answerPreview) || '',
+            lastReplyChars: (prog && prog.answerChars) || 0,
+            lastUserPrompt: (prog && prog.lastUserPrompt) || '',
+            thoughtHeader: (prog && prog.thoughtHeader) || '',
+            responseCount: (prog && prog.responseCount) || 0,
+            userTurnCount: (prog && prog.userTurnCount) || 0,
+            phase: (prog && prog.phase) || '',
+            error: (clickRes && clickRes.error) || ''
+          });
+        }
+      } else if (type === 'STOP_TURN') {
+        const resp = await ensureContentScriptAndSend(tab, { type: 'BRIDGE_STOP_TURN' });
+        wsSend({
+          type: 'STOP_TURN_RESULT',
+          requestId: msg.requestId || null,
+          ok: !!(resp && resp.ok),
+          clickedStop: !!(resp && resp.clickedStop)
+        });
+      } else if (type === 'LIST_GENERATED_FILES') {
+        const resp = await ensureContentScriptAndSend(tab, { type: 'BRIDGE_LIST_GENERATED_FILES' });
+        wsSend({
+          type: 'GENERATED_FILES_LIST',
+          requestId: msg.requestId || null,
+          ok: !!(resp && resp.ok),
+          files: (resp && resp.files) || [],
+          error: (resp && resp.error) || ''
+        });
+      } else if (type === 'DOWNLOAD_GENERATED_FILES') {
+        const resolved = await ensureContentScriptAndSend(tab, {
+          type: 'BRIDGE_RESOLVE_GENERATED_FILES',
+          payload: { selector: msg.selector || { mode: 'latest' } }
+        });
+        const targets = (resolved && resolved.files) || [];
+        if (!targets.length) {
+          wsSend({
+            type: 'DOWNLOAD_FILES_RESULT',
+            requestId: msg.requestId || null,
+            ok: false,
+            files: [],
+            matchedCount: 0,
+            errors: [],
+            error: (resolved && resolved.error) || 'No matching generated files found in the current Gemini conversation.'
+          });
+          return;
+        }
+        const captured = await captureGeneratedFilesInTab(tab.id, targets);
+        wsSend({
+          type: 'DOWNLOAD_FILES_RESULT',
+          requestId: msg.requestId || null,
+          ok: captured.files.length > 0,
+          files: captured.files,
+          matchedCount: targets.length,
+          errors: captured.errors,
+          error: captured.files.length ? '' : (captured.errors[0] || 'Failed to download matched file(s).')
+        });
+      } else if (type === 'INSPECT_DOM') {
+        const resp = await ensureContentScriptAndSend(tab, {
+          type: 'BRIDGE_INSPECT_DOM',
+          payload: msg
+        });
+        wsSend({
+          type: 'DOM_INSPECT_RESULT',
+          requestId: msg.requestId || null,
+          data: resp || {}
+        });
+      } else if (msg.requestId) {
+        wsSend({
+          type: 'COMMAND_ERROR',
+          requestId: msg.requestId,
+          error: 'Unsupported bridge command: ' + type
+        });
+      }
+    } catch (err) {
+      warn('Command dispatch error:', type, err);
+      if (msg.turnId) {
+        wsSend({
+          type: 'TURN_ERROR',
+          turnId: msg.turnId,
+          code: 'dispatch_error',
+          error: String(err && err.message || err)
+        });
+      } else if (msg.requestId) {
+        wsSend({
+          type: 'COMMAND_ERROR',
+          requestId: msg.requestId,
+          error: String(err && err.message || err)
+        });
+      }
+    }
+  }
+
+  function stopHeartbeat() {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = 0;
+    }
+  }
+
+  function startHeartbeat() {
+    stopHeartbeat();
+    heartbeatTimer = setInterval(function () {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        wsSend({ type: 'PING', ts: Date.now() });
+      }
+    }, HEARTBEAT_MS);
+  }
+
+  function scheduleReconnect() {
+    if (reconnectTimer) return;
+    const delay = backoffMs;
+    backoffMs = Math.min(MAX_BACKOFF_MS, Math.round(backoffMs * 1.8));
+    reconnectTimer = setTimeout(function () {
+      reconnectTimer = 0;
+      connect();
+    }, delay);
+  }
+
+  async function connect() {
+    if (connecting) return;
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+
+    connecting = true;
+    let cfg;
+    try {
+      cfg = await loadBridgeSettings();
+    } catch (e) {
+      connecting = false;
+      scheduleReconnect();
+      return;
+    }
+    if (!cfg.token) {
+      connecting = false;
+      // Token not provisioned yet; retry slowly
+      scheduleReconnect();
+      return;
+    }
+
+    const sep = cfg.wsUrl.indexOf('?') === -1 ? '?' : '&';
+    const url = cfg.wsUrl + sep + 'token=' + encodeURIComponent(cfg.token) + '&profileId=' + encodeURIComponent(cfg.profileId || 'default');
+
+    try {
+      const sock = new WebSocket(url);
+      ws = sock;
+
+      sock.onopen = function () {
+        connecting = false;
+        wsConnected = true;
+        backoffMs = MIN_BACKOFF_MS;
+        log('Connected to local bridge:', cfg.wsUrl, 'profile=', cfg.profileId);
+        startHeartbeat();
+        sendHello();
+      };
+
+      sock.onmessage = function (evt) {
+        let msg = null;
+        try {
+          msg = JSON.parse(evt.data);
+        } catch (e) {
+          return;
+        }
+        handleBridgeCommand(msg);
+      };
+
+      sock.onerror = function () {
+        connecting = false;
+      };
+
+      sock.onclose = function () {
+        connecting = false;
+        wsConnected = false;
+        stopHeartbeat();
+        if (ws === sock) ws = null;
+        scheduleReconnect();
+      };
+    } catch (e) {
+      connecting = false;
+      warn('WebSocket init error', e);
+      scheduleReconnect();
+    }
+  }
+
+  // Keepalive alarm ensures SW wakes up and reconnects if browser ever suspends it
+  function ensureKeepaliveAlarm() {
+    try {
+      chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
+    } catch (e) { /* ignore */ }
+  }
+
+  chrome.alarms.onAlarm.addListener(function (alarm) {
+    if (alarm && alarm.name === KEEPALIVE_ALARM) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        connect();
+      } else {
+        wsSend({ type: 'PING', ts: Date.now() });
+      }
+    }
+  });
+
+  // Relay messages from content script (bridge-dom.js) to local bridge WS
+  chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
+    if (!msg || typeof msg !== 'object') return;
+
+    if (msg.type === 'BRIDGE_EVENT' && msg.event) {
+      const ev = msg.event;
+      if (sender && sender.tab) {
+        lastTabInfo.tabId = sender.tab.id;
+        if (sender.tab.url) lastTabInfo.url = sender.tab.url;
+      }
+      if (ev.type === 'TAB_READY') {
+        if (ev.activeModel) lastTabInfo.activeModel = ev.activeModel;
+        if (ev.conversationId !== undefined) lastTabInfo.conversationId = String(ev.conversationId || '');
+        if (ev.conversationTitle) lastTabInfo.conversationTitle = String(ev.conversationTitle);
+        if (typeof ev.isNewChat === 'boolean') lastTabInfo.isNewChat = ev.isNewChat;
+        if (Array.isArray(ev.availableModels) && ev.availableModels.length) {
+          lastTabInfo.availableModels = ev.availableModels;
+        }
+        sendHello();
+      } else {
+        if (ev.type === 'TURN_DONE') {
+          if (ev.url) lastTabInfo.url = String(ev.url);
+          if (ev.conversationId !== undefined) lastTabInfo.conversationId = String(ev.conversationId || '');
+          if (ev.conversationTitle && (!isGenericConvTitle(ev.conversationTitle) || !lastTabInfo.conversationTitle || isGenericConvTitle(lastTabInfo.conversationTitle))) {
+            lastTabInfo.conversationTitle = String(ev.conversationTitle);
+          }
+          if (typeof ev.isNewChat === 'boolean') lastTabInfo.isNewChat = ev.isNewChat;
+        }
+        wsSend(ev);
+      }
+      sendResponse({ ok: true, connected: wsConnected });
+      return true;
+    }
+
+    if (msg.type === 'BRIDGE_FETCH_IMAGE' && msg.url) {
+      fetchImageAsBase64(msg.url)
+        .then(function (data) {
+          sendResponse({ ok: true, data: data });
+        })
+        .catch(function (err) {
+          sendResponse({ ok: false, error: String(err && err.message || err) });
+        });
+      return true;
+    }
+
+    if (msg.type === 'BRIDGE_CAPTURE_GENERATED_FILES' && Array.isArray(msg.targets)) {
+      const tabId = (sender && sender.tab && sender.tab.id) || lastTabInfo.tabId;
+      if (!tabId) {
+        sendResponse({ ok: false, count: 0, error: 'Missing tabId' });
+        return false;
+      }
+      captureGeneratedFilesInTab(tabId, msg.targets)
+        .then(function (res) {
+          if (res.files && res.files.length) {
+            wsSend({
+              type: 'OUTPUT_FILES',
+              turnId: msg.turnId || null,
+              files: res.files,
+              errors: res.errors || []
+            });
+          }
+          sendResponse({ ok: true, count: (res.files && res.files.length) || 0, errors: res.errors || [] });
+        })
+        .catch(function (err) {
+          sendResponse({ ok: false, count: 0, error: String(err && err.message || err) });
+        });
+      return true;
+    }
+
+    if (msg.type === 'AA_EVENT' && msg.event === 'click') {
+      // Push updated Always Allow click stats asynchronously
+      setTimeout(function () {
+        if (wsConnected) sendHello();
+      }, 250);
+    }
+  });
+
+  chrome.tabs.onUpdated.addListener(function (tabId, changeInfo, tab) {
+    if (tempInspectTabIds.has(tabId)) return;
+    const isTargetTab = !lastTabInfo.tabId || tabId === lastTabInfo.tabId;
+    if (isTargetTab && (changeInfo.status === 'complete' || changeInfo.url) && tab && isGeminiAppUrl(tab.url)) {
+      lastTabInfo.tabId = tabId;
+      lastTabInfo.url = tab.url;
+      if (wsConnected) {
+        if (urlSyncTimer) clearTimeout(urlSyncTimer);
+        urlSyncTimer = setTimeout(function () {
+          urlSyncTimer = 0;
+          sendHello();
+        }, 700);
+      }
+    }
+  });
+
+  async function dedupeBlankGeminiTabs() {
+    try {
+      const tabs = await chrome.tabs.query({
+        url: ['https://gemini.google.com/app', 'https://gemini.google.com/app/']
+      });
+      if (tabs && tabs.length > 1) {
+        // Keep the first (or active) /app tab, close extra duplicate blank /app tabs
+        const keep = tabs.find(function (t) { return t.active; }) || tabs[0];
+        for (const t of tabs) {
+          if (t.id !== keep.id) {
+            try { await chrome.tabs.remove(t.id); } catch (e) {}
+          }
+        }
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  chrome.runtime.onStartup.addListener(function () {
+    ensureKeepaliveAlarm();
+    connect();
+    setTimeout(dedupeBlankGeminiTabs, 2500);
+  });
+
+  chrome.runtime.onInstalled.addListener(function () {
+    ensureKeepaliveAlarm();
+    connect();
+  });
+
+  // Immediate cold-start connect
+  ensureKeepaliveAlarm();
+  connect();
+
+  root.GeminiBridgeWS = {
+    connect: connect,
+    sendHello: sendHello,
+    isConnected: function () { return wsConnected; }
+  };
+})(typeof globalThis !== 'undefined' ? globalThis : self);
