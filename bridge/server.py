@@ -884,13 +884,16 @@ async def _ensure_slot_window(
     if slot.is_primary:
         return True, ""
     try:
+        ensure_payload: Dict[str, Any] = {
+            "type": "ENSURE_SLOT_WINDOW",
+            "slotId": slot.slot_id,
+            "newChat": bool(new_chat),
+        }
+        if not new_chat and slot.url and slot.url.startswith("https://gemini.google.com/"):
+            ensure_payload["targetUrl"] = slot.url
         resp = await state.send_ext_request(
             ext,
-            {
-                "type": "ENSURE_SLOT_WINDOW",
-                "slotId": slot.slot_id,
-                "newChat": bool(new_chat),
-            },
+            ensure_payload,
             timeout_s=45.0,
         )
     except Exception as exc:
@@ -3271,6 +3274,71 @@ async def api_list_slots(request: Request) -> JSONResponse:
     verify_api_auth(request)
     state.slot_pool.sync_primary_refs(state.turn_lock, state.session)
     return JSONResponse({"ok": True, **state.slot_pool.snapshot()})
+
+
+@app.post("/api/slots/restore")
+async def api_restore_slot_session(request: Request) -> JSONResponse:
+    """Restore a saved CLI session's Gemini Web conversation binding (primary or lazy secondary)."""
+    verify_api_auth(request)
+    state.slot_pool.sync_primary_refs(state.turn_lock, state.session)
+    body = await _read_optional_json(request)
+    skey = normalize_session_key(body.get("session_key"))
+    conv_id = str(body.get("conversation_id") or "").strip()
+    conv_url = str(body.get("conversation_url") or "").strip()
+    if conv_url and not conv_url.startswith("https://gemini.google.com/"):
+        conv_url = ""
+    if not conv_url and conv_id and re.fullmatch(r"[a-zA-Z0-9_-]{6,64}", conv_id):
+        conv_url = f"https://gemini.google.com/app/{conv_id}"
+    conv_title = str(body.get("conversation_title") or "").strip()[:120]
+    try:
+        turn_count = max(0, int(body.get("turn_count") or 0))
+    except Exception:
+        turn_count = 0
+
+    if not skey:
+        ext = state.get_active_extension()
+        if ext is None or not (conv_id or conv_url):
+            return JSONResponse({"ok": True, "restored": False, "slot_id": "slot_0"})
+        if state.turn_lock.locked():
+            return JSONResponse({"ok": True, "restored": False, "slot_id": "slot_0", "reason": "busy"})
+        if conv_id and ext.conversation_id == conv_id:
+            return JSONResponse({"ok": True, "restored": True, "slot_id": "slot_0", "already_open": True})
+        try:
+            resp = await state.send_ext_request(
+                ext,
+                {"type": "OPEN_CONVERSATION", "target": conv_id or conv_url},
+                timeout_s=20.0,
+            )
+            if resp.get("ok"):
+                item = resp.get("item") or {}
+                _update_extension_conversation_meta(
+                    ext,
+                    url=str(item.get("url") or conv_url or "") or None,
+                    conversation_id=str(item.get("id") or conv_id or "") or None,
+                    conversation_title=str(item.get("title") or conv_title or "") or None,
+                    is_new_chat=False,
+                    prefer_provided_title=True,
+                )
+                user_turn_count = int(resp.get("userTurnCount") or turn_count or 0)
+                if user_turn_count > 0:
+                    state.session.turn_count = user_turn_count
+                await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+                return JSONResponse({"ok": True, "restored": True, "slot_id": "slot_0"})
+        except Exception as exc:
+            logger.debug("Primary slot conversation restore skipped: %s", exc)
+        return JSONResponse({"ok": True, "restored": False, "slot_id": "slot_0"})
+
+    slot = state.slot_pool.restore_session_binding(
+        session_key=skey,
+        conversation_id=conv_id,
+        conversation_url=conv_url,
+        conversation_title=conv_title,
+        turn_count=turn_count,
+    )
+    if slot is None:
+        return JSONResponse({"ok": True, "restored": False, "reason": "pool_full"})
+    await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+    return JSONResponse({"ok": True, "restored": True, "slot_id": slot.slot_id, "lazy": True})
 
 
 @app.post("/api/slots/{slot_id}/close")

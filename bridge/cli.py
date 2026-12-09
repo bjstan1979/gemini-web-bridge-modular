@@ -71,6 +71,11 @@ from bridge.features import (
     start_background_update_check,
 )
 from bridge.tui_tasks import TuiTaskManager, TuiTaskSession, TurnJob
+from bridge.tui_workspace import (
+    load_workspace_state,
+    save_workspace_state,
+    workspace_state_path,
+)
 
 CONFIG_PATH = PROJECT_ROOT / "config.json"
 SECRETS_PATH = PROJECT_ROOT / "secrets.json"
@@ -2413,10 +2418,150 @@ def _handle_multitask_command(
             return True
         active.title = active.session_key or "主会话"
         active.turn_count = 0
+        active.conversation_id = ""
+        active.conversation_url = ""
+        active.transcript.clear()
         send_turn(user_in)
         return True
 
     return False
+
+
+def _sync_sessions_meta_from_bridge(
+    client: httpx.Client,
+    base_url: str,
+    task_manager: TuiTaskManager,
+    state_data: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Capture latest Gemini Web conversation_id / url for each TUI session before saving."""
+    primary = task_manager.get_session(1)
+    st = state_data
+    if st is None:
+        try:
+            st = fetch_state(client, base_url)
+        except Exception:
+            st = None
+    if primary is not None and isinstance(st, dict) and st.get("ok"):
+        ext = st.get("extension") or {}
+        cid = str(ext.get("conversation_id") or "").strip()
+        url = str(ext.get("url") or "").strip()
+        if cid:
+            primary.conversation_id = cid
+        if url.startswith("https://gemini.google.com/"):
+            primary.conversation_url = url
+    if len(task_manager.sessions) <= 1:
+        return
+    try:
+        r = client.get(f"{base_url}/api/slots", timeout=2.0)
+        if r.status_code != 200:
+            return
+        by_key = {
+            str(s.get("session_key") or "").strip(): s
+            for s in ((r.json() or {}).get("slots") or [])
+            if isinstance(s, dict)
+        }
+        for sess in task_manager.list_sessions():
+            if not sess.session_key:
+                continue
+            slot_info = by_key.get(sess.session_key)
+            if not slot_info:
+                continue
+            cid = str(slot_info.get("conversation_id") or "").strip()
+            url = str(slot_info.get("url") or "").strip()
+            if cid:
+                sess.conversation_id = cid
+            if url.startswith("https://gemini.google.com/"):
+                sess.conversation_url = url
+    except Exception:
+        pass
+
+
+def _restore_sessions_on_bridge(
+    client: httpx.Client,
+    base_url: str,
+    task_manager: TuiTaskManager,
+) -> bool:
+    """Best-effort restore saved Gemini Web conversation bindings on the bridge server."""
+    restored_primary = False
+    for sess in task_manager.list_sessions():
+        if not (sess.conversation_id or sess.conversation_url):
+            continue
+        payload = {
+            "session_key": sess.session_key,
+            "conversation_id": sess.conversation_id,
+            "conversation_url": sess.conversation_url,
+            "conversation_title": sess.title,
+            "turn_count": sess.turn_count,
+        }
+        timeout_s = 12.0 if not sess.session_key else 3.0
+        try:
+            r = client.post(f"{base_url}/api/slots/restore", json=payload, timeout=timeout_s)
+            if r.status_code == 200 and not sess.session_key and (r.json() or {}).get("restored"):
+                restored_primary = True
+        except Exception:
+            continue
+    return restored_primary
+
+
+def _render_restored_transcript(
+    console: Console,
+    sess: TuiTaskSession,
+    *,
+    max_turns: int = 10,
+    is_startup: bool = False,
+    other_sessions: Optional[list[TuiTaskSession]] = None,
+) -> None:
+    """Visually replay a restored session's recent turns so the window looks like where you left off."""
+    total_sessions = 1 + len(other_sessions or [])
+    if is_startup:
+        sess_note = f" · 共 {total_sessions} 个会话" if total_sessions > 1 else ""
+        console.print(
+            f"[#38bdf8]── 已恢复上次退出时的会话窗口（会话 #{sess.index} · {sess.title}{sess_note}）──[/]"
+        )
+        if other_sessions:
+            others_txt = " · ".join(f"#{s.index} {s.title}" for s in other_sessions)
+            console.print(f"[#94a3b8]其他已恢复会话: {others_txt}（输入 /tasks 查看 · /task <编号> 切换）[/]")
+    else:
+        console.print(
+            f"[#38bdf8]── 已切换到会话 #{sess.index}（{sess.title} · 恢复上次记录）──[/]"
+        )
+
+    entries = sess.transcript[-max_turns:]
+    if not entries:
+        console.print()
+        return
+
+    omitted = len(sess.transcript) - len(entries)
+    if omitted > 0:
+        console.print(f"[#64748b]... 已省略更早的 {omitted} 轮对话（完整记录保留在网页端）[/]")
+
+    for idx, entry in enumerate(entries):
+        if idx > 0:
+            console.print(Rule(style="#1e293b"))
+        prompt_txt = str(entry.get("prompt") or "").strip()
+        if prompt_txt:
+            console.print(Text.assemble(("❯ ", "bold #60a5fa"), (prompt_txt, "#e2e8f0")))
+            console.print()
+        steps = entry.get("thought_steps") or []
+        elapsed_s = int(entry.get("elapsed_s") or 0)
+        if steps:
+            dur = max(1, elapsed_s)
+            console.print(
+                f"[#94a3b8]✦ Thought for {dur}s · {len(steps)} steps (Ctrl+T 查看)[/]"
+            )
+        status = str(entry.get("status") or "done")
+        if status == "error":
+            err_txt = str(entry.get("error") or "Task failed")
+            console.print(f"[bold #ef4444]{err_txt}[/]")
+        else:
+            ans_md = str(entry.get("answer") or "")
+            if ans_md.strip():
+                console.print(Markdown(ans_md))
+            elif status == "cancelled":
+                console.print("[#eab308][本轮已中断][/]")
+            else:
+                console.print("[#64748b](empty response)[/]")
+        console.print()
 
 
 _SHUTDOWN_DONE = False
@@ -2761,7 +2906,15 @@ def reap_stale_tty_clis() -> list[int]:
     return killed
 
 
-def run_tui(client: httpx.Client, base_url: str, token: str, *, session_key: str = "") -> int:
+def run_tui(
+    client: httpx.Client,
+    base_url: str,
+    token: str,
+    *,
+    session_key: str = "",
+    fresh: bool = False,
+    workspace_path: Optional[Path] = None,
+) -> int:
     reap_stale_tty_clis()
     if not session_key:
         install_windows_close_hook()
@@ -2771,6 +2924,9 @@ def run_tui(client: httpx.Client, base_url: str, token: str, *, session_key: str
     sys.stdout.flush()
     HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
 
+    ws_state_path = workspace_path or workspace_state_path(PROJECT_ROOT, session_key)
+    save_lock = threading.Lock()
+    queued_attachments: list[str] = []
     state_cache: Dict[str, Any] = {"data": fetch_state(client, base_url), "ts": time.monotonic()}
     last_trace: Dict[str, Any] = {"steps": [], "elapsed_s": 0}
     turn_history: list[Dict[str, Any]] = []
@@ -2779,13 +2935,84 @@ def run_tui(client: httpx.Client, base_url: str, token: str, *, session_key: str
     _cfg = (state_cache["data"] or {}).get("config") if isinstance(state_cache["data"], dict) else None
     start_background_update_check(PROJECT_ROOT, current_version=CLI_VERSION, config=_cfg)
     max_slots_cfg = int(((_cfg or {}).get("pool") or {}).get("max_slots") or 3)
+
+    def _save_workspace(*, fetch_remote: bool = False) -> None:
+        with save_lock:
+            if fetch_remote:
+                _sync_sessions_meta_from_bridge(client, base_url, task_manager)
+            else:
+                _sync_sessions_meta_from_bridge(client, base_url, task_manager, state_data=state_cache.get("data"))
+            save_workspace_state(
+                ws_state_path,
+                task_snapshot=task_manager.to_snapshot(),
+                trace_mode=trace_mode,
+                queued_attachments=list(queued_attachments),
+                turn_history=list(turn_history),
+            )
+
+    def _record_job_transcript(sess: TuiTaskSession, job: TurnJob, thought_steps: Optional[list[str]] = None) -> None:
+        with job.cond:
+            if job.transcript_recorded:
+                return
+            job.transcript_recorded = True
+        steps = list(thought_steps or [])
+        if not steps and job.thought_text:
+            tmp_r = _StreamRenderer(expand_thoughts=False)
+            for kind, txt in job.events:
+                if kind == "thought":
+                    tmp_r.record_thought(txt)
+            steps = list(tmp_r.thought_steps)
+        task_manager.record_turn(
+            sess,
+            prompt=job.prompt,
+            answer=job.answer_text,
+            thought_steps=steps,
+            elapsed_s=job.elapsed_s,
+            status=job.status if job.status in {"done", "error", "cancelled"} else "done",
+            error=job.error,
+        )
+
+    def _on_bg_job_finished(sess: TuiTaskSession, job: TurnJob) -> None:
+        if not job.attached:
+            _record_job_transcript(sess, job)
+            _save_workspace(fetch_remote=False)
+
     task_manager = TuiTaskManager(
         base_url=base_url,
         token=token,
         primary_session_key=session_key,
         max_sessions=max_slots_cfg,
+        on_job_finished=_on_bg_job_finished,
     )
+
+    displayed_restored_sessions: set[int] = set()
+    if not fresh:
+        saved_ws = load_workspace_state(ws_state_path)
+        if saved_ws and task_manager.restore_from_snapshot(saved_ws["tasks"]):
+            trace_mode = saved_ws["trace_mode"]
+            turn_history.extend(saved_ws["turn_history"])
+            queued_attachments.extend(saved_ws["queued_attachments"])
+            if (state_cache.get("data") or {}).get("ok"):
+                if _restore_sessions_on_bridge(client, base_url, task_manager):
+                    state_cache["data"] = fetch_state(client, base_url)
+                    state_cache["ts"] = time.monotonic()
+            active_restored = task_manager.active_session
+            others = [s for s in task_manager.list_sessions() if s.index != active_restored.index]
+            if active_restored.transcript or others:
+                _render_restored_transcript(
+                    console,
+                    active_restored,
+                    is_startup=True,
+                    other_sessions=others,
+                )
+            displayed_restored_sessions.add(active_restored.index)
+
     _sync_client_session_header(client, task_manager.active_session.session_key)
+
+    def _atexit_save() -> None:
+        _save_workspace(fetch_remote=False)
+
+    atexit.register(_atexit_save)
 
     pt_style = PTStyle.from_dict(
         {
@@ -2848,6 +3075,7 @@ def run_tui(client: httpx.Client, base_url: str, token: str, *, session_key: str
             "expanded": "[#60a5fa]思考轨迹模式：默认全部展开 (F2 切换)[/]",
         }
         msg = labels[trace_mode]
+        _save_workspace(fetch_remote=False)
         run_in_terminal(lambda: console.print(msg))
 
     reserved_cmds = tuple(c.split(" ", 1)[0] for c, _ in SLASH_COMMANDS)
@@ -2891,8 +3119,12 @@ def run_tui(client: httpx.Client, base_url: str, token: str, *, session_key: str
         )
         if outcome == "done":
             _record_trace_history(prepared)
+            _record_job_transcript(active, job, thought_steps=list(last_trace.get("steps") or []))
+        elif outcome in {"error", "cancelled"}:
+            _record_job_transcript(active, job)
         console.print()
         state_cache["ts"] = 0.0
+        _save_workspace(fetch_remote=(outcome == "done"))
         rc = 0 if outcome in {"done", "detached"} else (130 if outcome == "cancelled" else 1)
         return rc, ans_md
 
@@ -2901,6 +3133,7 @@ def run_tui(client: httpx.Client, base_url: str, token: str, *, session_key: str
         state_cache["ts"] = 0.0
         job = target.current_job
         if target.is_running and job is not None:
+            displayed_restored_sessions.add(target.index)
             console.print(
                 f"[#38bdf8]已切回运行中的会话 #{target.index}[/] "
                 f"[#94a3b8]（{target.title} · 已运行 {job.elapsed_s}s，按 Ctrl+B 再次切后台 · Ctrl+C 中断）[/]"
@@ -2917,46 +3150,64 @@ def run_tui(client: httpx.Client, base_url: str, token: str, *, session_key: str
             )
             if outcome == "done":
                 _record_trace_history(job.prompt)
+                _record_job_transcript(target, job, thought_steps=list(last_trace.get("steps") or []))
+            elif outcome in {"error", "cancelled"}:
+                _record_job_transcript(target, job)
             console.print()
             state_cache["ts"] = 0.0
+            _save_workspace(fetch_remote=(outcome == "done"))
             return
         if target.has_unseen_result and job is not None:
+            displayed_restored_sessions.add(target.index)
             with job.cond:
                 job.unseen_done = False
             if job.status == "error":
+                _record_job_transcript(target, job)
                 console.print(
                     f"[bold #ef4444]会话 #{target.index} 后台任务失败[/] [#94a3b8]（耗时 {job.elapsed_s}s）:[/] {job.error}"
                 )
+                _save_workspace(fetch_remote=False)
                 return
             console.print(
                 f"[#22c55e]── 会话 #{target.index} 后台任务已完成（耗时 {job.elapsed_s}s）──[/]"
             )
             thought_txt = job.thought_text
             ans_md = job.answer_text
+            steps_out: list[str] = []
             if thought_txt:
                 tmp_r = _StreamRenderer(expand_thoughts=False)
                 for kind, txt in job.events:
                     if kind == "thought":
                         tmp_r.record_thought(txt)
                 if tmp_r.thought_steps:
+                    steps_out = list(tmp_r.thought_steps)
                     last_trace["prompt"] = job.prompt
                     last_trace["answer"] = ans_md
-                    last_trace["steps"] = list(tmp_r.thought_steps)
+                    last_trace["steps"] = steps_out
                     last_trace["elapsed_s"] = max(1, job.elapsed_s)
                     _record_trace_history(job.prompt)
                     console.print(
-                        f"[#94a3b8]✦ Thought for {max(1, job.elapsed_s)}s · {len(tmp_r.thought_steps)} steps (Ctrl+T 查看)[/]"
+                        f"[#94a3b8]✦ Thought for {max(1, job.elapsed_s)}s · {len(steps_out)} steps (Ctrl+T 查看)[/]"
                     )
+            _record_job_transcript(target, job, thought_steps=steps_out)
             if ans_md.strip():
                 console.print(Markdown(ans_md))
             else:
                 console.print("[#64748b](empty response)[/]")
             console.print()
+            _save_workspace(fetch_remote=True)
             return
+        if target.index not in displayed_restored_sessions and target.transcript:
+            displayed_restored_sessions.add(target.index)
+            _render_restored_transcript(console, target, is_startup=False)
+            _save_workspace(fetch_remote=False)
+            return
+        displayed_restored_sessions.add(target.index)
         console.print(
             f"[#38bdf8]已切换到会话 #{target.index}[/] [bold]{target.title}[/] "
             f"[#94a3b8]（共 {target.turn_count} 轮，直接输入即可继续对话）[/]"
         )
+        _save_workspace(fetch_remote=False)
 
     last_toolbar_html: list[HTML] = [HTML("")]
 
@@ -2993,8 +3244,6 @@ def run_tui(client: httpx.Client, base_url: str, token: str, *, session_key: str
         refresh_interval=2.0,
     )
 
-    queued_attachments: list[str] = []
-
     def _prompt_message() -> list[tuple[str, str]]:
         parts: list[tuple[str, str]] = []
         bg = task_manager.background_badge()
@@ -3026,6 +3275,9 @@ def run_tui(client: httpx.Client, base_url: str, token: str, *, session_key: str
         except KeyboardInterrupt:
             continue
         except EOFError:
+            _save_workspace(fetch_remote=True)
+            atexit.unregister(_atexit_save)
+            task_manager.cancel_all()
             console.print("[#64748b]Bye![/]")
             return 0
 
@@ -3036,6 +3288,7 @@ def run_tui(client: httpx.Client, base_url: str, token: str, *, session_key: str
             if low == "/attach" or low.startswith(("/attach ", "/attach\t", "/attach\n")):
                 arg = user_in[len("/attach") :].strip()
                 _handle_attach_command(arg, queued_attachments, console, _send_turn)
+                _save_workspace(fetch_remote=False)
                 continue
             dropped = line_is_only_attachments(user_in)
             if dropped:
@@ -3044,8 +3297,11 @@ def run_tui(client: httpx.Client, base_url: str, token: str, *, session_key: str
                 console.print(
                     f"[#22c55e]已加入下一条消息（共 {len(queued_attachments)} 个）。接下来输入问题并回车即发送。[/]"
                 )
+                _save_workspace(fetch_remote=False)
                 continue
             if low in {"/exit", "/quit", "exit", "quit"}:
+                _save_workspace(fetch_remote=True)
+                atexit.unregister(_atexit_save)
                 task_manager.cancel_all()
                 if session_key:
                     console.print(f"[#64748b]已退出独立会话 ({session_key})，桥接与主浏览器保持运行。[/]")
@@ -3065,6 +3321,7 @@ def run_tui(client: httpx.Client, base_url: str, token: str, *, session_key: str
                 queued_attachments=queued_attachments,
             ):
                 state_cache["ts"] = 0.0
+                _save_workspace(fetch_remote=False)
                 continue
             if low in {"/ui", "/panel", "/companion"}:
                 launch_companion_ui(console)
@@ -3091,6 +3348,7 @@ def run_tui(client: httpx.Client, base_url: str, token: str, *, session_key: str
                     console.print("[#94a3b8]已关闭思考轨迹显示（仅输出正文；随时可按 Ctrl+O 或 /trace off 恢复）[/]")
                 else:
                     print_full_trace(console, last_trace["steps"], last_trace["elapsed_s"])
+                _save_workspace(fetch_remote=False)
                 continue
             if low in {"/browser", "/webwindow"} or low.startswith("/browser "):
                 arg = low.split(" ", 1)[1].strip() if " " in low else "toggle"
@@ -3145,9 +3403,11 @@ def run_tui(client: httpx.Client, base_url: str, token: str, *, session_key: str
                 continue
             if low == "/clear":
                 console.clear()
+                task_manager.active_session.transcript.clear()
                 state_cache["data"] = fetch_state(client, base_url)
                 state_cache["ts"] = time.monotonic()
                 print_banner(console, base_url, state_cache["data"])
+                _save_workspace(fetch_remote=False)
                 continue
 
             dl_dest = _parse_download_cli_command(user_in)
@@ -3261,6 +3521,12 @@ def main() -> int:
         default=None,
         help="Bind this CLI/headless call to an isolated concurrent session slot (e.g. --session agent-a; or GWB_SESSION)",
     )
+    parser.add_argument(
+        "--fresh",
+        dest="fresh_workspace",
+        action="store_true",
+        help="Start interactive CLI with a clean window instead of restoring the previous saved session state",
+    )
     args = parser.parse_args()
 
     base_url, token = load_connection()
@@ -3288,7 +3554,7 @@ def main() -> int:
 
         if non_interactive_prompt is not None:
             return stream_plain(client, base_url, token, non_interactive_prompt, json_output=args.json_output)
-        return run_tui(client, base_url, token, session_key=session_key)
+        return run_tui(client, base_url, token, session_key=session_key, fresh=args.fresh_workspace)
 
 
 if __name__ == "__main__":

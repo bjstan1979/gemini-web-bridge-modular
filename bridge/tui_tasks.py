@@ -20,6 +20,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import httpx
 
+from bridge.tui_workspace import MAX_TRANSCRIPT_PER_SESSION, normalize_transcript_entry
+
 
 _TRANSIENT_ERRORS = (
     httpx.ConnectError,
@@ -45,6 +47,7 @@ class TurnJob:
     thought_chunks: List[str] = field(default_factory=list)
     unseen_done: bool = False
     attached: bool = False
+    transcript_recorded: bool = False
     cond: threading.Condition = field(default_factory=threading.Condition)
     cancel_event: threading.Event = field(default_factory=threading.Event)
     thread: Optional[threading.Thread] = None
@@ -101,6 +104,9 @@ class TuiTaskSession:
     current_job: Optional[TurnJob] = None
     history: List[TurnJob] = field(default_factory=list)
     turn_count: int = 0
+    conversation_id: str = ""
+    conversation_url: str = ""
+    transcript: List[Dict[str, Any]] = field(default_factory=list)
 
     @property
     def is_running(self) -> bool:
@@ -143,11 +149,14 @@ class TuiTaskManager:
         primary_session_key: str = "",
         max_sessions: int = 3,
         client_factory: Optional[Callable[[Dict[str, str]], Any]] = None,
+        on_job_finished: Optional[Callable[[TuiTaskSession, TurnJob], None]] = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.token = token
+        self.primary_session_key = primary_session_key
         self.max_sessions = max(1, min(6, int(max_sessions)))
         self._client_factory = client_factory or _default_client_factory
+        self._on_job_finished = on_job_finished
         self._next_job_id = 1
         self._next_session_index = 2
         self._lock = threading.Lock()
@@ -325,11 +334,160 @@ class TuiTaskManager:
             session.turn_count += 1
             session.history.append(job)
             job.finish("done")
+            self._notify_job_finished(session, job)
         except Exception as exc:
             if job.cancel_event.is_set():
                 job.finish("cancelled")
             else:
                 job.finish("error", error=str(exc))
+                self._notify_job_finished(session, job)
+
+    def _notify_job_finished(self, session: TuiTaskSession, job: TurnJob) -> None:
+        if callable(self._on_job_finished):
+            try:
+                self._on_job_finished(session, job)
+            except Exception:
+                pass
+
+    def record_turn(
+        self,
+        session: TuiTaskSession,
+        *,
+        prompt: str,
+        answer: str,
+        thought_steps: Optional[List[str]] = None,
+        elapsed_s: int = 0,
+        status: str = "done",
+        error: str = "",
+        ts: Optional[float] = None,
+    ) -> None:
+        entry = normalize_transcript_entry(
+            {
+                "prompt": prompt,
+                "answer": answer,
+                "thought_steps": list(thought_steps or []),
+                "elapsed_s": elapsed_s,
+                "status": status,
+                "error": error,
+                "ts": ts if ts is not None else time.time(),
+            }
+        )
+        if entry is None:
+            return
+        with self._lock:
+            session.transcript.append(entry)
+            if len(session.transcript) > MAX_TRANSCRIPT_PER_SESSION:
+                session.transcript = session.transcript[-MAX_TRANSCRIPT_PER_SESSION:]
+
+    def to_snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            sessions_out: List[Dict[str, Any]] = []
+            for idx in sorted(self.sessions.keys()):
+                sess = self.sessions[idx]
+                entries: List[Dict[str, Any]] = []
+                for raw_e in sess.transcript[-MAX_TRANSCRIPT_PER_SESSION:]:
+                    norm = normalize_transcript_entry(raw_e)
+                    if norm is not None:
+                        entries.append(norm)
+                # If a job finished in the background before being viewed on screen,
+                # preserve its answer in the saved transcript so it is never lost on exit.
+                job = sess.current_job
+                if job is not None and job.status in {"done", "error"} and job.unseen_done:
+                    ans = job.answer_text
+                    if not entries or entries[-1].get("prompt") != job.prompt or entries[-1].get("answer") != ans:
+                        norm = normalize_transcript_entry(
+                            {
+                                "prompt": job.prompt,
+                                "answer": ans,
+                                "thought_steps": [t for k, t in job.events if k == "thought"][:20],
+                                "elapsed_s": job.elapsed_s,
+                                "status": job.status,
+                                "error": job.error,
+                                "ts": time.time(),
+                            }
+                        )
+                        if norm is not None:
+                            entries.append(norm)
+                            entries = entries[-MAX_TRANSCRIPT_PER_SESSION:]
+                sessions_out.append(
+                    {
+                        "index": sess.index,
+                        "session_key": sess.session_key,
+                        "title": sess.title,
+                        "turn_count": int(sess.turn_count or 0),
+                        "conversation_id": sess.conversation_id,
+                        "conversation_url": sess.conversation_url,
+                        "transcript": entries,
+                    }
+                )
+            return {
+                "active_index": self.active_index,
+                "next_session_index": self._next_session_index,
+                "sessions": sessions_out,
+            }
+
+    def restore_from_snapshot(self, snapshot: Dict[str, Any]) -> bool:
+        if not isinstance(snapshot, dict):
+            return False
+        raw_sessions = snapshot.get("sessions")
+        if not isinstance(raw_sessions, list) or not raw_sessions:
+            return False
+        restored: Dict[int, TuiTaskSession] = {}
+        max_idx = 1
+        for item in raw_sessions:
+            if not isinstance(item, dict):
+                continue
+            try:
+                idx = int(item.get("index") or 0)
+            except Exception:
+                continue
+            if idx < 1:
+                continue
+            max_idx = max(max_idx, idx)
+            if idx == 1:
+                skey = self.primary_session_key
+                default_title = self.primary_session_key or "主会话"
+            else:
+                skey = str(item.get("session_key") or f"tui-{idx}").strip() or f"tui-{idx}"
+                default_title = f"会话 #{idx}"
+            title = str(item.get("title") or default_title).strip()[:40] or default_title
+            try:
+                turn_count = max(0, int(item.get("turn_count") or 0))
+            except Exception:
+                turn_count = 0
+            transcript: List[Dict[str, Any]] = []
+            for raw_e in (item.get("transcript") or [])[-MAX_TRANSCRIPT_PER_SESSION:]:
+                norm = normalize_transcript_entry(raw_e)
+                if norm is not None:
+                    transcript.append(norm)
+            restored[idx] = TuiTaskSession(
+                index=idx,
+                session_key=skey,
+                title=title,
+                turn_count=turn_count,
+                conversation_id=str(item.get("conversation_id") or "").strip(),
+                conversation_url=str(item.get("conversation_url") or "").strip(),
+                transcript=transcript,
+            )
+        if 1 not in restored:
+            restored[1] = TuiTaskSession(
+                index=1,
+                session_key=self.primary_session_key,
+                title=self.primary_session_key or "主会话",
+            )
+        with self._lock:
+            self.sessions = restored
+            try:
+                saved_active = int(snapshot.get("active_index") or 1)
+            except Exception:
+                saved_active = 1
+            self.active_index = saved_active if saved_active in restored else 1
+            try:
+                saved_next = int(snapshot.get("next_session_index") or (max_idx + 1))
+            except Exception:
+                saved_next = max_idx + 1
+            self._next_session_index = max(max_idx + 1, saved_next)
+        return True
 
     def has_running_jobs(self) -> bool:
         return any(sess.is_running for sess in self.sessions.values())

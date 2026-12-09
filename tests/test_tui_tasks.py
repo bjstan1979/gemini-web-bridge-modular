@@ -341,7 +341,7 @@ def test_handle_multitask_commands_new_bg_switch_and_close() -> None:
     rest_client.close()
 
 
-def test_secondary_session_cli_exit_does_not_shutdown_shared_bridge(monkeypatch) -> None:
+def test_secondary_session_cli_exit_does_not_shutdown_shared_bridge(tmp_path, monkeypatch) -> None:
     import httpx
     from bridge import cli as bridge_cli
 
@@ -365,7 +365,13 @@ def test_secondary_session_cli_exit_does_not_shutdown_shared_bridge(monkeypatch)
     monkeypatch.setattr(bridge_cli, "PromptSession", FakePromptSession)
 
     with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"ok": True}))) as cli:
-        rc = bridge_cli.run_tui(cli, "http://127.0.0.1:18765", "tok", session_key="agent-b")
+        rc = bridge_cli.run_tui(
+            cli,
+            "http://127.0.0.1:18765",
+            "tok",
+            session_key="agent-b",
+            workspace_path=tmp_path / "ws_agent_b.json",
+        )
 
     assert rc == 0
     assert hook_called["n"] == 0

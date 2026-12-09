@@ -119,6 +119,10 @@
     const primaryTab = await findGeminiTab(false);
     const accountPrefix = resolveTabAccountPrefix(primaryTab);
     const freshAppUrl = 'https://gemini.google.com' + accountPrefix + '/app';
+    const rawTargetUrl = (msg && typeof msg.targetUrl === 'string') ? msg.targetUrl.trim() : '';
+    const initialUrl = (!msg || !msg.newChat) && rawTargetUrl.startsWith('https://gemini.google.com/')
+      ? rawTargetUrl
+      : freshAppUrl;
 
     const existing = slotTabs.get(slotId);
     if (existing && existing.tabId) {
@@ -151,7 +155,7 @@
     let win = null;
     try {
       win = await chrome.windows.create({
-        url: freshAppUrl,
+        url: initialUrl,
         type: 'normal',
         focused: false,
         width: 1280,
@@ -162,7 +166,7 @@
     } catch (e) {
       // Some Chrome versions reject negative coordinates on create; retry without coords (Win32 hides it right after).
       win = await chrome.windows.create({
-        url: freshAppUrl,
+        url: initialUrl,
         type: 'normal',
         focused: false,
         width: 1280,
@@ -184,7 +188,7 @@
       windowId: win.id,
       tabId: createdTab.id,
       created: true,
-      url: (readyTab && readyTab.url) || freshAppUrl
+      url: (readyTab && readyTab.url) || initialUrl
     };
   }
 

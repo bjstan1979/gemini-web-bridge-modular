@@ -633,6 +633,25 @@ async function testBridgeWsIndependentSlotWindowIsolation() {
     assert.equal(createdWindows[0].url, 'https://gemini.google.com/u/1/app');
     assert.equal(createdWindows[0].focused, false);
 
+    // 1b) Restored secondary slot_2 with targetUrl opens directly at saved conversation URL
+    const restoredUrl = 'https://gemini.google.com/u/1/app/saved_conv_999';
+    wsSock.onmessage({
+      data: JSON.stringify({
+        type: 'ENSURE_SLOT_WINDOW',
+        slotId: 'slot_2',
+        targetUrl: restoredUrl,
+        newChat: false,
+        requestId: 'req_slot_2',
+      }),
+    });
+    const d1b = Date.now() + 2000;
+    while (Date.now() < d1b && !sentMsgs.some((m) => m.requestId === 'req_slot_2')) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const slot2Ready = sentMsgs.find((m) => m.requestId === 'req_slot_2');
+    assert.ok(slot2Ready && slot2Ready.ok === true && slot2Ready.created === true);
+    assert.equal(createdWindows[1].url, restoredUrl);
+
     // 2) SEND_PROMPT with tabId=201 routes to slot_1; default SEND_PROMPT still routes to primary tab 10
     wsSock.onmessage({ data: JSON.stringify({ type: 'SEND_PROMPT', turnId: 'turn_sec', tabId: 201, slotId: 'slot_1', text: 'hi sec' }) });
     wsSock.onmessage({ data: JSON.stringify({ type: 'SEND_PROMPT', turnId: 'turn_pri', text: 'hi pri' }) });

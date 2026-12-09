@@ -135,6 +135,57 @@ class SlotPool:
                 return slot
         return None
 
+    def restore_session_binding(
+        self,
+        *,
+        session_key: str,
+        conversation_id: str = "",
+        conversation_url: str = "",
+        conversation_title: str = "",
+        turn_count: int = 0,
+    ) -> Optional[SlotState]:
+        """Lazily bind a restored secondary session to its previous Gemini conversation URL.
+
+        Does not open a Chrome window eagerly; the window will be opened directly at
+        `conversation_url` on the first turn sent to this session.
+        """
+        key = normalize_session_key(session_key)
+        if not key or self.max_slots <= 1:
+            return None
+        existing = self.find_by_session_key(key)
+        if existing is not None:
+            if not existing.busy:
+                if conversation_id and not existing.conversation_id:
+                    existing.conversation_id = conversation_id
+                if conversation_url and not existing.url:
+                    existing.url = conversation_url
+                if conversation_title and not existing.conversation_title:
+                    existing.conversation_title = conversation_title
+                if turn_count > 0 and getattr(existing.session, "turn_count", 0) == 0:
+                    existing.session.turn_count = int(turn_count)
+            return existing
+        if len(self.slots) >= self.max_slots:
+            return None
+        for idx in range(1, self.max_slots):
+            sid = f"slot_{idx}"
+            if sid not in self.slots:
+                sess = self._session_factory()
+                if turn_count > 0:
+                    sess.turn_count = int(turn_count)
+                slot = SlotState(
+                    slot_id=sid,
+                    is_primary=False,
+                    lock=asyncio.Lock(),
+                    session=sess,
+                    session_key=key,
+                    conversation_id=conversation_id,
+                    conversation_title=conversation_title,
+                    url=conversation_url,
+                )
+                self.slots[sid] = slot
+                return slot
+        return None
+
     def any_busy(self) -> bool:
         return any(s.busy for s in self.slots.values())
 
