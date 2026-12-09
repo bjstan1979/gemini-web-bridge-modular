@@ -895,7 +895,7 @@ async def _ensure_slot_window(
         )
     except Exception as exc:
         state.slot_pool.clear_window_binding(slot.slot_id)
-        return False, str(exc)
+        return False, (str(exc) or f"{exc.__class__.__name__} while opening {slot.slot_id}")
 
     if not isinstance(resp, dict) or not resp.get("ok") or not resp.get("tabId"):
         state.slot_pool.clear_window_binding(slot.slot_id)
@@ -2416,7 +2416,7 @@ async def extension_websocket(ws: WebSocket) -> None:
                 await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
                 continue
 
-            if mtype in {"MODELS_LIST", "THINKING_RESULT", "CHAT_MODE_RESULT", "CONVERSATIONS_LIST", "CONVERSATION_OPENED", "CONVERSATION_PROGRESS", "STOP_TURN_RESULT", "DOM_INSPECT_RESULT", "NEW_CHAT_DONE", "UPLOAD_RESULT", "GENERATED_FILES_LIST", "DOWNLOAD_FILES_RESULT", "RELOAD_ACK", "COMMAND_ERROR"}:
+            if mtype in {"MODELS_LIST", "THINKING_RESULT", "CHAT_MODE_RESULT", "CONVERSATIONS_LIST", "CONVERSATION_OPENED", "CONVERSATION_PROGRESS", "STOP_TURN_RESULT", "DOM_INSPECT_RESULT", "NEW_CHAT_DONE", "UPLOAD_RESULT", "GENERATED_FILES_LIST", "DOWNLOAD_FILES_RESULT", "RELOAD_ACK", "SLOT_WINDOW_READY", "SLOT_WINDOW_CLOSED", "COMMAND_ERROR"}:
                 if mtype == "MODELS_LIST":
                     if msg.get("activeModel"):
                         conn.active_model = str(msg["activeModel"])

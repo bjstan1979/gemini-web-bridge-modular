@@ -251,3 +251,103 @@ def test_sdk_client_propagates_session_header() -> None:
         assert headers["X-Bridge-Session"] == "agent-alpha"
     finally:
         cli.close()
+
+
+def test_ws_extension_resolves_slot_window_ready_and_closed_messages() -> None:
+    """Regression test: ws_extension must resolve SLOT_WINDOW_READY and SLOT_WINDOW_CLOSED RPC futures."""
+    import threading
+    from fastapi.testclient import TestClient
+    from bridge import server as srv
+
+    srv.state.extensions.clear()
+    srv.state.pending_requests.clear()
+    for sid in list(srv.state.slot_pool.slots.keys()):
+        if sid != "slot_0":
+            srv.state.slot_pool.slots.pop(sid, None)
+    srv.state.slot_pool.configure(max_slots=3, idle_ttl_s=600)
+    token = srv.state.token
+    ws_url = f"/ws/extension?token={token}&profileId={srv.state.active_profile_id()}"
+
+    connected = threading.Event()
+    done = threading.Event()
+    received_types: list[str] = []
+
+    with TestClient(srv.app) as client:
+        def _mock_ext() -> None:
+            with client.websocket_connect(ws_url) as ws:
+                ws.send_json(
+                    {
+                        "type": "HELLO",
+                        "clientId": "ext_slot_ws_test",
+                        "profileId": srv.state.active_profile_id(),
+                        "version": f"{srv.MIN_EXTENSION_VERSION}-bridge",
+                        "url": "https://gemini.google.com/app",
+                    }
+                )
+                connected.set()
+                while not done.is_set():
+                    try:
+                        msg = ws.receive_json()
+                    except Exception:
+                        break
+                    mtype = msg.get("type")
+                    received_types.append(str(mtype))
+                    req_id = msg.get("requestId")
+                    if mtype == "ENSURE_SLOT_WINDOW":
+                        ws.send_json(
+                            {
+                                "type": "SLOT_WINDOW_READY",
+                                "requestId": req_id,
+                                "ok": True,
+                                "slotId": msg.get("slotId"),
+                                "windowId": 7001,
+                                "tabId": 8001,
+                                "created": True,
+                                "url": "https://gemini.google.com/app",
+                            }
+                        )
+                    elif mtype == "SEND_PROMPT":
+                        tid = msg.get("turnId")
+                        ws.send_json({"type": "TURN_DONE", "turnId": tid, "finalText": "slot-ok"})
+                    elif mtype == "CLOSE_SLOT_WINDOW":
+                        ws.send_json(
+                            {
+                                "type": "SLOT_WINDOW_CLOSED",
+                                "requestId": req_id,
+                                "ok": True,
+                                "slotId": msg.get("slotId"),
+                            }
+                        )
+                        break
+
+        t = threading.Thread(target=_mock_ext, daemon=True)
+        t.start()
+        assert connected.wait(timeout=3.0)
+        # Wait briefly for HELLO to register extension
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and srv.state.get_active_extension() is None:
+            time.sleep(0.02)
+        assert srv.state.get_active_extension() is not None
+
+        resp = client.post(
+            "/v1beta/models/gemini-web:streamGenerateContent?alt=sse",
+            headers={"x-goog-api-key": token, "X-Bridge-Session": "tui-2"},
+            json={"contents": [{"role": "user", "parts": [{"text": "hello slot 1"}]}]},
+            timeout=10.0,
+        )
+        assert resp.status_code == 200
+        assert "slot-ok" in resp.text
+
+        close_resp = client.post(
+            "/api/slots/slot_1/close",
+            headers={"x-goog-api-key": token},
+            timeout=10.0,
+        )
+        assert close_resp.status_code == 200
+        assert close_resp.json().get("ok") is True
+
+        done.set()
+        t.join(timeout=3.0)
+
+    assert "ENSURE_SLOT_WINDOW" in received_types
+    assert "CLOSE_SLOT_WINDOW" in received_types
