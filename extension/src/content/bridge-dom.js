@@ -31,7 +31,19 @@
   };
 
   // Read-only network stream state fed by MAIN-world net-observer.js
-  const netState = { activeStreams: 0, lastStreamEndedAt: 0, lastChunkAt: 0 };
+  const netState = {
+    activeStreams: 0,
+    lastStreamEndedAt: 0,
+    lastChunkAt: 0,
+    streamText: '',
+    streamThought: '',
+    streamConvId: '',
+    streamHasPayload: false,
+    streamEndedCleanly: false,
+    streamSeq: 0,
+    sessionMeta: { at: '', bl: '', fSid: '' },
+    onPayloadCallback: null
+  };
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('message', function (ev) {
       try {
@@ -39,6 +51,43 @@
         const d = ev.data;
         if (typeof d.activeStreams === 'number') netState.activeStreams = Math.max(0, d.activeStreams);
         if (typeof d.lastStreamEndedAt === 'number' && d.lastStreamEndedAt > 0) netState.lastStreamEndedAt = d.lastStreamEndedAt;
+        if (d.event === 'net_session_meta' && d.meta && typeof d.meta === 'object') {
+          if (d.meta.at) netState.sessionMeta.at = String(d.meta.at);
+          if (d.meta.bl) netState.sessionMeta.bl = String(d.meta.bl);
+          if (d.meta.fSid) netState.sessionMeta.fSid = String(d.meta.fSid);
+          return;
+        }
+        if (d.event === 'net_start' && d.isGenStream) {
+          netState.streamSeq++;
+          netState.streamEndedCleanly = false;
+          netState.lastChunkAt = Date.now();
+          return;
+        }
+        if (d.event === 'net_payload' && d.isGenStream) {
+          if (typeof d.text === 'string' && d.text) netState.streamText = d.text;
+          if (typeof d.thought === 'string' && d.thought) netState.streamThought = d.thought;
+          if (typeof d.conversationId === 'string' && d.conversationId) netState.streamConvId = d.conversationId;
+          netState.streamHasPayload = true;
+          netState.lastChunkAt = Date.now();
+          if (typeof netState.onPayloadCallback === 'function') {
+            try { netState.onPayloadCallback(); } catch (e2) { /* ignore */ }
+          }
+          return;
+        }
+        if (d.event === 'net_end' && d.isGenStream) {
+          if (d.hasParsedPayload) {
+            if (typeof d.finalText === 'string' && d.finalText) netState.streamText = d.finalText;
+            if (typeof d.finalThought === 'string' && d.finalThought) netState.streamThought = d.finalThought;
+            if (typeof d.conversationId === 'string' && d.conversationId) netState.streamConvId = d.conversationId;
+            netState.streamHasPayload = true;
+            netState.streamEndedCleanly = true;
+            netState.lastChunkAt = Date.now();
+          }
+          if (typeof netState.onPayloadCallback === 'function') {
+            try { netState.onPayloadCallback(); } catch (e2) { /* ignore */ }
+          }
+          return;
+        }
         if (d.event === 'net_chunk' || d.event === 'net_start') netState.lastChunkAt = Date.now();
       } catch (e) { /* ignore */ }
     });
@@ -2489,6 +2538,10 @@
       await new Promise(function (resolve, reject) {
         let finished = false;
         let pollTimer = 0;
+        netState.streamText = '';
+        netState.streamThought = '';
+        netState.streamHasPayload = false;
+        netState.streamEndedCleanly = false;
         let mutTimer = 0;
         let observer = null;
 
@@ -2496,6 +2549,7 @@
           if (finished) return;
           finished = true;
           if (pollTimer) clearInterval(pollTimer);
+          netState.onPayloadCallback = null;
           if (mutTimer) { clearTimeout(mutTimer); mutTimer = 0; }
           if (observer) observer.disconnect();
           if (err) reject(err);
@@ -2570,6 +2624,7 @@
             hasToolCardInResp: hasToolCardInResp,
             toolCardCount: toolCardCount,
             netActiveStreams: netState.activeStreams,
+            netStreamCleanEnd: !!(netState.streamEndedCleanly && netState.streamHasPayload && netState.activeStreams === 0),
             hasText: !!lastText,
             hasResponseContent: !!(lastText || (targetResp && targetResp.querySelector(SEL.responseMedia))),
             idleMs: Date.now() - lastChangeAt,
@@ -2594,9 +2649,10 @@
             autoExpandThoughtsIfCollapsed(targetResp, expandedThoughtBtns);
           }
 
-          // Extract live thinking trace & stream incremental thought deltas
-          if (targetResp) {
-            const thought = extractThinkingText(targetResp);
+          // Extract live thinking trace: prefer raw StreamGenerate network payload, fall back to DOM
+          const netThoughtNow = (netState.streamHasPayload && netState.streamThought) ? netState.streamThought : '';
+          if (netThoughtNow || targetResp) {
+            const thought = netThoughtNow || (targetResp ? extractThinkingText(targetResp) : '');
             if (thought && thought !== lastThought) {
               let tDelta = '';
               if (thought.startsWith(lastThought)) {
@@ -2621,35 +2677,29 @@
             }
           }
 
-          // Extract current Markdown
-          if (targetResp) {
-            const rawMd = extractResponseMarkdown(targetResp);
-            // Always refresh lastChangeAt on raw DOM growth so settleMs never fires
-            // prematurely while a trailing code block or table row is being held back.
+          // Extract current Markdown: prefer raw StreamGenerate network stream (zero DOM scraping),
+          // automatically falling back to DOM extraction when network payload is unavailable.
+          const netMdNow = (netState.streamHasPayload && netState.streamText) ? netState.streamText : '';
+          if (netMdNow || targetResp) {
+            const usingNetStream = !!netMdNow;
+            const rawMd = usingNetStream ? netMdNow : extractResponseMarkdown(targetResp);
             if (rawMd && rawMd !== lastRawMd) {
               lastRawMd = rawMd;
               lastChangeAt = Date.now();
             }
             let md = rawMd;
-            // While Gemini is still streaming, hold back incomplete trailing structures
-            // whose closing syntax would break prefix matching on the next chunk:
-            //   1) A still-growing trailing <code-block> (strip premature closing ```)
-            //   2) A still-growing trailing <table> row (strip the active row; if only
-            //      header+separator exist so far, hold both until row 1 starts)
-            if (stopVisible && md) {
+            if (!usingNetStream && stopVisible && md) {
               if (/\n```$/.test(md)) {
                 md = md.slice(0, -4);
               } else if (/(?:^|\n)\|[^\n]*\|$/.test(md)) {
                 const lines = md.split('\n');
                 const lastLine = lines[lines.length - 1];
                 if (/^\|(?:\s*:?-{2,}:?\s*\|)+$/.test(lastLine.trim())) {
-                  // Only header + separator exist so far; header may still be growing
                   lines.pop();
                   if (lines.length && /^\|[^\n]*\|$/.test(lines[lines.length - 1].trim())) {
                     lines.pop();
                   }
                 } else {
-                  // Hold back only the currently-typing last body row
                   lines.pop();
                 }
                 md = lines.join('\n').replace(/\n+$/, '');
@@ -2684,6 +2734,7 @@
             hasToolCardInResp: hasToolCardInResp,
             toolCardCount: toolCardCount,
             netActiveStreams: netState.activeStreams,
+            netStreamCleanEnd: !!(netState.streamEndedCleanly && netState.streamHasPayload && netState.activeStreams === 0),
             hasText: !!lastText,
             hasResponseContent: hasResponseContent,
             idleMs: idleMs,
@@ -2713,6 +2764,7 @@
           }
         }
 
+        netState.onPayloadCallback = checkProgress;
         observer = new MutationObserver(function () {
           if (mutTimer) return;
           mutTimer = setTimeout(function () {
@@ -2746,8 +2798,11 @@
       }
 
       // 7) Emit TURN_DONE (always do one final DOM read in case trailing chars or reflow rendered right at settle)
-      if (targetResp && !turnState.cancelled) {
-        const freshMd = extractResponseMarkdown(targetResp);
+      if ((targetResp || netState.streamText) && !turnState.cancelled) {
+        const domFreshMd = targetResp ? extractResponseMarkdown(targetResp) : '';
+        const freshMd = (netState.streamHasPayload && netState.streamText && netState.streamText.length >= domFreshMd.length)
+          ? netState.streamText
+          : (domFreshMd || netState.streamText);
         if (freshMd && freshMd !== lastText) {
           const extraDelta = computeMarkdownDelta(lastText, freshMd);
           if (extraDelta) {
@@ -2931,6 +2986,20 @@
       } catch (e) {
         sendResponse({ ok: false, files: [], error: String(e && e.message || e) });
       }
+      return true;
+    }
+
+    if (msg.type === 'BRIDGE_GET_RPC_META') {
+      (async function () {
+        if (!netState.sessionMeta.at && typeof window !== 'undefined' && typeof window.postMessage === 'function') {
+          try {
+            const origin = (location && location.origin && location.origin !== 'null') ? location.origin : '*';
+            window.postMessage({ source: 'gwb-bridge-dom', type: 'gwb-net-rpc-meta-req', requestId: String(Date.now()) }, origin);
+          } catch (e) { /* ignore */ }
+          await sleep(120);
+        }
+        sendResponse({ ok: !!netState.sessionMeta.at, meta: Object.assign({}, netState.sessionMeta) });
+      })();
       return true;
     }
 

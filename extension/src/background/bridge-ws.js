@@ -1020,6 +1020,110 @@
     return lastConversations;
   }
 
+  let cachedRpcMeta = { at: '', bl: '', fSid: '', fetchedAt: 0 };
+  const RPC_META_TTL_MS = 10 * 60 * 1000;
+
+  async function getGeminiRpcMeta(tab) {
+    const now = Date.now();
+    if (cachedRpcMeta.at && (now - cachedRpcMeta.fetchedAt < RPC_META_TTL_MS)) {
+      return cachedRpcMeta;
+    }
+    if (tab && tab.id) {
+      try {
+        const res = await ensureContentScriptAndSend(tab, { type: 'BRIDGE_GET_RPC_META' });
+        if (res && res.ok && res.meta && res.meta.at) {
+          cachedRpcMeta = {
+            at: String(res.meta.at),
+            bl: String(res.meta.bl || ''),
+            fSid: String(res.meta.fSid || ''),
+            fetchedAt: now
+          };
+          return cachedRpcMeta;
+        }
+      } catch (e) { /* fall through to HTML fetch */ }
+    }
+    const parser = root.GWB_RPC_PARSER;
+    if (parser && typeof parser.extractSessionMetaFromHtml === 'function' && typeof fetch === 'function') {
+      try {
+        const resp = await fetch('https://gemini.google.com/app', { credentials: 'include' });
+        if (resp && resp.ok) {
+          const html = await resp.text();
+          const parsed = parser.extractSessionMetaFromHtml(html);
+          if (parsed && parsed.at) {
+            cachedRpcMeta = {
+              at: parsed.at,
+              bl: parsed.bl || '',
+              fSid: parsed.fSid || '',
+              fetchedAt: now
+            };
+            return cachedRpcMeta;
+          }
+        }
+      } catch (e) { /* ignore */ }
+    }
+    return null;
+  }
+
+  async function callGeminiBatchExecute(rpcId, payloadArray, tab) {
+    const parser = root.GWB_RPC_PARSER;
+    if (!parser || typeof fetch !== 'function') return null;
+    const meta = await getGeminiRpcMeta(tab);
+    if (!meta || !meta.at) return null;
+
+    const qs = new URLSearchParams({
+      rpcids: rpcId,
+      'source-path': '/app',
+      rt: 'c'
+    });
+    if (meta.bl) qs.set('bl', meta.bl);
+    if (meta.fSid) qs.set('f.sid', meta.fSid);
+
+    const freq = JSON.stringify([[[rpcId, JSON.stringify(payloadArray), null, 'generic']]]);
+    const body = 'f.req=' + encodeURIComponent(freq) + '&at=' + encodeURIComponent(meta.at) + '&';
+
+    try {
+      const resp = await fetch('https://gemini.google.com/_/BardChatUi/data/batchexecute?' + qs.toString(), {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+        body: body
+      });
+      if (!resp || !resp.ok) {
+        if (resp && (resp.status === 401 || resp.status === 403)) {
+          cachedRpcMeta = { at: '', bl: '', fSid: '', fetchedAt: 0 };
+        }
+        return null;
+      }
+      return await resp.text();
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function listConversationsViaRpc(tab) {
+    const parser = root.GWB_RPC_PARSER;
+    if (!parser || typeof parser.parseBatchConversationsList !== 'function') return null;
+    const raw = await callGeminiBatchExecute('MaZiqc', [25, null, [0, null, 1]], tab);
+    if (!raw) return null;
+    const activeId = lastTabInfo.conversationId || extractConvIdFromUrl((tab && tab.url) || '');
+    const items = parser.parseBatchConversationsList(raw, activeId);
+    if (!items || !items.length) return null;
+    return { ok: true, items: items, currentUrl: (tab && tab.url) || '', source: 'rpc' };
+  }
+
+  async function readConversationTurnsViaRpc(convId, tab) {
+    const parser = root.GWB_RPC_PARSER;
+    if (!parser || typeof parser.parseBatchConversationTurns !== 'function') return null;
+    const cleanId = parser.normalizeConvId(convId);
+    if (!cleanId) return null;
+    const raw = await callGeminiBatchExecute('hNvQHb', ['c_' + cleanId, 20, null, 1, [0], [4], null, 1], tab);
+    if (!raw) return null;
+    const parsed = parser.parseBatchConversationTurns(raw, cleanId);
+    if (!parsed || !parsed.ok) return null;
+    parsed.source = 'rpc';
+    return parsed;
+  }
+
   function extractConvIdFromUrl(urlStr) {
     const m = String(urlStr || '').match(/\/app\/([a-zA-Z0-9_-]{6,})/);
     return m ? m[1] : '';
@@ -1260,8 +1364,43 @@
       };
     }
 
-    let tempTab = null;
     const expectedInspectId = directId || (chosen && chosen.id) || '';
+    if (expectedInspectId) {
+      try {
+        const rpcProg = await readConversationTurnsViaRpc(expectedInspectId, primaryTab);
+        if (rpcProg && rpcProg.ok) {
+          return {
+            ok: true,
+            phase: rpcProg.phase || 'completed',
+            source: 'rpc',
+            tabId: null,
+            tabActive: false,
+            matchedConversation: chosen || {
+              id: rpcProg.conversationId || expectedInspectId,
+              title: '',
+              url: targetUrl
+            },
+            progress: {
+              ok: true,
+              url: rpcProg.url || targetUrl,
+              conversationId: rpcProg.conversationId || expectedInspectId,
+              title: (chosen && chosen.title) || '',
+              phase: rpcProg.phase || 'completed',
+              isGenerating: false,
+              userTurnCount: rpcProg.userTurnCount || 0,
+              responseCount: rpcProg.responseCount || 0,
+              lastUserPrompt: rpcProg.lastUserPrompt || '',
+              thoughtHeader: rpcProg.thoughtHeader || '',
+              answerPreview: rpcProg.lastReply || '',
+              answerChars: rpcProg.lastReplyChars || 0
+            },
+            error: ''
+          };
+        }
+      } catch (e) { /* fall back to temp tab */ }
+    }
+
+    let tempTab = null;
     try {
       tempTab = await chrome.tabs.create({ url: targetUrl, active: false });
       if (!tempTab || !tempTab.id) {
@@ -1536,7 +1675,13 @@
           error: (resp && resp.error) || ''
         });
       } else if (type === 'LIST_CONVERSATIONS') {
-        const resp = await ensureContentScriptAndSend(tab, { type: 'BRIDGE_LIST_CONVERSATIONS' });
+        let resp = null;
+        try {
+          resp = await listConversationsViaRpc(tab);
+        } catch (e) { resp = null; }
+        if (!resp || !Array.isArray(resp.items) || !resp.items.length) {
+          resp = await ensureContentScriptAndSend(tab, { type: 'BRIDGE_LIST_CONVERSATIONS' });
+        }
         if (resp && Array.isArray(resp.items)) {
           await saveCachedConversations(resp.items);
         }
@@ -1546,6 +1691,7 @@
           ok: !!(resp && resp.ok),
           items: (resp && resp.items) || [],
           currentUrl: (resp && resp.currentUrl) || tab.url || '',
+          source: (resp && resp.source) || 'dom',
           error: (resp && resp.error) || ''
         });
       } else if (type === 'OPEN_CONVERSATION') {
@@ -1578,43 +1724,79 @@
         } else if (chosen.url) {
           const targetConvId = chosen.id || extractConvIdFromUrl(chosen.url);
           const currentConvId = extractConvIdFromUrl(tab.url || '');
+          let rpcHistory = null;
+          try {
+            rpcHistory = await readConversationTurnsViaRpc(targetConvId, tab);
+          } catch (e) { rpcHistory = null; }
+
           lastTabInfo.url = chosen.url;
           lastTabInfo.conversationId = targetConvId;
           lastTabInfo.conversationTitle = chosen.title || '';
           lastTabInfo.isNewChat = false;
-          if (!currentConvId || currentConvId !== targetConvId) {
-            await chrome.tabs.update(tab.id, { url: chosen.url });
-            await waitForTabComplete(tab.id, 15000, targetConvId);
+
+          if (rpcHistory && rpcHistory.ok) {
+            if (!msg.readOnly && (!currentConvId || currentConvId !== targetConvId)) {
+              try { chrome.tabs.update(tab.id, { url: chosen.url }); } catch (e) { /* ignore */ }
+            }
+            await sendHello({
+              url: rpcHistory.url || chosen.url,
+              conversationId: lastTabInfo.conversationId,
+              conversationTitle: chosen.title || lastTabInfo.conversationTitle,
+              isNewChat: false
+            });
+            wsSend({
+              type: 'CONVERSATION_OPENED',
+              requestId: msg.requestId || null,
+              ok: true,
+              source: 'rpc',
+              item: chosen,
+              lastReply: rpcHistory.lastReply || '',
+              lastReplyChars: rpcHistory.lastReplyChars || 0,
+              lastUserPrompt: rpcHistory.lastUserPrompt || '',
+              thoughtHeader: rpcHistory.thoughtHeader || '',
+              responseCount: rpcHistory.responseCount || 0,
+              userTurnCount: rpcHistory.userTurnCount || 0,
+              generatedFilesInLastTurn: 0,
+              lastTurnGeneratedFiles: [],
+              hasImagesInLastTurn: 0,
+              phase: rpcHistory.phase || 'completed'
+            });
+          } else {
+            if (!currentConvId || currentConvId !== targetConvId) {
+              await chrome.tabs.update(tab.id, { url: chosen.url });
+              await waitForTabComplete(tab.id, 15000, targetConvId);
+            }
+            const prog = await waitForHydratedProgress(tab, {
+              full: true,
+              exact: true,
+              expectedConvId: targetConvId,
+              requireAnswer: true,
+              timeoutMs: 14000
+            });
+            await sendHello({
+              url: (prog && prog.url) || chosen.url,
+              conversationId: lastTabInfo.conversationId,
+              conversationTitle: chosen.title || (prog && prog.title) || lastTabInfo.conversationTitle,
+              isNewChat: false
+            });
+            wsSend({
+              type: 'CONVERSATION_OPENED',
+              requestId: msg.requestId || null,
+              ok: true,
+              source: 'dom',
+              item: chosen,
+              lastReply: (prog && prog.answerPreview) || '',
+              lastReplyChars: (prog && prog.answerChars) || 0,
+              lastUserPrompt: (prog && prog.lastUserPrompt) || '',
+              thoughtHeader: (prog && prog.thoughtHeader) || '',
+              responseCount: (prog && prog.responseCount) || 0,
+              userTurnCount: (prog && prog.userTurnCount) || 0,
+              generatedFilesInLastTurn: (prog && prog.generatedFilesInLastTurn) || 0,
+              lastTurnGeneratedFiles: (prog && prog.lastTurnGeneratedFiles) || [],
+              hasImagesInLastTurn: (prog && prog.hasImagesInLastTurn) || 0,
+              phase: (prog && prog.phase) || ''
+            });
           }
-          const prog = await waitForHydratedProgress(tab, {
-            full: true,
-            exact: true,
-            expectedConvId: targetConvId,
-            requireAnswer: true,
-            timeoutMs: 14000
-          });
-          await sendHello({
-            url: (prog && prog.url) || chosen.url,
-            conversationId: lastTabInfo.conversationId,
-            conversationTitle: chosen.title || (prog && prog.title) || lastTabInfo.conversationTitle,
-            isNewChat: false
-          });
-          wsSend({
-            type: 'CONVERSATION_OPENED',
-            requestId: msg.requestId || null,
-            ok: true,
-            item: chosen,
-            lastReply: (prog && prog.answerPreview) || '',
-            lastReplyChars: (prog && prog.answerChars) || 0,
-            lastUserPrompt: (prog && prog.lastUserPrompt) || '',
-            thoughtHeader: (prog && prog.thoughtHeader) || '',
-            responseCount: (prog && prog.responseCount) || 0,
-            userTurnCount: (prog && prog.userTurnCount) || 0,
-            generatedFilesInLastTurn: (prog && prog.generatedFilesInLastTurn) || 0,
-            lastTurnGeneratedFiles: (prog && prog.lastTurnGeneratedFiles) || [],
-            hasImagesInLastTurn: (prog && prog.hasImagesInLastTurn) || 0,
-            phase: (prog && prog.phase) || ''
-          });
         } else {
           const clickRes = await ensureContentScriptAndSend(tab, {
             type: 'BRIDGE_OPEN_CONVERSATION_CLICK',

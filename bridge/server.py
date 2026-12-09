@@ -1521,28 +1521,37 @@ async def stream_turn_chunks(
             return
         else:
             try:
+                read_only_mode = state.turn_lock.locked()
+                open_payload: Dict[str, Any] = {"type": "OPEN_CONVERSATION", "target": target_chat}
+                if read_only_mode:
+                    open_payload["readOnly"] = True
                 resp = await state.send_ext_request(
                     ext,
-                    {"type": "OPEN_CONVERSATION", "target": target_chat},
+                    open_payload,
                     timeout_s=35.0,
                 )
                 if resp.get("ok"):
                     item = resp.get("item") or {}
-                    state.session.reset()
-                    user_turn_count = int(resp.get("userTurnCount") or 0)
-                    if user_turn_count > 0:
-                        state.session.turn_count = user_turn_count
-                    _update_extension_conversation_meta(
-                        ext,
-                        url=str(item["url"]) if item.get("url") else None,
-                        conversation_id=str(item.get("id") or "") if item.get("id") is not None else None,
-                        conversation_title=str(item.get("title") or target_chat),
-                        is_new_chat=False,
-                        prefer_provided_title=True,
-                    )
-                    await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+                    if not read_only_mode:
+                        state.session.reset()
+                        user_turn_count = int(resp.get("userTurnCount") or 0)
+                        if user_turn_count > 0:
+                            state.session.turn_count = user_turn_count
+                        _update_extension_conversation_meta(
+                            ext,
+                            url=str(item["url"]) if item.get("url") else None,
+                            conversation_id=str(item.get("id") or "") if item.get("id") is not None else None,
+                            conversation_title=str(item.get("title") or target_chat),
+                            is_new_chat=False,
+                            prefer_provided_title=True,
+                        )
+                        await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
                     title_disp = item.get("title") or target_chat
-                    out_parts = [f"已切换到历史会话：**{title_disp}**"]
+                    out_parts = [
+                        f"已读取历史会话（只读，未打断当前运行中的 Task）：**{title_disp}**"
+                        if read_only_mode
+                        else f"已切换到历史会话：**{title_disp}**"
+                    ]
                     last_prompt = str(resp.get("lastUserPrompt") or "").replace("\r\n", "\n").strip()
                     last_reply = str(resp.get("lastReply") or "").strip()
                     last_reply_chars = int(resp.get("lastReplyChars") or 0)

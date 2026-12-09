@@ -350,4 +350,5 @@ try {
   console.warn('[GeminiBridge] bridge-bootstrap.js missing; using example defaults. ' +
     'Run sync-extension (or launch the engine once) to generate the real one.');
 }
+importScripts('/src/shared/rpc-parser.js');
 importScripts('/src/background/bridge-ws.js');

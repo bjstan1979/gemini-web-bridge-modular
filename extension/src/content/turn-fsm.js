@@ -23,6 +23,8 @@
   function createTurnFSM(opts) {
     const cfg = opts || {};
     const settleMs = Number(cfg.settleMs !== undefined ? cfg.settleMs : 1600);
+    const netStreamSettleMs = Number(cfg.netStreamSettleMs !== undefined ? cfg.netStreamSettleMs : 250);
+    const netToolSettleMs = Number(cfg.netToolSettleMs !== undefined ? cfg.netToolSettleMs : 800);
     const toolHandoffGraceMs = Number(cfg.toolHandoffGraceMs !== undefined ? cfg.toolHandoffGraceMs : 3500);
     const staticSpinnerGraceMs = Number(cfg.staticSpinnerGraceMs !== undefined ? cfg.staticSpinnerGraceMs : 6000);
     const approvalNoticeMs = Number(cfg.approvalNoticeMs !== undefined ? cfg.approvalNoticeMs : 2500);
@@ -58,6 +60,7 @@
         const hasToolCardInResp = !!sig.hasToolCardInResp;
         const toolCardCount = Number(sig.toolCardCount || 0);
         const netActiveStreams = Number(sig.netActiveStreams || 0);
+        const netStreamCleanEnd = !!sig.netStreamCleanEnd;
         const hasText = !!sig.hasText;
         const hasResponseContent = !!sig.hasResponseContent;
         const idleMs = Number(sig.idleMs || 0);
@@ -112,10 +115,13 @@
         wasBusy = busyNow;
 
         const effectiveIdleMs = resetIdle ? 0 : idleMs;
-        const effectiveSettleMs = (hadApprovalCard || toolOrApprovalSeen)
+        const baseSettleMs = (hadApprovalCard || toolOrApprovalSeen)
           ? Math.max(settleMs, toolHandoffGraceMs)
           : settleMs;
-        const nonToolSpinnerBlocking = spinning && !toolExecSpinning && effectiveIdleMs < Math.max(effectiveSettleMs, staticSpinnerGraceMs);
+        const effectiveSettleMs = netStreamCleanEnd
+          ? Math.min(baseSettleMs, (hadApprovalCard || toolOrApprovalSeen) ? netToolSettleMs : netStreamSettleMs)
+          : baseSettleMs;
+        const nonToolSpinnerBlocking = !netStreamCleanEnd && spinning && !toolExecSpinning && effectiveIdleMs < Math.max(effectiveSettleMs, staticSpinnerGraceMs);
 
         const canFinish = (
           !stopVisible &&

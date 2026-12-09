@@ -1,0 +1,338 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const ROOT = path.join(__dirname, '..');
+const rpcParser = require(path.join(ROOT, 'extension', 'src', 'shared', 'rpc-parser.js'));
+
+function makeWrbFrame(rpcId, payloadObj) {
+  const outer = [['wrb.fr', rpcId, JSON.stringify(payloadObj), null, null, null, 'generic']];
+  const line = JSON.stringify(outer);
+  return `${line.length}\n${line}\n`;
+}
+
+async function testRpcParserStreamAndBatch() {
+  // 1) Incremental StreamGenerate decoding with thinking trace + cumulative Markdown
+  const decoder = rpcParser.createStreamFrameDecoder();
+  const cand1 = ['rc_1', ['Hello **world**'], null, null, null, null, null, null, null, null,
+    null, null, null, null, null, null, null, null, null, null,
+    null, null, null, null, null, null, null, null, null, null,
+    null, null, null, null, null, null, null, [['Step 1: inspect repo']]];
+  const payload1 = [null, ['c_abc123456', 'r_1'], null, null, [cand1]];
+  const cand2 = ['rc_1', ['Hello **world**\n\nDone!'], null, null, null, null, null, null, null, null,
+    null, null, null, null, null, null, null, null, null, null,
+    null, null, null, null, null, null, null, null, null, null,
+    null, null, null, null, null, null, null, [['Step 1: inspect repo\nStep 2: verify']]];
+  const payload2 = [null, ['c_abc123456', 'r_1'], null, null, [cand2]];
+
+  const wire = ")]}'\n\n" + makeWrbFrame(null, payload1) + makeWrbFrame(null, payload2);
+  // Split across arbitrary byte boundaries
+  const f1 = decoder.push(wire.slice(0, 45), false);
+  const f2 = decoder.push(wire.slice(45), true);
+  const allFrames = f1.concat(f2);
+  assert.equal(allFrames.length, 2, 'must decode both StreamGenerate frames');
+
+  const snaps = allFrames
+    .flatMap((fr) => rpcParser.extractWrbPayloads(fr))
+    .map((w) => rpcParser.extractStreamTurnSnapshot(w.payload))
+    .filter(Boolean);
+  assert.equal(snaps.length, 2);
+  assert.equal(snaps[0].conversationId, 'abc123456');
+  assert.equal(snaps[0].text, 'Hello **world**');
+  assert.equal(snaps[0].thought, 'Step 1: inspect repo');
+  assert.equal(snaps[1].text, 'Hello **world**\n\nDone!');
+  assert.equal(snaps[1].thought, 'Step 1: inspect repo\nStep 2: verify');
+
+  // 2) MaZiqc conversations list
+  const listRaw = ")]}'\n\n" + makeWrbFrame('MaZiqc', [
+    null,
+    null,
+    [
+      ['c_conv111111', 'Task Audit One', [1730000000]],
+      ['c_conv222222', 'Task Audit Two', [1730000050]],
+    ],
+  ]);
+  const items = rpcParser.parseBatchConversationsList(listRaw, 'conv222222');
+  assert.equal(items.length, 2);
+  assert.equal(items[0].id, 'conv111111');
+  assert.equal(items[0].url, 'https://gemini.google.com/app/conv111111');
+  assert.equal(items[0].active, false);
+  assert.equal(items[1].id, 'conv222222');
+  assert.equal(items[1].active, true);
+
+  // 3) hNvQHb conversation turns (newest-first on wire -> chronological normalized)
+  const turnsRaw = ")]}'\n\n" + makeWrbFrame('hNvQHb', [
+    [
+      // Newer turn first
+      [
+        ['c_conv222222', 'r_2'],
+        null,
+        [['Line 1 prompt\nLine 2 prompt']],
+        [[['rc_2', ['Exact **final** markdown reply\n```js\nconsole.log(1)\n```']]]],
+        [1730000200],
+      ],
+      // Older turn second
+      [
+        ['c_conv222222', 'r_1'],
+        null,
+        [['Earlier prompt']],
+        [[['rc_1', ['Earlier reply']]]],
+        [1730000100],
+      ],
+    ],
+  ]);
+  const parsedTurns = rpcParser.parseBatchConversationTurns(turnsRaw, 'c_conv222222');
+  assert.ok(parsedTurns && parsedTurns.ok);
+  assert.equal(parsedTurns.userTurnCount, 2);
+  assert.equal(parsedTurns.responseCount, 2);
+  assert.equal(parsedTurns.lastUserPrompt, 'Line 1 prompt\nLine 2 prompt');
+  assert.equal(parsedTurns.lastReply, 'Exact **final** markdown reply\n```js\nconsole.log(1)\n```');
+
+  // 4) HTML session meta extraction
+  const meta = rpcParser.extractSessionMetaFromHtml('window.WIZ_global_data={"SNlM0e":"tok_abc:123","cfb2h":"boq_test","FdrFJe":"-999"};');
+  assert.deepEqual(meta, { at: 'tok_abc:123', bl: 'boq_test', fSid: '-999' });
+}
+
+async function testTurnFsmFastNetSettleAndAlwaysAllowGuard() {
+  const fsmCode = fs.readFileSync(path.join(ROOT, 'extension', 'src', 'content', 'turn-fsm.js'), 'utf8');
+  const box = { globalThis: {} };
+  box.globalThis = box;
+  vm.runInNewContext(fsmCode, box);
+  const { createTurnFSM } = box.GWB_TURN_FSM;
+
+  // Clean network stream end finishes in 250ms instead of 1600ms
+  const fsm1 = createTurnFSM({ settleMs: 1600 });
+  fsm1.markActivity();
+  const sFast = fsm1.step({
+    now: 1000,
+    stopVisible: false,
+    activeCardsCount: 0,
+    toolExecSpinning: false,
+    spinning: false,
+    hasToolCardInResp: false,
+    toolCardCount: 0,
+    netActiveStreams: 0,
+    netStreamCleanEnd: true,
+    hasText: true,
+    hasResponseContent: true,
+    idleMs: 260,
+    elapsedMs: 1000,
+  });
+  assert.equal(sFast.canFinish, true, 'netStreamCleanEnd should settle in ~250ms instead of 1600ms');
+
+  // Must NEVER finish while Always Allow confirmation card is still visible, even if netStreamCleanEnd is true
+  const fsm2 = createTurnFSM({ settleMs: 1600 });
+  fsm2.markActivity();
+  const sBlocked = fsm2.step({
+    now: 1000,
+    stopVisible: false,
+    activeCardsCount: 1,
+    toolExecSpinning: false,
+    spinning: false,
+    hasToolCardInResp: true,
+    toolCardCount: 1,
+    netActiveStreams: 0,
+    netStreamCleanEnd: true,
+    hasText: true,
+    hasResponseContent: true,
+    idleMs: 5000,
+    elapsedMs: 5000,
+  });
+  assert.equal(sBlocked.canFinish, false, 'confirmation card must block completion until Always Allow clicks it');
+}
+
+async function testNetObserverParsesFetchStream() {
+  const netCode = fs.readFileSync(path.join(ROOT, 'extension', 'src', 'content', 'net-observer.js'), 'utf8');
+  const posted = [];
+  const cand = ['rc_1', ['Streamed directly from network!'], null, null, null, null, null, null, null, null,
+    null, null, null, null, null, null, null, null, null, null,
+    null, null, null, null, null, null, null, null, null, null,
+    null, null, null, null, null, null, null, [['Raw network thought']]];
+  const wire = ")]}'\n\n" + makeWrbFrame(null, [null, ['c_netconv99', 'r_1'], null, null, [cand]]);
+  const encoded = new TextEncoder().encode(wire);
+
+  const fakeResp = {
+    clone: () => ({
+      body: {
+        getReader: () => {
+          let sent = false;
+          return {
+            read: async () => {
+              if (!sent) {
+                sent = true;
+                return { done: false, value: encoded };
+              }
+              return { done: true, value: undefined };
+            },
+          };
+        },
+      },
+    }),
+  };
+
+  const sandbox = {
+    console,
+    URL,
+    TextDecoder,
+    setTimeout: () => 0,
+    location: { origin: 'https://gemini.google.com' },
+    WIZ_global_data: { SNlM0e: 'at_wiz_1', cfb2h: 'bl_wiz_1', FdrFJe: '12345' },
+    GWB_RPC_PARSER: rpcParser,
+    addEventListener: () => {},
+    postMessage: (msg) => posted.push(msg),
+    fetch: async () => fakeResp,
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  vm.runInNewContext(netCode, sandbox, { filename: 'net-observer.js' });
+  await sandbox.fetch('https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?bl=bl_wiz_1', {
+    method: 'POST',
+    body: 'at=at_wiz_1',
+  });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const payloadEv = posted.find((m) => m.event === 'net_payload');
+  const endEv = posted.find((m) => m.event === 'net_end' && m.isGenStream);
+  assert.ok(payloadEv, 'net-observer must emit net_payload');
+  assert.equal(payloadEv.text, 'Streamed directly from network!');
+  assert.equal(payloadEv.thought, 'Raw network thought');
+  assert.equal(payloadEv.conversationId, 'netconv99');
+  assert.ok(endEv && endEv.hasParsedPayload === true);
+  assert.equal(endEv.finalText, 'Streamed directly from network!');
+}
+
+async function testBridgeWsRpcHistoryDoesNotDisturbTaskTab() {
+  const wsCode = fs.readFileSync(path.join(ROOT, 'extension', 'src', 'background', 'bridge-ws.js'), 'utf8');
+  const sentMsgs = [];
+  const activeIntervals = [];
+  const activeTimeouts = [];
+  let tabUpdateCalls = 0;
+  let domListCalls = 0;
+  let wsSock = null;
+
+  function FakeWebSocket(url) {
+    this.url = url;
+    this.readyState = 1;
+    this.send = (raw) => sentMsgs.push(JSON.parse(raw));
+    this.close = () => { this.readyState = 3; };
+    wsSock = this;
+    const self = this;
+    activeTimeouts.push(setTimeout(() => { if (self.onopen) self.onopen(); }, 5));
+  }
+  FakeWebSocket.CONNECTING = 0;
+  FakeWebSocket.OPEN = 1;
+  FakeWebSocket.CLOSED = 3;
+
+  const listRaw = ")]}'\n\n" + makeWrbFrame('MaZiqc', [
+    null, null, [['c_rpcchat1', 'RPC History Chat', [1730000000]]],
+  ]);
+  const turnsRaw = ")]}'\n\n" + makeWrbFrame('hNvQHb', [[
+    [
+      ['c_rpcchat1', 'r_1'],
+      null,
+      [['Prompt via RPC\nLine 2']],
+      [[['rc_1', ['Exact RPC markdown reply']]]],
+      [1730000100],
+    ],
+  ]]);
+
+  const sandbox = {
+    console,
+    URL,
+    URLSearchParams,
+    WebSocket: FakeWebSocket,
+    GWB_RPC_PARSER: rpcParser,
+    fetch: async (url) => {
+      if (String(url).includes('rpcids=MaZiqc')) {
+        return { ok: true, status: 200, text: async () => listRaw };
+      }
+      if (String(url).includes('rpcids=hNvQHb')) {
+        return { ok: true, status: 200, text: async () => turnsRaw };
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    },
+    setTimeout: (fn, ms) => { const id = setTimeout(fn, ms); activeTimeouts.push(id); return id; },
+    clearTimeout,
+    setInterval: (fn, ms) => { const id = setInterval(fn, ms); activeIntervals.push(id); return id; },
+    clearInterval,
+    GEMINI_BRIDGE_BOOTSTRAP: { wsUrl: 'ws://127.0.0.1:18765/ws/extension', token: 'tok', profileId: 'default' },
+    chrome: {
+      storage: { local: { get: async () => ({}), set: async () => {} }, session: { get: async () => ({}), set: async () => {} } },
+      alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+      runtime: {
+        lastError: null,
+        getManifest: () => ({ version: '1.5.0' }),
+        onMessage: { addListener: () => {} },
+        onStartup: { addListener: () => {} },
+        onInstalled: { addListener: () => {} },
+      },
+      tabs: {
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
+        query: async () => [{ id: 10, active: true, status: 'complete', url: 'https://gemini.google.com/app/running_task_conv' }],
+        update: async () => { tabUpdateCalls++; return { id: 10 }; },
+        sendMessage: (tabId, msg, cb) => {
+          if (msg.type === 'BRIDGE_GET_RPC_META') {
+            return cb({ ok: true, meta: { at: 'at_tok_1', bl: 'bl_1', fSid: '999' } });
+          }
+          if (msg.type === 'BRIDGE_LIST_CONVERSATIONS') {
+            domListCalls++;
+            return cb({ ok: true, items: [] });
+          }
+          return cb({ ok: true, editorReady: true, url: 'https://gemini.google.com/app/running_task_conv', conversationId: 'running_task_conv', conversationTitle: 'Running Task', isNewChat: false });
+        },
+      },
+      scripting: { executeScript: async () => [] },
+    },
+  };
+  sandbox.self = sandbox;
+  sandbox.globalThis = sandbox;
+
+  try {
+    vm.runInNewContext(wsCode, sandbox, { filename: 'bridge-ws.js' });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 1) /history via RPC
+    wsSock.onmessage({ data: JSON.stringify({ type: 'LIST_CONVERSATIONS', requestId: 'req_list_rpc' }) });
+    const d1 = Date.now() + 2000;
+    while (Date.now() < d1 && !sentMsgs.some((m) => m.requestId === 'req_list_rpc')) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const listResp = sentMsgs.find((m) => m.requestId === 'req_list_rpc');
+    assert.ok(listResp && listResp.ok === true);
+    assert.equal(listResp.source, 'rpc');
+    assert.equal(listResp.items[0].id, 'rpcchat1');
+    assert.equal(domListCalls, 0, 'LIST_CONVERSATIONS via RPC must not touch DOM');
+
+    // 2) /history 1 with readOnly: true while a Task is running -> returns exact RPC history without tab navigation
+    wsSock.onmessage({ data: JSON.stringify({ type: 'OPEN_CONVERSATION', target: '1', readOnly: true, requestId: 'req_open_rpc' }) });
+    const d2 = Date.now() + 2000;
+    while (Date.now() < d2 && !sentMsgs.some((m) => m.requestId === 'req_open_rpc')) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const openResp = sentMsgs.find((m) => m.requestId === 'req_open_rpc');
+    assert.ok(openResp && openResp.ok === true);
+    assert.equal(openResp.source, 'rpc');
+    assert.equal(openResp.lastUserPrompt, 'Prompt via RPC\nLine 2');
+    assert.equal(openResp.lastReply, 'Exact RPC markdown reply');
+    assert.equal(tabUpdateCalls, 0, 'readOnly RPC history must not navigate or interrupt running Task tab');
+  } finally {
+    for (const id of activeIntervals) clearInterval(id);
+    for (const id of activeTimeouts) clearTimeout(id);
+    if (wsSock) wsSock.close();
+  }
+}
+
+(async () => {
+  await testRpcParserStreamAndBatch();
+  await testTurnFsmFastNetSettleAndAlwaysAllowGuard();
+  await testNetObserverParsesFetchStream();
+  await testBridgeWsRpcHistoryDoesNotDisturbTaskTab();
+  console.log('test_net_stream_and_rpc.cjs: ALL PASSED');
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
