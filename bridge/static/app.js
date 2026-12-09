@@ -480,144 +480,6 @@
     });
   }
 
-  // ---------------------------------------------------------------- pending attachments
-  // Files uploaded through the drop zone are staged here so they can be sent in
-  // a single real turn. Previously an upload only pushed a chip into Gemini's
-  // composer and never submitted, so chips accumulated and the model kept
-  // replying that it could not see the file.
-  const pendingAttachments = [];
-
-  function renderPendingAttachments() {
-    const box = $('pendingAttachList');
-    if (!box) return;
-    if (!pendingAttachments.length) {
-      box.textContent = tr('pendingEmpty');
-      box.classList.add('small-meta');
-      return;
-    }
-    box.textContent = '';
-    pendingAttachments.forEach(function (name, idx) {
-      const chip = document.createElement('span');
-      chip.className = 'pending-chip';
-      const label = document.createElement('span');
-      label.textContent = name;
-      const rm = document.createElement('button');
-      rm.type = 'button';
-      rm.className = 'pending-chip-x';
-      rm.textContent = '×';
-      rm.title = tr('btnRemovePending');
-      rm.onclick = function () {
-        pendingAttachments.splice(idx, 1);
-        renderPendingAttachments();
-      };
-      chip.appendChild(label);
-      chip.appendChild(rm);
-      box.appendChild(chip);
-    });
-  }
-
-  function addPendingAttachment(filename, displayName) {
-    if (!filename) return;
-    const entry = { filename: filename, displayName: displayName || filename };
-    // Re-uploading the same file produces a new internal name, so dedupe on it.
-    if (pendingAttachments.some(function (p) { return p.filename === filename; })) return;
-    pendingAttachments.push(entry);
-    renderPendingAttachments();
-  }
-
-  async function sendWithAttachments() {
-    const btn = $('btnSendWithAttach');
-    const status = $('sendStatus');
-    const promptEl = $('sendPrompt');
-    const text = (promptEl && promptEl.value ? promptEl.value : '').trim();
-    const names = pendingAttachments.map(function (p) { return p.filename; });
-
-    if (!text && !names.length) {
-      showToast(tr('toastNothingToSend'));
-      return;
-    }
-    btn.disabled = true;
-    status.textContent = tr('sendInProgress');
-    try {
-      const res = await api('/api/chat/send', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: text, attachments: names })
-      });
-      status.textContent = '';
-      if (res.ok) {
-        pendingAttachments.length = 0;
-        renderPendingAttachments();
-        if (promptEl) promptEl.value = '';
-        showToast(tr('toastSentOk'));
-        const fb = $('uploadFeedback');
-        if (fb && res.answer) {
-          fb.classList.remove('hidden');
-          fb.textContent = '';
-          const pre = document.createElement('div');
-          pre.className = 'send-answer';
-          pre.textContent = res.answer;
-          fb.appendChild(pre);
-        }
-        loadMedia();
-      } else {
-        const why = (res.attachment_errors && res.attachment_errors.join('; ')) || res.error || '';
-        status.textContent = why;
-        showToast(tr('toastSentFail') + (why ? ': ' + why : ''));
-      }
-    } catch (err) {
-      status.textContent = err.message;
-      showToast(err.message);
-    } finally {
-      btn.disabled = false;
-    }
-  }
-
-  async function uploadFile(file) {
-    if (!file) return null;
-    const fb = $('uploadFeedback');
-    fb.textContent = tr('uploading') + (file.name || 'file') + '...';
-    fb.classList.remove('hidden');
-
-    const fd = new FormData();
-    fd.append('file', file, file.name || 'pasted.png');
-    // Same model as the CLI: uploading only stores the file. The attachment is
-    // attached at send time by /api/chat/send, so it exists exactly once. Staging
-    // it here as well is what produced two copies of the same file.
-    fd.append('inject', 'false');
-
-    try {
-      const res = await api('/api/media/upload', { method: 'POST', body: fd });
-      const item = res.item || {};
-      fb.textContent = '';
-      fb.appendChild(document.createTextNode(tr('savedFile') + ' '));
-      const codeName = document.createElement('code');
-      // Show the user's own filename; the on-disk name is an internal timestamp.
-      codeName.textContent = String(item.alt || item.filename || (file && file.name) || '');
-      fb.appendChild(codeName);
-      // Queue it for the send panel. Nothing is staged in the Gemini composer:
-      // the attachment is attached once, at send time.
-      if (item.filename) {
-        addPendingAttachment(item.filename, item.alt || (file && file.name) || '');
-      }
-      showToast(tr('toastQueued'));
-      loadMedia();
-      return res;
-    } catch (err) {
-      fb.textContent = err.message;
-      showToast(err.message);
-      return null;
-    }
-  }
-
-  async function uploadFiles(files) {
-    const list = Array.from(files || []);
-    if (!list.length) return;
-    for (const f of list) {
-      await uploadFile(f);
-    }
-  }
-
   // Hide / Show Gemini browser window
   let browserHidden = false;
   $('btnToggleBrowser').onclick = async () => {
@@ -828,34 +690,6 @@
     }
   };
 
-  // Drag & Drop + Paste
-  const dz = $('dropZone');
-  dz.onclick = () => $('fileInput').click();
-  $('fileInput').onchange = (e) => {
-    if (e.target.files) uploadFiles(e.target.files);
-    e.target.value = '';
-  };
-  dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('dragover'); });
-  dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
-  dz.addEventListener('drop', (e) => {
-    e.preventDefault();
-    dz.classList.remove('dragover');
-    if (e.dataTransfer.files) uploadFiles(e.dataTransfer.files);
-  });
-  window.addEventListener('paste', (e) => {
-    const items = (e.clipboardData && e.clipboardData.items) || [];
-    for (const it of items) {
-      if (it.type && it.type.startsWith('image/')) {
-        const f = it.getAsFile();
-        if (f) {
-          e.preventDefault();
-          uploadFile(f);
-          break;
-        }
-      }
-    }
-  });
-
   function connectCompanionWS() {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${proto}//${location.host}/ws/companion`);
@@ -936,15 +770,6 @@
       }
     }
   }
-
-  if ($('btnSendWithAttach')) $('btnSendWithAttach').onclick = sendWithAttachments;
-  if ($('btnClearPending')) {
-    $('btnClearPending').onclick = function () {
-      pendingAttachments.length = 0;
-      renderPendingAttachments();
-    };
-  }
-  renderPendingAttachments();
 
   applyStaticI18n();
   api('/api/state').then(renderState).catch(() => {});

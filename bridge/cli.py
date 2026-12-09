@@ -98,6 +98,7 @@ SLASH_COMMANDS: list[Tuple[str, str]] = [
     ("/resume", "切换到指定历史会话 (同 /history，如 /resume 1 或关键词)"),
     ("/web", "使用原生 Google Search 并保留引用链接"),
     ("/raw", "仅本轮跳过附加指令前缀"),
+    ("/attach", "把本地文件加入下一条消息 (/attach 路径 | clear；也可直接把文件拖进终端)"),
     ("/status", "查看桥接、模型、思考深度、配额与 Always Allow 状态"),
     ("/clear", "清屏并重绘顶部标题"),
     ("/help", "显示全部快捷键与命令帮助"),
@@ -271,7 +272,7 @@ def print_help(console: Console) -> None:
     tbl.add_row('@file:<path>', '注入本地源码文件上下文 (无需 MCP，含空格请加引号)')
     tbl.add_row('@git', '注入当前仓库 git status + git diff 上下文 (无需 MCP)')
     tbl.add_row('@img:<path>', '附加本地图片 (含空格加引号，如 @img:"D:\\a b\\1.png" 或 @img:"/Users/you/a b/1.png")')
-    tbl.add_row('@attach:<path>', '上传本地文档/压缩包到 Gemini (zip/pdf/docx/xlsx/csv/txt/md/代码等，如 @attach:"./a.zip")')
+    tbl.add_row('@attach:<path>', '同上，写在问题里也行 (如 @attach:"./a.zip" 请审核)')
     tbl.add_row('?', '随时呼出本新手指南与核心指令提示框')
     console.print(tbl)
 
@@ -1421,6 +1422,73 @@ def status_bar_draw_sequence(bar: str, term_size: Any) -> str:
     return f"\033[{rows};1H\033[2K{bar}\033[{rows - 1};1H"
 
 
+_PATH_TOKEN_RE = re.compile(r'"([^"]+)"|\'([^\']+)\'|(\S+)')
+
+
+def extract_path_tokens(text: str) -> list[str]:
+    """Split a line into quoted or bare tokens. Drag-and-drop paths arrive this way."""
+    out: list[str] = []
+    for match in _PATH_TOKEN_RE.finditer(text or ""):
+        token = match.group(1) or match.group(2) or match.group(3)
+        if token:
+            out.append(token)
+    return out
+
+
+def resolve_attach_path(raw: str) -> Optional[Path]:
+    """Resolve a path typed or dropped into the CLI, including Windows paths in WSL."""
+    text = (raw or "").strip().strip("'\"")
+    if not text:
+        return None
+    candidate = Path(os.path.expanduser(text))
+    if candidate.is_file():
+        return candidate
+    try:
+        from bridge import wsl_proc
+
+        if wsl_proc.is_wsl():
+            converted = wsl_proc.windows_to_wsl_path(text)
+            if converted:
+                alt = Path(converted)
+                if alt.is_file():
+                    return alt
+    except Exception:
+        return None
+    return None
+
+
+def line_is_only_attachments(text: str) -> Optional[list[Path]]:
+    """If the whole line is one or more existing files, return them. Otherwise None.
+
+    A sentence that merely mentions a path must not be swallowed: any token that
+    is not a file makes this return None so the line is sent as a normal prompt.
+    """
+    tokens = extract_path_tokens(text)
+    if not tokens:
+        return None
+    # `/attach` is a command; `/home/stan/a.zip` is a path. A slash command has
+    # no further slash in its first token.
+    first = tokens[0]
+    if first.startswith("/") and first.count("/") == 1:
+        return None
+    resolved: list[Path] = []
+    for token in tokens:
+        path = resolve_attach_path(token)
+        if path is None:
+            return None
+        resolved.append(path)
+    return resolved
+
+
+def compose_prompt_with_attachments(text: str, paths: list[str]) -> str:
+    """Prepend `@attach` directives. The server already turns those into uploads."""
+    lines = [f'@attach:"{p.replace(chr(34), "")}"' for p in paths if p]
+    body = (text or "").strip()
+    if body:
+        lines.append(body)
+    return "\n".join(lines)
+
+
 def stream_rich(
     console: Console,
     client: httpx.Client,
@@ -1885,6 +1953,7 @@ def run_tui(client: httpx.Client, base_url: str, token: str) -> int:
     pt_style = PTStyle.from_dict(
         {
             "prompt": "bold #60a5fa",
+            "attach": "#94a3b8",
             "bottom-toolbar": "noreverse bg:#0b1120 #94a3b8",
             "bottom-toolbar.text": "noreverse bg:#0b1120 #94a3b8",
             "completion-menu.completion": "noreverse bg:#1e293b #e2e8f0",
@@ -1987,10 +2056,26 @@ def run_tui(client: httpx.Client, base_url: str, token: str) -> int:
         refresh_interval=2.0,
     )
 
+    queued_attachments: list[str] = []
+
+    def _prompt_message() -> list[tuple[str, str]]:
+        if not queued_attachments:
+            return [("class:prompt", "❯ ")]
+        names = ", ".join(Path(p).name for p in queued_attachments)
+        return [
+            ("class:attach", f"待发送 {len(queued_attachments)} 个附件: {names}\n"),
+            ("class:prompt", "❯ "),
+        ]
+
+    def _remember_attachment(path: Path) -> None:
+        text = str(path)
+        if text not in queued_attachments:
+            queued_attachments.append(text)
+
     while True:
         console.print(Rule(style="#334155"))
         try:
-            user_in = session.prompt([("class:prompt", "❯ ")]).strip()
+            user_in = session.prompt(_prompt_message()).strip()
         except KeyboardInterrupt:
             continue
         except EOFError:
@@ -2001,6 +2086,38 @@ def run_tui(client: httpx.Client, base_url: str, token: str) -> int:
             continue
         try:
             low = user_in.lower()
+            if low == "/attach" or low.startswith("/attach "):
+                arg = user_in.split(" ", 1)[1].strip() if " " in user_in else ""
+                if not arg:
+                    if queued_attachments:
+                        for i, path in enumerate(queued_attachments, 1):
+                            console.print(f"[#94a3b8]{i}. {path}[/]")
+                    else:
+                        console.print("[#94a3b8]待发送附件为空。用 /attach <路径>，或把文件拖进终端。[/]")
+                elif arg.lower() == "clear":
+                    queued_attachments.clear()
+                    console.print("[#94a3b8]已清空待发送附件。[/]")
+                else:
+                    found = line_is_only_attachments(arg) or (
+                        [resolve_attach_path(arg)] if resolve_attach_path(arg) else None
+                    )
+                    if not found:
+                        console.print(f"[bold #ef4444]找不到文件:[/] {arg}")
+                    else:
+                        for path in found:
+                            _remember_attachment(path)
+                        console.print(
+                            f"[#22c55e]已加入下一条消息（共 {len(queued_attachments)} 个）。接下来输入问题并回车即发送。[/]"
+                        )
+                continue
+            dropped = line_is_only_attachments(user_in)
+            if dropped:
+                for path in dropped:
+                    _remember_attachment(path)
+                console.print(
+                    f"[#22c55e]已加入下一条消息（共 {len(queued_attachments)} 个）。接下来输入问题并回车即发送。[/]"
+                )
+                continue
             if low in {"/exit", "/quit", "exit", "quit"}:
                 console.print("[#64748b]正在关闭桥接与后台浏览器进程...[/]")
                 shutdown_all_processes()
@@ -2092,7 +2209,16 @@ def run_tui(client: httpx.Client, base_url: str, token: str) -> int:
                     state_cache["ts"] = 0.0
                 continue
 
-            _send_turn(user_in)
+            outgoing = user_in
+            if queued_attachments:
+                outgoing = compose_prompt_with_attachments(user_in, list(queued_attachments))
+                console.print(
+                    f"[#94a3b8]附带 {len(queued_attachments)} 个文件："
+                    + "、".join(Path(p).name for p in queued_attachments)
+                    + "[/]"
+                )
+                queued_attachments.clear()
+            _send_turn(outgoing)
         except KeyboardInterrupt:
             state_cache["ts"] = 0.0
             console.print("\n[#eab308][已中断当前操作，输入 /exit 或按 Ctrl+D 退出][/]")
