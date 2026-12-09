@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import http.client
 import json
 import os
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -233,6 +235,171 @@ def _launch_windows_browser(
         raise RuntimeError(proc.stderr.strip() or f"powershell.exe exited with code {proc.returncode}")
 
 
+def _bridge_systemd_unit_name(root: Path) -> str:
+    """Stable per-checkout transient systemd user unit name for bridge.server."""
+    digest = hashlib.sha1(str(root.resolve()).encode("utf-8")).hexdigest()[:12]
+    return f"gemini-web-bridge-{digest}.service"
+
+
+def _systemd_user_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    uid = os.getuid() if hasattr(os, "getuid") else 1000
+    runtime_dir = env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+    env["XDG_RUNTIME_DIR"] = runtime_dir
+    bus_path = Path(runtime_dir) / "bus"
+    if not env.get("DBUS_SESSION_BUS_ADDRESS") and bus_path.exists():
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus_path}"
+    return env
+
+
+def _can_use_systemd_user() -> bool:
+    """Return True when systemd --user is reachable for detached transient service spawning."""
+    if os.environ.get("GWB_DISABLE_SYSTEMD") == "1":
+        return False
+    if sys.platform != "linux":
+        return False
+    if not (shutil.which("systemd-run") and shutil.which("systemctl")):
+        return False
+    sd_env = _systemd_user_env()
+    runtime_dir = sd_env.get("XDG_RUNTIME_DIR") or ""
+    if not runtime_dir or not (Path(runtime_dir) / "bus").exists():
+        return False
+    return True
+
+
+def _resolve_persistent_wsl_interop() -> str:
+    """Prefer PID 1's permanent WSL interop socket so Windows .exe calls survive caller shell exit."""
+    init_interop = Path("/run/WSL/1_interop")
+    if init_interop.exists():
+        return str(init_interop)
+    return str(os.environ.get("WSL_INTEROP") or "")
+
+
+def _launch_bridge_via_systemd(
+    root: Path,
+    venv_py: str,
+    out_log_path: Path,
+    err_log_path: Path,
+    env: Dict[str, str],
+) -> Optional[int]:
+    """Spawn bridge.server inside an independent systemd --user cgroup/process tree.
+
+    Because systemd --user performs the actual fork/exec outside the caller's process
+    tree, bridge.server survives callers wrapped in ptrace/rollback/cgroup reapers
+    (such as Pi's pi-rb-cow tracer or CI/agent shell runners).
+    Returns MainPID (>= 0) on success, or None to fall back to subprocess.Popen.
+    """
+    unit = _bridge_systemd_unit_name(root)
+    sd_env = _systemd_user_env()
+    try:
+        subprocess.run(
+            ["systemctl", "--user", "reset-failed", unit],
+            env=sd_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except Exception:
+        pass
+
+    forward_env = dict(env)
+    interop = _resolve_persistent_wsl_interop()
+    if interop:
+        forward_env["WSL_INTEROP"] = interop
+
+    env_keys = (
+        "GEMINI_BRIDGE_ROOT",
+        "PYTHONUTF8",
+        "PATH",
+        "WSL_DISTRO_NAME",
+        "WSL_INTEROP",
+        "WSL2_GUI_APPS_ENABLED",
+        "WSLENV",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    )
+
+    cmd: List[str] = [
+        "systemd-run",
+        "--user",
+        f"--unit={unit}",
+        "--collect",
+        "--quiet",
+        f"--description=Gemini Web Bridge ({root.name})",
+        f"--working-directory={root}",
+        f"--property=StandardOutput=file:{out_log_path}",
+        f"--property=StandardError=file:{err_log_path}",
+        "--property=KillMode=control-group",
+    ]
+    for key in env_keys:
+        val = forward_env.get(key)
+        if val:
+            cmd.append(f"--setenv={key}={val}")
+    cmd.extend([venv_py, "-m", "bridge.server"])
+
+    try:
+        res = subprocess.run(cmd, env=sd_env, capture_output=True, text=True, timeout=10)
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+
+    try:
+        show = subprocess.run(
+            ["systemctl", "--user", "show", "-p", "MainPID", "--value", unit],
+            env=sd_env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if show.returncode == 0:
+            pid_str = show.stdout.strip()
+            if pid_str.isdigit():
+                return int(pid_str)
+    except Exception:
+        pass
+    return 0
+
+
+def _stop_bridge_systemd_unit(root: Path) -> Optional[int]:
+    """Stop the transient systemd --user unit for this project if active. Returns stopped PID if any."""
+    if not _can_use_systemd_user():
+        return None
+    unit = _bridge_systemd_unit_name(root)
+    sd_env = _systemd_user_env()
+    try:
+        show = subprocess.run(
+            ["systemctl", "--user", "show", "-p", "ActiveState", "-p", "MainPID", "--value", unit],
+            env=sd_env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if show.returncode != 0:
+            return None
+        lines = [ln.strip() for ln in show.stdout.splitlines() if ln.strip()]
+        active_state = lines[0] if len(lines) >= 1 else ""
+        pid_val = int(lines[1]) if len(lines) >= 2 and lines[1].isdigit() else 0
+        if active_state not in {"active", "activating", "reloading", "deactivating"} and pid_val <= 0:
+            return None
+        subprocess.run(
+            ["systemctl", "--user", "stop", unit],
+            env=sd_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        return pid_val if pid_val > 0 else None
+    except Exception:
+        return None
+
+
 def ensure_bridge_running(root: Path, cfg: Dict[str, Any], *, quiet: bool = False) -> Optional[Dict[str, Any]]:
     host, port = _get_bridge_endpoint(cfg)
     health = _http_json(host, port, "GET", "/api/health", timeout=1.5)
@@ -257,27 +424,41 @@ def ensure_bridge_running(root: Path, cfg: Dict[str, Any], *, quiet: bool = Fals
 
     logs_dir = root / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
-    out_log = open(logs_dir / "bridge.log", "wb")
-    err_log = open(logs_dir / "bridge.err.log", "wb")
+    out_log_path = logs_dir / "bridge.log"
+    err_log_path = logs_dir / "bridge.err.log"
     env = dict(os.environ)
     env["GEMINI_BRIDGE_ROOT"] = str(root)
     env["PYTHONUTF8"] = "1"
     venv_py = _resolve_venv_python(root)
-    try:
-        proc = subprocess.Popen(
-            [venv_py, "-m", "bridge.server"],
-            cwd=str(root),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=out_log,
-            stderr=err_log,
-            start_new_session=True,
-        )
-    finally:
-        out_log.close()
-        err_log.close()
 
-    (logs_dir / "bridge.pid").write_text(f"{proc.pid}\n", encoding="utf-8")
+    spawn_mode = "popen"
+    daemon_pid = 0
+    if _can_use_systemd_user():
+        sd_pid = _launch_bridge_via_systemd(root, venv_py, out_log_path, err_log_path, env)
+        if sd_pid is not None:
+            spawn_mode = "systemd-user"
+            daemon_pid = sd_pid
+
+    if spawn_mode != "systemd-user":
+        out_log = open(out_log_path, "wb")
+        err_log = open(err_log_path, "wb")
+        try:
+            proc = subprocess.Popen(
+                [venv_py, "-m", "bridge.server"],
+                cwd=str(root),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=out_log,
+                stderr=err_log,
+                start_new_session=True,
+            )
+            daemon_pid = proc.pid
+        finally:
+            out_log.close()
+            err_log.close()
+
+    if daemon_pid > 0:
+        (logs_dir / "bridge.pid").write_text(f"{daemon_pid}\n", encoding="utf-8")
 
     # Fast adaptive polling (50ms -> 150ms) instead of 350ms fixed bash sleeps
     deadline = time.monotonic() + 10.0
@@ -286,13 +467,19 @@ def ensure_bridge_running(root: Path, cfg: Dict[str, Any], *, quiet: bool = Fals
         time.sleep(delay)
         health = _http_json(host, port, "GET", "/api/health", timeout=1.0)
         if health is not None:
+            if daemon_pid <= 0:
+                pids = [p for p in wsl_proc.find_listening_pids_for_port(port) if wsl_proc.is_project_bridge_process(p, root)]
+                if pids:
+                    daemon_pid = pids[0]
+                    (logs_dir / "bridge.pid").write_text(f"{daemon_pid}\n", encoding="utf-8")
             if not quiet:
-                print(f"[Bridge] Healthy (PID {proc.pid}) at http://{host}:{port}")
+                mode_tag = ", systemd-user" if spawn_mode == "systemd-user" else ""
+                print(f"[Bridge] Healthy (PID {daemon_pid}{mode_tag}) at http://{host}:{port}")
             return health
         delay = min(0.15, delay * 1.35)
 
     print(
-        f"[Bridge] Warning: Bridge server did not respond on http://{host}:{port}/api/health within 10s. Check {logs_dir / 'bridge.err.log'}",
+        f"[Bridge] Warning: Bridge server did not respond on http://{host}:{port}/api/health within 10s. Check {err_log_path}",
         file=sys.stderr,
     )
     return None
@@ -307,6 +494,7 @@ def cmd_start_engine(
     minimized: bool = False,
     off_screen: bool = False,
     quiet: bool = False,
+    wait_extension_s: float = 0.0,
 ) -> int:
     cfg = _load_config(root)
     host, port = _get_bridge_endpoint(cfg)
@@ -335,6 +523,20 @@ def cmd_start_engine(
     if already_pids:
         if not quiet:
             print(f"[Engine] Windows browser profile '{active_profile}' is already running (skipping duplicate launch).")
+        if wait_extension_s and wait_extension_s > 0:
+            ext_deadline = time.monotonic() + float(wait_extension_s)
+            while time.monotonic() < ext_deadline:
+                h = _http_json(host, port, "GET", "/api/health", timeout=1.5)
+                if h and h.get("extension_connected"):
+                    if not quiet:
+                        print(f"[Engine] Extension connected (profile={h.get('active_profile') or active_profile}).")
+                    return 0
+                time.sleep(0.25)
+            print(
+                f"[Engine] Warning: Chrome extension did not connect within {wait_extension_s:g}s.",
+                file=sys.stderr,
+            )
+            return 1
         return 0
 
     if not quiet:
@@ -371,6 +573,21 @@ def cmd_start_engine(
         print(
             f"[Note] If Chrome 137+ ignores --load-extension on first run, open chrome://extensions -> enable Developer Mode -> Load unpacked -> {win_ext_dir}"
         )
+
+    if wait_extension_s and wait_extension_s > 0:
+        ext_deadline = time.monotonic() + float(wait_extension_s)
+        while time.monotonic() < ext_deadline:
+            h = _http_json(host, port, "GET", "/api/health", timeout=1.5)
+            if h and h.get("extension_connected"):
+                if not quiet:
+                    print(f"[Engine] Extension connected (profile={h.get('active_profile') or active_profile}).")
+                return 0
+            time.sleep(0.25)
+        print(
+            f"[Engine] Warning: Chrome extension did not connect within {wait_extension_s:g}s.",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 
@@ -473,6 +690,15 @@ def cmd_stop_bridge(root: Path) -> int:
         warnings.append(f"[Bridge] Warning: Could not confirm that PID {pid} exited after requesting shutdown.")
         status = 1
         return False
+
+    sd_stopped_pid = _stop_bridge_systemd_unit(root)
+    if sd_stopped_pid is not None:
+        attempted.add(sd_stopped_pid)
+        stopped.append(sd_stopped_pid)
+        if pid_file.is_file():
+            pid_text = pid_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if pid_text.isdigit() and int(pid_text) == sd_stopped_pid:
+                pid_file.unlink(missing_ok=True)
 
     if pid_file.is_file():
         pid_text = pid_file.read_text(encoding="utf-8", errors="ignore").strip()
@@ -699,6 +925,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_eng.add_argument("--minimized", action="store_true")
     p_eng.add_argument("--off-screen", action="store_true")
     p_eng.add_argument("--quiet", action="store_true")
+    p_eng.add_argument(
+        "--wait-extension",
+        dest="wait_extension_s",
+        nargs="?",
+        const=20.0,
+        default=0.0,
+        type=float,
+        help="Wait up to N seconds (default 20) for the Chrome extension WebSocket to connect before exiting",
+    )
 
     p_comp = sub.add_parser("open-companion")
     p_comp.add_argument("--browser", default="chrome", choices=("auto", "edge", "chrome"))
@@ -724,6 +959,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             minimized=args.minimized,
             off_screen=args.off_screen,
             quiet=args.quiet,
+            wait_extension_s=float(args.wait_extension_s or 0.0),
         )
     if args.cmd == "open-companion":
         return cmd_open_companion(root, browser=args.browser)

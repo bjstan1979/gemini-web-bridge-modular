@@ -872,3 +872,90 @@ def test_ask_gemini_web_sh_supports_session_flag() -> None:
     assert "--timeout)" in content
     assert "--timeout=*)" in content
     assert 'cmd+=(--timeout "$timeout_s")' in content
+
+
+def test_wsl_launcher_systemd_user_spawn_and_stop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ensure_bridge_running uses systemd-run --user when available and cmd_stop_bridge stops the unit."""
+    import bridge.wsl_launcher as wsl_launcher
+
+    fake_root = tmp_path / "sd_test"
+    fake_root.mkdir(parents=True, exist_ok=True)
+    (fake_root / "config.json").write_text(json.dumps({"host": "127.0.0.1", "port": 19892}), encoding="utf-8")
+
+    run_cmds: List[List[str]] = []
+
+    def fake_run(cmd, **_kw):
+        run_cmds.append(list(cmd))
+        if cmd[:3] == ["systemctl", "--user", "show"]:
+            if "ActiveState" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="active\n55123\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="55123\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    health_calls = {"n": 0}
+
+    def fake_http(_host, _port, _method, path, **_kw):
+        if path == "/api/health":
+            health_calls["n"] += 1
+            return None if health_calls["n"] == 1 else {"ok": True, "extension_connected": True}
+        return None
+
+    monkeypatch.setattr(wsl_launcher, "_can_use_systemd_user", lambda: True)
+    monkeypatch.setattr(wsl_launcher, "_resolve_persistent_wsl_interop", lambda: "/run/WSL/1_interop")
+    monkeypatch.setattr(wsl_launcher, "_resolve_venv_python", lambda _r: "/fake/venv/bin/python")
+    monkeypatch.setattr(wsl_launcher, "_http_json", fake_http)
+    monkeypatch.setattr(wsl_proc, "find_listening_pids_for_port", lambda _p: [])
+    monkeypatch.setattr(wsl_launcher.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        wsl_launcher.subprocess,
+        "Popen",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Popen must not run when systemd-run succeeds")),
+    )
+
+    health = wsl_launcher.ensure_bridge_running(fake_root, {"host": "127.0.0.1", "port": 19892}, quiet=True)
+    assert health is not None and health.get("ok") is True
+    assert (fake_root / "logs" / "bridge.pid").read_text(encoding="utf-8").strip() == "55123"
+
+    sd_run_cmd = next(c for c in run_cmds if c[0] == "systemd-run")
+    assert "--user" in sd_run_cmd
+    assert "--collect" in sd_run_cmd
+    assert any(arg.startswith("--unit=gemini-web-bridge-") for arg in sd_run_cmd)
+    assert "--setenv=WSL_INTEROP=/run/WSL/1_interop" in sd_run_cmd
+    assert "--property=KillMode=control-group" in sd_run_cmd
+
+    # cmd_stop_bridge stops the systemd unit and removes bridge.pid
+    rc = wsl_launcher.cmd_stop_bridge(fake_root)
+    assert rc == 0
+    assert any(c[:3] == ["systemctl", "--user", "stop"] for c in run_cmds)
+    assert not (fake_root / "logs" / "bridge.pid").exists()
+
+
+def test_wsl_launcher_start_engine_wait_extension(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """start-engine --wait-extension polls /api/health until extension_connected becomes True."""
+    import bridge.wsl_launcher as wsl_launcher
+
+    fake_root = tmp_path / "wait_ext_test"
+    fake_root.mkdir(parents=True, exist_ok=True)
+    (fake_root / "config.json").write_text(json.dumps({"host": "127.0.0.1", "port": 19893}), encoding="utf-8")
+
+    monkeypatch.setattr(wsl_launcher, "_ensure_bootstrap_js", lambda *_a, **_kw: None)
+    monkeypatch.setattr(wsl_launcher, "ensure_bridge_running", lambda *_a, **_kw: {"ok": True, "extension_connected": False})
+    monkeypatch.setattr(wsl_proc, "sync_wsl_extension_mirror", lambda _r: r"C:\ext")
+    monkeypatch.setattr(wsl_proc, "find_windows_browser_exe", lambda *_a, **_kw: ("/mnt/c/chrome.exe", r"C:\chrome.exe"))
+    monkeypatch.setattr(wsl_proc, "resolve_wsl_windows_profile_dir", lambda *_a, **_kw: r"C:\prof\default")
+    monkeypatch.setattr(wsl_launcher, "_win_op", lambda *_a, **_kw: {"ok": True, "pids": []})
+    monkeypatch.setattr(wsl_launcher, "_launch_windows_browser", lambda *_a, **_kw: True)
+    monkeypatch.setattr(wsl_launcher.time, "sleep", lambda _s: None)
+
+    polls = {"n": 0}
+
+    def fake_http(_host, _port, _method, path, **_kw):
+        if path == "/api/health":
+            polls["n"] += 1
+            return {"ok": True, "extension_connected": polls["n"] >= 3, "active_profile": "default"}
+        return None
+
+    monkeypatch.setattr(wsl_launcher, "_http_json", fake_http)
+    rc = wsl_launcher.cmd_start_engine(fake_root, off_screen=True, quiet=True, wait_extension_s=5.0)
+    assert rc == 0
+    assert polls["n"] == 3

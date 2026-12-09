@@ -18,7 +18,7 @@ curl --noproxy '*' -fsS http://127.0.0.1:18765/api/health
 ```
 
 Expected: `"ok": true` and `"extension_connected": true`.
-If unreachable or disconnected, stop and ask the user to launch Gemini Web Bridge CLI first — never log into Google automatically.
+If unreachable or disconnected, stop and ask the user to launch Gemini Web Bridge CLI first — never log into Google automatically. (On WSL/Linux when the user explicitly asks to start headlessly: `cd "$GWB_ROOT" && venv/bin/python -m bridge.wsl_launcher start-engine --off-screen --wait-extension 20`, which detaches `bridge.server` into an independent `systemd --user` unit; never run `python -m bridge.server` directly in a foreground shell with `timeout: 0`.)
 
 ## Step 2: Invoke via Headless CLI / Wrapper
 
