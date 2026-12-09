@@ -239,28 +239,30 @@ def test_win_helper_profiles_root_scope_is_forwarded(tmp_path: Path, monkeypatch
     assert 'strings.HasPrefix(dir, lowerScope+`\\`)' in go_src
 
 
-def test_pytest_run_never_overwrites_user_config() -> None:
-    """Guard against tests mutating the user's real config.json.
+def test_pytest_run_never_overwrites_user_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Guard against tests mutating a real config.json.
 
     The autouse fixture in conftest.py pins ``profiles.active`` to ``default`` so the mock
     extension matches. Without also neutralising ``save_config``, any test that hits
     ``/api/profiles/switch`` writes that pinned value over the user's actual account choice.
-    This test asserts the sanitiser is in force and the file on disk is untouched.
+
+    This test is deliberately hermetic: it redirects CONFIG_PATH at a temp file so it can run
+    on a fresh clone with no config.json, and asserts the conftest sanitiser keeps that file
+    byte-identical even when save_config() is called.
     """
     import json
 
-    on_disk = json.loads(srv.CONFIG_PATH.read_text(encoding="utf-8"))
-    on_disk_active = (on_disk.get("profiles") or {}).get("active")
+    fake_config = tmp_path / "config.json"
+    fake_config.write_text(json.dumps({"profiles": {"active": "real-account"}}), encoding="utf-8")
+    monkeypatch.setattr(srv, "CONFIG_PATH", fake_config)
 
-    # The fixture pins the in-memory view (mock extension uses profileId=default) ...
+    # The fixture pins the in-memory view used by the mock extension ...
     assert srv.state.active_profile_id() == "default"
-    # ... while the persisted user choice is left alone on disk.
-    assert on_disk_active != "default"
-
-    # Calling the writer must be a no-op thanks to the conftest patch.
-    before = srv.CONFIG_PATH.read_bytes()
+    # ... but the persisted choice must stay whatever it was on disk.
+    before = fake_config.read_bytes()
     srv.save_config(dict(srv.state.config))
-    assert srv.CONFIG_PATH.read_bytes() == before, "save_config wrote the user's real config.json"
+    assert fake_config.read_bytes() == before, "save_config wrote the real config.json"
+    assert json.loads(before)["profiles"]["active"] == "real-account"
 
 
 def test_sdk_zero_tui_imports_and_client_operations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
