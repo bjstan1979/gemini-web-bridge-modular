@@ -63,11 +63,34 @@
     return r.width > 0 && r.height > 0;
   }
 
+  const CRITICAL_BRIDGE_EVENTS = {
+    TURN_DONE: true,
+    TURN_ERROR: true,
+    OUTPUT_IMAGES: true,
+    OUTPUT_FILES: true,
+    TAB_READY: true
+  };
+
   function sendBridgeEvent(event) {
-    try {
-      const p = chrome.runtime.sendMessage({ type: 'BRIDGE_EVENT', event: event });
-      if (p && typeof p.catch === 'function') p.catch(function () {});
-    } catch (e) { /* ignore */ }
+    const isCritical = !!(event && event.type && CRITICAL_BRIDGE_EVENTS[event.type]);
+    const retryDelays = isCritical ? [250, 600, 1200] : [];
+    const attemptSend = function (attempt) {
+      try {
+        const p = chrome.runtime.sendMessage({ type: 'BRIDGE_EVENT', event: event });
+        if (p && typeof p.catch === 'function') {
+          p.catch(function () {
+            if (attempt < retryDelays.length) {
+              setTimeout(function () { attemptSend(attempt + 1); }, retryDelays[attempt]);
+            }
+          });
+        }
+      } catch (e) {
+        if (attempt < retryDelays.length) {
+          setTimeout(function () { attemptSend(attempt + 1); }, retryDelays[attempt]);
+        }
+      }
+    };
+    attemptSend(0);
   }
 
   function dispatchRealClick(el) {
@@ -644,8 +667,14 @@
     return m ? m[1] : '';
   }
 
-  function cleanUserTurnText(el) {
+  function cleanUserTurnText(el, preserveNewlines) {
     if (!el) return '';
+    if (preserveNewlines) {
+      let raw = String(el.innerText || el.textContent || '').replace(/\r\n?/g, '\n');
+      raw = raw.replace(/^\s*(?:You\s+said|你说)\s*[:：]?\s*(?:\n+)?/i, '');
+      raw = raw.replace(/\n{3,}/g, '\n\n');
+      return raw.trim();
+    }
     let txt = normText(el.innerText || el.textContent || '');
     txt = txt.replace(/^(?:You\s+said|你说)\s*[:：]?\s*/i, '');
     return txt.trim();
@@ -653,7 +682,7 @@
 
   function trimPreviewText(str, maxChars, fromTail) {
     const s = String(str || '').trim();
-    if (!s || s.length <= maxChars) return s;
+    if (!s || !maxChars || maxChars <= 0 || s.length <= maxChars) return s;
     if (fromTail) {
       return '...' + s.slice(s.length - maxChars);
     }
@@ -724,22 +753,26 @@
   }
 
   function collectConversationProgress(opts) {
-    const full = !!(opts && opts.full);
-    const maxPromptChars = full ? 1200 : 400;
-    const maxThoughtChars = full ? 6000 : 1200;
-    const maxAnswerChars = full ? 12000 : 1800;
+    const exact = !!(opts && opts.exact);
+    const full = exact || !!(opts && opts.full);
+    const maxPromptChars = exact ? 0 : (full ? 1200 : 400);
+    const maxThoughtChars = exact ? 0 : (full ? 6000 : 1200);
+    const maxAnswerChars = exact ? 0 : (full ? 12000 : 1800);
 
     const url = (typeof location !== 'undefined' && location.href) ? String(location.href) : '';
     const convId = extractConversationIdFromUrl(url);
     const ed = findEditor();
     const resps = getResponseContainers();
     const lastResp = resps.length ? resps[resps.length - 1] : null;
+    if (exact && lastResp && typeof lastResp.scrollIntoView === 'function') {
+      try { lastResp.scrollIntoView({ block: 'end' }); } catch (e) { /* ignore */ }
+    }
     const userTurnEls = (typeof document.querySelectorAll === 'function')
       ? Array.from(document.querySelectorAll('user-query, .user-query-container, [data-test-id="user-query"]'))
       : [];
     const userTurnCount = userTurnEls.length;
-    const firstUserText = userTurnEls.length ? cleanUserTurnText(userTurnEls[0]) : '';
-    const lastUserText = userTurnEls.length ? cleanUserTurnText(userTurnEls[userTurnEls.length - 1]) : '';
+    const firstUserText = userTurnEls.length ? cleanUserTurnText(userTurnEls[0], false) : '';
+    const lastUserText = userTurnEls.length ? cleanUserTurnText(userTurnEls[userTurnEls.length - 1], exact) : '';
     const title = getConversationTitle(convId, firstUserText);
 
     const stopVisible = isStopButtonVisible();
@@ -800,9 +833,10 @@
       };
     });
     const lastTurnIdx = resps.length;
-    const generatedFilesInLastTurn = lastTurnIdx > 0
-      ? generatedFiles.filter(function (f) { return f.turnIndex === lastTurnIdx; }).length
-      : 0;
+    const lastTurnGeneratedFiles = lastTurnIdx > 0
+      ? generatedFiles.filter(function (f) { return f.turnIndex === lastTurnIdx; })
+      : [];
+    const generatedFilesInLastTurn = lastTurnGeneratedFiles.length;
 
     let hasImagesInLastTurn = 0;
     if (lastResp && typeof lastResp.querySelectorAll === 'function') {
@@ -866,6 +900,7 @@
       answerPreview: trimPreviewText(answerFull, maxAnswerChars, !full),
       generatedFiles: generatedFiles,
       generatedFilesInLastTurn: generatedFilesInLastTurn,
+      lastTurnGeneratedFiles: lastTurnGeneratedFiles,
       hasImagesInLastTurn: hasImagesInLastTurn,
       localActiveTurn: activeTurn ? {
         turnId: activeTurn.turnId || '',
@@ -2053,18 +2088,22 @@
   async function openConversationByClick(titleToMatch) {
     const want = normText(titleToMatch).toLowerCase();
     if (!want) return { ok: false, error: 'Empty conversation title.' };
+    const prevUrl = location.href;
+    const prevConvId = extractConversationIdFromUrl(prevUrl);
     const findRow = function () {
       const rows = document.querySelectorAll(
         'a[href*="/app/"], [data-test-id="conversation"], .conversation, conversations-list [role="button"], conversations-list [role="listitem"], side-navigation-content [role="listitem"]'
       );
+      let partialMatch = null;
       for (const row of rows) {
         if (!isVisible(row)) continue;
         const clone = row.cloneNode(true);
         clone.querySelectorAll('mat-icon, svg, button').forEach(function (n) { n.remove(); });
         const t = normText(clone.textContent).toLowerCase();
-        if (t === want || t.indexOf(want) !== -1) return row;
+        if (t === want) return row;
+        if (!partialMatch && t.indexOf(want) !== -1) partialMatch = row;
       }
-      return null;
+      return partialMatch;
     };
     let row = findRow();
     if (!row && clickAllConversationsExpandIfCollapsed()) {
@@ -2073,8 +2112,13 @@
     }
     if (!row) return { ok: false, error: 'Conversation row not found in sidebar.' };
     dispatchRealClick(row);
-    await sleep(1200);
-    return { ok: true, url: location.href };
+    const navDeadline = Date.now() + 4500;
+    while (Date.now() < navDeadline) {
+      await sleep(150);
+      if (location.href !== prevUrl) break;
+    }
+    await sleep(300);
+    return { ok: true, url: location.href, previousUrl: prevUrl, previousConvId: prevConvId };
   }
 
   async function openNewChat(noHardReload) {
@@ -2667,8 +2711,18 @@
           }
         }
 
+        let mutTimer = 0;
+        const origFinish = finish;
+        finish = function (err, finalMd) {
+          if (mutTimer) { clearTimeout(mutTimer); mutTimer = 0; }
+          return origFinish(err, finalMd);
+        };
         observer = new MutationObserver(function () {
-          checkProgress();
+          if (mutTimer) return;
+          mutTimer = setTimeout(function () {
+            mutTimer = 0;
+            checkProgress();
+          }, 40);
         });
         if (document.body) {
           observer.observe(document.body, {

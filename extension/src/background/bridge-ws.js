@@ -11,8 +11,12 @@
   'use strict';
 
   const STORAGE_KEY = 'gemini_bridge_settings';
+  const CONVERSATIONS_CACHE_KEY = 'gwb_last_conversations';
   const KEEPALIVE_ALARM = 'gwb-ws-keepalive';
   const HEARTBEAT_MS = 20000;
+  const HEARTBEAT_TIMEOUT_MS = 45000;
+  const CONNECT_TIMEOUT_MS = 10000;
+  const MAX_PENDING_EVENTS = 150;
   const MIN_BACKOFF_MS = 1000;
   const MAX_BACKOFF_MS = 10000;
   const MANIFEST_VERSION = (
@@ -29,6 +33,18 @@
   let backoffMs = MIN_BACKOFF_MS;
   let reconnectTimer = 0;
   let heartbeatTimer = 0;
+  let connectWatchdog = 0;
+  let lastPongAt = 0;
+  const pendingTurnEvents = [];
+  const TURN_EVENT_TYPES = {
+    TURN_DONE: true,
+    TURN_ERROR: true,
+    OUTPUT_IMAGES: true,
+    OUTPUT_FILES: true,
+    STREAM_DELTA: true,
+    THOUGHT_DELTA: true,
+    TURN_STAGE: true
+  };
   let clientId = 'ext_' + Math.random().toString(36).slice(2, 10);
   let lastTabInfo = {
     tabId: null,
@@ -982,6 +998,28 @@
 
   let lastConversations = [];
 
+  async function saveCachedConversations(items) {
+    lastConversations = Array.isArray(items) ? items : [];
+    try {
+      if (chrome && chrome.storage && chrome.storage.session && typeof chrome.storage.session.set === 'function') {
+        await chrome.storage.session.set({ [CONVERSATIONS_CACHE_KEY]: lastConversations });
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  async function loadCachedConversations() {
+    if (lastConversations.length) return lastConversations;
+    try {
+      if (chrome && chrome.storage && chrome.storage.session && typeof chrome.storage.session.get === 'function') {
+        const res = await chrome.storage.session.get([CONVERSATIONS_CACHE_KEY]);
+        if (res && Array.isArray(res[CONVERSATIONS_CACHE_KEY]) && res[CONVERSATIONS_CACHE_KEY].length) {
+          lastConversations = res[CONVERSATIONS_CACHE_KEY];
+        }
+      }
+    } catch (e) { /* ignore */ }
+    return lastConversations;
+  }
+
   function extractConvIdFromUrl(urlStr) {
     const m = String(urlStr || '').match(/\/app\/([a-zA-Z0-9_-]{6,})/);
     return m ? m[1] : '';
@@ -1008,9 +1046,11 @@
   }
 
   async function waitForHydratedProgress(tabObj, opts) {
-    const full = !!(opts && opts.full);
+    const exact = !!(opts && opts.exact);
+    const full = exact || !!(opts && opts.full);
     const timeoutMs = Number((opts && opts.timeoutMs) || 12000);
     const expectedConvId = String((opts && opts.expectedConvId) || '');
+    const excludeConvId = String((opts && opts.excludeConvId) || '');
     const requireAnswer = !!(opts && opts.requireAnswer);
     const deadline = Date.now() + timeoutMs;
     let latestProg = null;
@@ -1019,14 +1059,26 @@
     const matchesExpected = function (p) {
       if (!p || !p.ok) return false;
       if (expectedConvId) return p.conversationId === expectedConvId;
+      if (excludeConvId && p.conversationId && p.conversationId === excludeConvId) return false;
       return true;
+    };
+
+    const snapshotSignature = function (p) {
+      if (!p) return '';
+      return [
+        String(p.conversationId || ''),
+        String(p.userTurnCount || 0),
+        String(p.responseCount || 0),
+        String(p.answerChars || (p.answerPreview ? p.answerPreview.length : 0)),
+        String(p.lastUserPrompt || '').length
+      ].join('|');
     };
 
     while (Date.now() < deadline) {
       try {
         const p = await ensureContentScriptAndSend(tabObj, {
           type: 'BRIDGE_CONVERSATION_PROGRESS',
-          payload: { full: full }
+          payload: { full: full, exact: exact }
         });
         if (matchesExpected(p)) {
           latestProg = p;
@@ -1045,13 +1097,24 @@
           }
 
           if (ready) {
-            await new Promise(function (r) { setTimeout(r, 450); });
-            const settled = await ensureContentScriptAndSend(tabObj, {
-              type: 'BRIDGE_CONVERSATION_PROGRESS',
-              payload: { full: full }
-            });
-            if (matchesExpected(settled)) {
-              latestProg = settled;
+            let prevSig = snapshotSignature(p);
+            const maxChecks = exact ? 3 : 1;
+            for (let settleIdx = 0; settleIdx < maxChecks; settleIdx++) {
+              await new Promise(function (r) { setTimeout(r, 450); });
+              const settled = await ensureContentScriptAndSend(tabObj, {
+                type: 'BRIDGE_CONVERSATION_PROGRESS',
+                payload: { full: full, exact: exact }
+              });
+              if (matchesExpected(settled)) {
+                latestProg = settled;
+                const nextSig = snapshotSignature(settled);
+                if (nextSig === prevSig || settled.isGenerating) {
+                  break;
+                }
+                prevSig = nextSig;
+              } else {
+                break;
+              }
             }
             break;
           }
@@ -1063,7 +1126,7 @@
       try {
         const fallback = await ensureContentScriptAndSend(tabObj, {
           type: 'BRIDGE_CONVERSATION_PROGRESS',
-          payload: { full: full }
+          payload: { full: full, exact: exact }
         });
         if (matchesExpected(fallback)) {
           latestProg = fallback;
@@ -1075,7 +1138,8 @@
 
   async function inspectConversationProgress(msg) {
     const target = String((msg && msg.target) || '').trim();
-    const full = !!(msg && msg.full);
+    const exact = !!(msg && msg.exact);
+    const full = exact || !!(msg && msg.full);
     const openIfClosed = !(msg && msg.openIfClosed === false);
 
     const allTabs = await chrome.tabs.query({
@@ -1097,7 +1161,7 @@
       }
       const prog = await ensureContentScriptAndSend(primaryTab, {
         type: 'BRIDGE_CONVERSATION_PROGRESS',
-        payload: { full: full }
+        payload: { full: full, exact: exact }
       });
       return {
         ok: !!(prog && prog.ok),
@@ -1157,7 +1221,7 @@
     if (matchedTab && matchedTab.id) {
       const prog = await ensureContentScriptAndSend(matchedTab, {
         type: 'BRIDGE_CONVERSATION_PROGRESS',
-        payload: { full: full }
+        payload: { full: full, exact: exact }
       });
       return {
         ok: !!(prog && prog.ok),
@@ -1207,6 +1271,7 @@
       await waitForTabComplete(tempTab.id, 15000, expectedInspectId);
       const latestProg = await waitForHydratedProgress(tempTab, {
         full: full,
+        exact: exact,
         expectedConvId: expectedInspectId,
         timeoutMs: 12000
       });
@@ -1473,7 +1538,7 @@
       } else if (type === 'LIST_CONVERSATIONS') {
         const resp = await ensureContentScriptAndSend(tab, { type: 'BRIDGE_LIST_CONVERSATIONS' });
         if (resp && Array.isArray(resp.items)) {
-          lastConversations = resp.items;
+          await saveCachedConversations(resp.items);
         }
         wsSend({
           type: 'CONVERSATIONS_LIST',
@@ -1485,12 +1550,12 @@
         });
       } else if (type === 'OPEN_CONVERSATION') {
         const target = String(msg.target || '').trim();
-        let list = lastConversations;
+        let list = await loadCachedConversations();
         if (!list.length) {
           const lr = await ensureContentScriptAndSend(tab, { type: 'BRIDGE_LIST_CONVERSATIONS' });
           if (lr && Array.isArray(lr.items)) {
             list = lr.items;
-            lastConversations = list;
+            await saveCachedConversations(list);
           }
         }
         let chosen = resolveConversationMatch(target, list);
@@ -1499,7 +1564,7 @@
           const lr2 = await ensureContentScriptAndSend(tab, { type: 'BRIDGE_LIST_CONVERSATIONS' });
           if (lr2 && Array.isArray(lr2.items)) {
             list = lr2.items;
-            lastConversations = list;
+            await saveCachedConversations(list);
             chosen = resolveConversationMatch(target, list);
           }
         }
@@ -1512,17 +1577,21 @@
           });
         } else if (chosen.url) {
           const targetConvId = chosen.id || extractConvIdFromUrl(chosen.url);
+          const currentConvId = extractConvIdFromUrl(tab.url || '');
           lastTabInfo.url = chosen.url;
           lastTabInfo.conversationId = targetConvId;
           lastTabInfo.conversationTitle = chosen.title || '';
           lastTabInfo.isNewChat = false;
-          await chrome.tabs.update(tab.id, { url: chosen.url });
-          await waitForTabComplete(tab.id, 15000, targetConvId);
+          if (!currentConvId || currentConvId !== targetConvId) {
+            await chrome.tabs.update(tab.id, { url: chosen.url });
+            await waitForTabComplete(tab.id, 15000, targetConvId);
+          }
           const prog = await waitForHydratedProgress(tab, {
             full: true,
+            exact: true,
             expectedConvId: targetConvId,
             requireAnswer: true,
-            timeoutMs: 12000
+            timeoutMs: 14000
           });
           await sendHello({
             url: (prog && prog.url) || chosen.url,
@@ -1541,6 +1610,9 @@
             thoughtHeader: (prog && prog.thoughtHeader) || '',
             responseCount: (prog && prog.responseCount) || 0,
             userTurnCount: (prog && prog.userTurnCount) || 0,
+            generatedFilesInLastTurn: (prog && prog.generatedFilesInLastTurn) || 0,
+            lastTurnGeneratedFiles: (prog && prog.lastTurnGeneratedFiles) || [],
+            hasImagesInLastTurn: (prog && prog.hasImagesInLastTurn) || 0,
             phase: (prog && prog.phase) || ''
           });
         } else {
@@ -1550,13 +1622,19 @@
           });
           const openedOk = !!(clickRes && clickRes.ok);
           const openedUrl = (clickRes && clickRes.url) || tab.url || '';
-          const targetConvId = chosen.id || extractConvIdFromUrl(openedUrl);
+          const prevConvId = (clickRes && clickRes.previousConvId) || extractConvIdFromUrl(tab.url || '');
+          const realChosenId = (chosen.id && !/^row_\d+$/.test(chosen.id)) ? chosen.id : '';
+          const urlConvId = extractConvIdFromUrl(openedUrl);
+          const targetConvId = realChosenId || (urlConvId && urlConvId !== prevConvId ? urlConvId : '');
+          const excludeConvId = (!targetConvId && prevConvId && !chosen.active) ? prevConvId : '';
           const prog = openedOk
             ? await waitForHydratedProgress(tab, {
               full: true,
+              exact: true,
               expectedConvId: targetConvId,
+              excludeConvId: excludeConvId,
               requireAnswer: true,
-              timeoutMs: 12000
+              timeoutMs: 14000
             })
             : null;
           const finalOpenedUrl = (prog && prog.url) || openedUrl;
@@ -1583,6 +1661,9 @@
             thoughtHeader: (prog && prog.thoughtHeader) || '',
             responseCount: (prog && prog.responseCount) || 0,
             userTurnCount: (prog && prog.userTurnCount) || 0,
+            generatedFilesInLastTurn: (prog && prog.generatedFilesInLastTurn) || 0,
+            lastTurnGeneratedFiles: (prog && prog.lastTurnGeneratedFiles) || [],
+            hasImagesInLastTurn: (prog && prog.hasImagesInLastTurn) || 0,
             phase: (prog && prog.phase) || '',
             error: (clickRes && clickRes.error) || ''
           });
@@ -1677,6 +1758,34 @@
     }
   }
 
+  function enqueueTurnEvent(ev) {
+    if (!ev || !ev.type || !TURN_EVENT_TYPES[ev.type]) return;
+    if (pendingTurnEvents.length >= MAX_PENDING_EVENTS) {
+      // Drop the oldest non-terminal delta first so TURN_DONE/TURN_ERROR/OUTPUT_* are never lost
+      const dropIdx = pendingTurnEvents.findIndex(function (item) {
+        return item && (item.type === 'STREAM_DELTA' || item.type === 'THOUGHT_DELTA' || item.type === 'TURN_STAGE');
+      });
+      if (dropIdx !== -1) pendingTurnEvents.splice(dropIdx, 1);
+      else pendingTurnEvents.shift();
+    }
+    pendingTurnEvents.push(ev);
+  }
+
+  function flushPendingTurnEvents() {
+    while (pendingTurnEvents.length && ws && ws.readyState === WebSocket.OPEN) {
+      const next = pendingTurnEvents[0];
+      if (!wsSend(next)) break;
+      pendingTurnEvents.shift();
+    }
+  }
+
+  function clearConnectWatchdog() {
+    if (connectWatchdog) {
+      clearTimeout(connectWatchdog);
+      connectWatchdog = 0;
+    }
+  }
+
   function stopHeartbeat() {
     if (heartbeatTimer) {
       clearInterval(heartbeatTimer);
@@ -1684,12 +1793,22 @@
     }
   }
 
+  function checkHeartbeatHealth(nowMs) {
+    const now = typeof nowMs === 'number' ? nowMs : Date.now();
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    if (lastPongAt && (now - lastPongAt > HEARTBEAT_TIMEOUT_MS)) {
+      warn('WebSocket heartbeat timed out (no PONG for ' + (now - lastPongAt) + 'ms); forcing reconnect');
+      try { ws.close(); } catch (e) { /* ignore */ }
+      return false;
+    }
+    wsSend({ type: 'PING', ts: now });
+    return true;
+  }
+
   function startHeartbeat() {
     stopHeartbeat();
     heartbeatTimer = setInterval(function () {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        wsSend({ type: 'PING', ts: Date.now() });
-      }
+      checkHeartbeatHealth();
     }, HEARTBEAT_MS);
   }
 
@@ -1729,17 +1848,33 @@
     try {
       const sock = new WebSocket(url);
       ws = sock;
+      clearConnectWatchdog();
+      connectWatchdog = setTimeout(function () {
+        connectWatchdog = 0;
+        if (ws === sock && sock.readyState === WebSocket.CONNECTING) {
+          warn('WebSocket connect timed out after ' + CONNECT_TIMEOUT_MS + 'ms; retrying');
+          connecting = false;
+          try { sock.close(); } catch (e) { /* ignore */ }
+          if (ws === sock) ws = null;
+          scheduleReconnect();
+        }
+      }, CONNECT_TIMEOUT_MS);
 
       sock.onopen = function () {
+        clearConnectWatchdog();
         connecting = false;
         wsConnected = true;
+        lastPongAt = Date.now();
         backoffMs = MIN_BACKOFF_MS;
         log('Connected to local bridge:', cfg.wsUrl, 'profile=', cfg.profileId);
         startHeartbeat();
-        sendHello();
+        Promise.resolve(sendHello()).finally(function () {
+          flushPendingTurnEvents();
+        });
       };
 
       sock.onmessage = function (evt) {
+        lastPongAt = Date.now();
         let msg = null;
         try {
           msg = JSON.parse(evt.data);
@@ -1750,10 +1885,12 @@
       };
 
       sock.onerror = function () {
+        clearConnectWatchdog();
         connecting = false;
       };
 
       sock.onclose = function () {
+        clearConnectWatchdog();
         connecting = false;
         wsConnected = false;
         stopHeartbeat();
@@ -1761,6 +1898,7 @@
         scheduleReconnect();
       };
     } catch (e) {
+      clearConnectWatchdog();
       connecting = false;
       warn('WebSocket init error', e);
       scheduleReconnect();
@@ -1812,7 +1950,12 @@
           }
           if (typeof ev.isNewChat === 'boolean') lastTabInfo.isNewChat = ev.isNewChat;
         }
-        wsSend(ev);
+        if (!wsSend(ev)) {
+          enqueueTurnEvent(ev);
+          if (!connecting && (!ws || ws.readyState !== WebSocket.OPEN)) {
+            connect();
+          }
+        }
       }
       sendResponse({ ok: true, connected: wsConnected });
       return true;
@@ -1912,6 +2055,8 @@
   root.GeminiBridgeWS = {
     connect: connect,
     sendHello: sendHello,
-    isConnected: function () { return wsConnected; }
+    isConnected: function () { return wsConnected; },
+    checkHeartbeatHealth: checkHeartbeatHealth,
+    getPendingEventCount: function () { return pendingTurnEvents.length; }
   };
 })(typeof globalThis !== 'undefined' ? globalThis : self);

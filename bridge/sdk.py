@@ -290,14 +290,25 @@ class GeminiBridgeClient:
                         continue
                     cands = obj.get("candidates") or []
                     text_piece = ""
+                    thought_piece = ""
                     finish_reason = None
                     if cands:
                         parts = (cands[0].get("content") or {}).get("parts") or []
-                        text_piece = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
+                        text_piece = "".join(
+                            str(p.get("text") or "")
+                            for p in parts
+                            if isinstance(p, dict) and not p.get("thought")
+                        )
+                        thought_piece = "".join(
+                            str(p.get("text") or "")
+                            for p in parts
+                            if isinstance(p, dict) and p.get("thought")
+                        )
                         finish_reason = cands[0].get("finishReason")
                     yield {
                         "event": "done" if finish_reason else "delta",
                         "text": text_piece,
+                        "thought": thought_piece,
                         "finish_reason": finish_reason,
                         "raw": obj,
                     }

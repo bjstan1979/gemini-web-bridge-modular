@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -383,29 +384,102 @@ class BridgeState:
             if ws in self.companions:
                 self.companions.remove(ws)
 
+    async def wait_for_extension(
+        self,
+        timeout_s: float = 5.0,
+        profile_id: Optional[str] = None,
+    ) -> Optional[ExtensionConnection]:
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while True:
+            ext = self.get_active_extension()
+            if ext is not None and (not profile_id or ext.profile_id == profile_id):
+                return ext
+            if ext is not None and not any(c.profile_id == profile_id for c in self.extensions.values()):
+                return ext
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            await asyncio.sleep(min(0.25, remaining))
+
     async def send_ext_request(
         self,
         ext: ExtensionConnection,
         message: Dict[str, Any],
         timeout_s: float = 25.0,
     ) -> Dict[str, Any]:
-        req_id = "req_" + uuid.uuid4().hex[:10]
-        message["requestId"] = req_id
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
-        self.pending_requests[req_id] = fut
-        self.pending_request_owners[req_id] = ext.client_id
-        try:
-            logger.info("WS -> ext (%s): type=%s req=%s", ext.client_id, message.get("type"), req_id)
-            await ext.ws.send_text(json.dumps(message, ensure_ascii=False))
-            return await asyncio.wait_for(fut, timeout=timeout_s)
-        finally:
-            self.pending_requests.pop(req_id, None)
-            self.pending_request_owners.pop(req_id, None)
+        safe_retry_types = {
+            "LIST_CONVERSATIONS",
+            "INSPECT_CONVERSATION_PROGRESS",
+            "LIST_MODELS",
+            "GET_STATUS",
+            "OPEN_CONVERSATION",
+            "LIST_GENERATED_FILES",
+        }
+        mtype = str(message.get("type") or "")
+        attempts = 2 if mtype in safe_retry_types else 1
+        current_ext = ext
+        last_exc: Optional[BaseException] = None
+
+        for attempt in range(attempts):
+            req_id = "req_" + uuid.uuid4().hex[:10]
+            payload = dict(message)
+            payload["requestId"] = req_id
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
+            self.pending_requests[req_id] = fut
+            self.pending_request_owners[req_id] = current_ext.client_id
+            try:
+                logger.info("WS -> ext (%s): type=%s req=%s", current_ext.client_id, mtype, req_id)
+                await current_ext.ws.send_text(json.dumps(payload, ensure_ascii=False))
+                return await asyncio.wait_for(fut, timeout=timeout_s)
+            except (ConnectionError, WebSocketDisconnect, RuntimeError) as exc:
+                last_exc = exc
+                if attempt + 1 >= attempts:
+                    raise
+                logger.info("Transient WS error on %s (%s); waiting briefly for extension reconnect...", mtype, exc)
+                rebound = await self.wait_for_extension(timeout_s=min(5.0, timeout_s / 2), profile_id=current_ext.profile_id)
+                if rebound is None:
+                    raise
+                current_ext = rebound
+            finally:
+                self.pending_requests.pop(req_id, None)
+                self.pending_request_owners.pop(req_id, None)
+        if last_exc is not None:
+            raise last_exc
+        raise ConnectionError("Extension request failed without response")
 
 
 state = BridgeState()
-app = FastAPI(title="Gemini Web Local Bridge", version="1.0.0")
+
+
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    async def _periodic_usage_loop() -> None:
+        while True:
+            interval = int((state.config.get("usage") or {}).get("auto_sync_interval_s") or 300)
+            await asyncio.sleep(max(60, interval))
+            ext = state.get_active_extension()
+            if not ext or state.turn_lock.locked():
+                continue
+            try:
+                logger.info("Periodic auto-sync of official Usage limits...")
+                await state.send_ext_request(ext, {"type": "FETCH_OFFICIAL_USAGE"}, timeout_s=35.0)
+            except Exception as exc:
+                logger.debug("Periodic auto usage sync skipped: %s", exc)
+
+    usage_task = asyncio.create_task(_periodic_usage_loop())
+    from bridge import wsl_proc
+    if wsl_proc.is_wsl():
+        wsl_proc.get_win_worker().warm_up_async()
+    try:
+        yield
+    finally:
+        usage_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await usage_task
+
+
+app = FastAPI(title="Gemini Web Local Bridge", version="1.0.0", lifespan=_app_lifespan)
 
 
 # CORS alone does not stop a cross-origin web page from POSTing to localhost.
@@ -434,25 +508,7 @@ async def restrict_browser_control_origins(request: Request, call_next):
     return await call_next(request)
 
 
-@app.on_event("startup")
-async def _start_periodic_usage_sync() -> None:
-    async def _loop() -> None:
-        while True:
-            interval = int((state.config.get("usage") or {}).get("auto_sync_interval_s") or 300)
-            await asyncio.sleep(max(60, interval))
-            ext = state.get_active_extension()
-            if not ext or state.turn_lock.locked():
-                continue
-            try:
-                logger.info("Periodic auto-sync of official Usage limits...")
-                await state.send_ext_request(ext, {"type": "FETCH_OFFICIAL_USAGE"}, timeout_s=35.0)
-            except Exception as exc:
-                logger.debug("Periodic auto usage sync skipped: %s", exc)
 
-    asyncio.create_task(_loop())
-    from bridge import wsl_proc
-    if wsl_proc.is_wsl():
-        wsl_proc.get_win_worker().warm_up_async()
 
 app.add_middleware(
     CORSMiddleware,
@@ -840,6 +896,10 @@ async def execute_web_turn(
     try:
         await ext.ws.send_text(json.dumps(payload, ensure_ascii=False))
         deadline = time.monotonic() + timeout_s + 15.0
+        ws_reconnect_grace_s = max(0.0, float(stream_cfg.get("ws_reconnect_grace_s", 30.0)))
+        expected_profile = ext.profile_id
+        disconnected_since: Optional[float] = None
+        rebound_probe_at: float = 0.0
 
         while True:
             remaining = deadline - time.monotonic()
@@ -850,15 +910,71 @@ async def execute_web_turn(
                 yield {"kind": "error", "code": "timeout", "error": err_txt}
                 return
 
+            poll_slice = 2.0 if (disconnected_since is not None or rebound_probe_at > 0.0) else 15.0
             try:
-                ev = await asyncio.wait_for(q.get(), timeout=min(remaining, 15.0))
+                ev = await asyncio.wait_for(q.get(), timeout=min(remaining, poll_slice))
+                disconnected_since = None
+                rebound_probe_at = 0.0
             except asyncio.TimeoutError:
                 if ext.client_id not in state.extensions:
-                    state.session.last_failed_prompt = prompt_text
-                    err_txt = "Extension WebSocket disconnected mid-turn."
-                    _record_terminal("disconnected", error=err_txt)
-                    yield {"kind": "error", "code": "ws_disconnected", "error": err_txt}
-                    return
+                    rebound = None
+                    for cand_ext in state.extensions.values():
+                        if cand_ext.profile_id == expected_profile:
+                            rebound = cand_ext
+                            break
+                    if rebound is None:
+                        rebound = state.get_active_extension()
+                    if rebound is not None:
+                        logger.info(
+                            "Rebound active turn %s from %s to reconnected extension %s",
+                            turn_id,
+                            ext.client_id,
+                            rebound.client_id,
+                        )
+                        ext = rebound
+                        disconnected_since = None
+                        rebound_probe_at = time.monotonic() + 8.0
+                        continue
+                    now_m = time.monotonic()
+                    if disconnected_since is None:
+                        disconnected_since = now_m
+                        logger.warning(
+                            "Extension WS disconnected mid-turn (%s); waiting up to %.0fs for reconnect...",
+                            turn_id,
+                            ws_reconnect_grace_s,
+                        )
+                    if now_m - disconnected_since >= ws_reconnect_grace_s:
+                        state.session.last_failed_prompt = prompt_text
+                        err_txt = "Extension WebSocket disconnected mid-turn."
+                        _record_terminal("disconnected", error=err_txt)
+                        yield {"kind": "error", "code": "ws_disconnected", "error": err_txt}
+                        return
+                    continue
+                if rebound_probe_at and time.monotonic() >= rebound_probe_at:
+                    rebound_probe_at = 0.0
+                    try:
+                        prog_resp = await state.send_ext_request(
+                            ext,
+                            {"type": "INSPECT_CONVERSATION_PROGRESS", "target": "", "full": True, "exact": True},
+                            timeout_s=10.0,
+                        )
+                        prog = (prog_resp.get("progress") if isinstance(prog_resp, dict) else None) or {}
+                        if isinstance(prog, dict) and prog.get("phase") == "completed" and prog.get("answerPreview"):
+                            logger.info("Recovered completed turn %s via progress probe after WS reconnect", turn_id)
+                            await q.put(
+                                {
+                                    "type": "TURN_DONE",
+                                    "turnId": turn_id,
+                                    "finalText": str(prog.get("answerPreview") or ""),
+                                    "url": prog.get("url"),
+                                    "conversationId": prog.get("conversationId"),
+                                    "conversationTitle": prog.get("title"),
+                                    "activeModel": prog.get("activeModel"),
+                                    "toolCards": int(prog.get("toolCardsInLastTurn") or 0),
+                                }
+                            )
+                    except Exception as probe_exc:
+                        logger.debug("Post-reconnect progress probe skipped for %s: %s", turn_id, probe_exc)
                 continue
 
             ev_type = ev.get("type")
@@ -1373,6 +1489,9 @@ async def stream_turn_chunks(
                 if resp.get("ok"):
                     item = resp.get("item") or {}
                     state.session.reset()
+                    user_turn_count = int(resp.get("userTurnCount") or 0)
+                    if user_turn_count > 0:
+                        state.session.turn_count = user_turn_count
                     _update_extension_conversation_meta(
                         ext,
                         url=str(item["url"]) if item.get("url") else None,
@@ -1384,31 +1503,40 @@ async def stream_turn_chunks(
                     await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
                     title_disp = item.get("title") or target_chat
                     out_parts = [f"已切换到历史会话：**{title_disp}**"]
-                    last_prompt = " ".join(str(resp.get("lastUserPrompt") or "").split())
+                    last_prompt = str(resp.get("lastUserPrompt") or "").replace("\r\n", "\n").strip()
                     last_reply = str(resp.get("lastReply") or "").strip()
                     last_reply_chars = int(resp.get("lastReplyChars") or 0)
+                    last_turn_files = list(resp.get("lastTurnGeneratedFiles") or [])
+                    has_images_in_last_turn = int(resp.get("hasImagesInLastTurn") or 0)
                     phase = str(resp.get("phase") or "").strip()
                     if not last_reply and phase != "empty" and ("lastReply" not in resp or int(resp.get("responseCount") or 0) > 0):
                         try:
                             prog_resp = await state.send_ext_request(
                                 ext,
-                                {"type": "INSPECT_CONVERSATION_PROGRESS", "target": "", "full": True},
-                                timeout_s=8.0,
+                                {"type": "INSPECT_CONVERSATION_PROGRESS", "target": "", "full": True, "exact": True},
+                                timeout_s=10.0,
                             )
                             prog = (prog_resp.get("progress") if isinstance(prog_resp, dict) else None) or {}
                             if isinstance(prog, dict):
                                 last_reply = str(prog.get("answerPreview") or "").strip()
                                 last_reply_chars = int(prog.get("answerChars") or len(last_reply))
                                 if not last_prompt:
-                                    last_prompt = " ".join(str(prog.get("lastUserPrompt") or "").split())
+                                    last_prompt = str(prog.get("lastUserPrompt") or "").replace("\r\n", "\n").strip()
+                                if not last_turn_files:
+                                    last_turn_files = list(prog.get("lastTurnGeneratedFiles") or [])
+                                if not has_images_in_last_turn:
+                                    has_images_in_last_turn = int(prog.get("hasImagesInLastTurn") or 0)
                                 if not phase:
                                     phase = str(prog.get("phase") or "").strip()
                         except Exception:
                             pass
                     if last_prompt:
-                        if len(last_prompt) > 160:
-                            last_prompt = last_prompt[:160] + "..."
-                        out_parts.append(f"\n> **上一条提问：** {last_prompt}")
+                        prompt_lines = last_prompt.splitlines()
+                        if len(prompt_lines) == 1:
+                            out_parts.append(f"\n> **上一条提问：** {prompt_lines[0]}")
+                        else:
+                            quoted = "\n".join(f"> {ln}" if ln else ">" for ln in prompt_lines)
+                            out_parts.append(f"\n> **上一条提问：**\n{quoted}")
                     if last_reply:
                         out_parts.append("\n### Gemini 最后一条回复\n\n" + _close_unbalanced_fences(last_reply))
                         if last_reply_chars > len(last_reply):
@@ -1417,6 +1545,16 @@ async def stream_turn_chunks(
                         out_parts.append(f"\n*(当前会话仍在进行中：`{phase}`，可输入 `/progress` 查看实时进度)*")
                     else:
                         out_parts.append("\n*(该历史会话暂无可显示的 Gemini 回复内容)*")
+                    if last_turn_files:
+                        file_names = "、".join(
+                            f"`{str(f.get('filename') or 'file')}`"
+                            for f in last_turn_files
+                            if isinstance(f, dict)
+                        )
+                        if file_names:
+                            out_parts.append(f"\n> **该回复包含生成文件：** {file_names}（可输入 `/download` 下载）")
+                    if has_images_in_last_turn > 0:
+                        out_parts.append(f"\n> **该回复包含图片：** {has_images_in_last_turn} 张")
 
                     out_parts.append("\n\n---\n接下来直接输入消息即可在该历史会话中继续对话。")
                     yield build_gemini_chunk(
@@ -1656,6 +1794,39 @@ def _should_apply_prefix(override: Optional[bool]) -> bool:
     return bool(state.resolve_prefix_settings().get("text"))
 
 
+_SSE_KEEPALIVE = object()
+
+
+async def _iter_with_keepalive(
+    agen: AsyncGenerator[Any, None],
+    interval_s: float = 15.0,
+) -> AsyncGenerator[Any, None]:
+    """Yield items from an async generator, emitting _SSE_KEEPALIVE during silent intervals."""
+    pending: Optional[asyncio.Task[Any]] = None
+    try:
+        while True:
+            if pending is None:
+                pending = asyncio.create_task(agen.__anext__())
+            done, _ = await asyncio.wait({pending}, timeout=interval_s)
+            if not done:
+                yield _SSE_KEEPALIVE
+                continue
+            task = pending
+            pending = None
+            try:
+                item = task.result()
+            except StopAsyncIteration:
+                break
+            yield item
+    finally:
+        if pending is not None and not pending.done():
+            pending.cancel()
+            with suppress(asyncio.CancelledError, StopAsyncIteration, Exception):
+                await pending
+        with suppress(Exception):
+            await agen.aclose()
+
+
 # ------------------------------------------------------------------ Gemini API
 
 
@@ -1692,7 +1863,10 @@ async def openai_chat_completions(request: Request):
         async def openai_sse_gen() -> AsyncGenerator[str, None]:
             sent_role = False
             last_usage: Optional[Dict[str, int]] = None
-            async for chunk in stream_turn_chunks(gemini_body, model_name):
+            async for chunk in _iter_with_keepalive(stream_turn_chunks(gemini_body, model_name)):
+                if chunk is _SSE_KEEPALIVE:
+                    yield ": keepalive\n\n"
+                    continue
                 if chunk.get("usageMetadata"):
                     last_usage = chunk["usageMetadata"]
                 cands = chunk.get("candidates") or []
@@ -1810,7 +1984,10 @@ async def handle_gemini_model_action(model_action: str, request: Request):
         alt = (request.query_params.get("alt") or "").lower()
         if alt == "sse":
             async def sse_gen() -> AsyncGenerator[str, None]:
-                async for chunk in stream_turn_chunks(body, model_name):
+                async for chunk in _iter_with_keepalive(stream_turn_chunks(body, model_name)):
+                    if chunk is _SSE_KEEPALIVE:
+                        yield ": keepalive\n\n"
+                        continue
                     yield format_sse_frame(chunk)
 
             return StreamingResponse(
@@ -1926,7 +2103,7 @@ async def extension_websocket(ws: WebSocket) -> None:
         except Exception as exc:
             logger.debug("Initial auto usage sync skipped: %s", exc)
 
-    asyncio.create_task(_initial_post_connect_sync(conn))
+    post_sync_task = asyncio.create_task(_initial_post_connect_sync(conn))
 
     try:
         while True:
@@ -2048,6 +2225,7 @@ async def extension_websocket(ws: WebSocket) -> None:
     except Exception as exc:
         logger.warning("Extension WS error (%s): %s", conn.client_id, exc)
     finally:
+        post_sync_task.cancel()
         state.extensions.pop(conn.client_id, None)
         # 扩展断连时立即唤醒该连接名下所有挂起的 RPC 请求，避免调用方干等超时
         for req_id, owner_id in list(state.pending_request_owners.items()):

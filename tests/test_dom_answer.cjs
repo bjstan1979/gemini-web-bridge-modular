@@ -939,6 +939,163 @@ async function testInspectTabIsolationAndFailedOpenGuard() {
   }
 }
 
+
+// 10) Verify bridge-ws.js buffers TURN_DONE during WS disconnect, flushes on reconnect,
+//     closes zombie WS on PONG timeout, and requests exact=true + hydration stability on OPEN_CONVERSATION
+async function testWsStabilityAndExactOpen() {
+  const wsCode = fs.readFileSync(path.join(__dirname, '..', 'extension', 'src', 'background', 'bridge-ws.js'), 'utf8');
+  const sentMsgs = [];
+  const wsSockets = [];
+  const activeIntervals = [];
+  const activeTimeouts = [];
+  const onMessageListeners = [];
+  let progCallCount = 0;
+  let sawExactFlag = false;
+  let sessionStore = {};
+
+  function FakeWebSocket(url) {
+    this.url = url;
+    this.readyState = 1; // OPEN
+    this.closed = false;
+    this.send = (raw) => {
+      if (this.readyState !== 1) throw new Error('not open');
+      sentMsgs.push(JSON.parse(raw));
+    };
+    this.close = () => {
+      if (this.closed) return;
+      this.closed = true;
+      this.readyState = 3;
+      if (typeof this.onclose === 'function') this.onclose();
+    };
+    wsSockets.push(this);
+    const self = this;
+    const tid = setTimeout(() => {
+      if (!self.closed && typeof self.onopen === 'function') self.onopen();
+    }, 5);
+    activeTimeouts.push(tid);
+  }
+  FakeWebSocket.CONNECTING = 0;
+  FakeWebSocket.OPEN = 1;
+  FakeWebSocket.CLOSED = 3;
+
+  const sandbox = {
+    console,
+    URL,
+    URLSearchParams,
+    WebSocket: FakeWebSocket,
+    setTimeout: (fn, ms) => {
+      const id = setTimeout(fn, ms);
+      activeTimeouts.push(id);
+      return id;
+    },
+    clearTimeout,
+    setInterval: (fn, ms) => {
+      const id = setInterval(fn, ms);
+      activeIntervals.push(id);
+      return id;
+    },
+    clearInterval,
+    GEMINI_BRIDGE_BOOTSTRAP: { wsUrl: 'ws://127.0.0.1:18765/ws/extension', token: 'tok', profileId: 'default' },
+    chrome: {
+      storage: {
+        local: { get: async () => ({}), set: async () => {} },
+        session: {
+          get: async (keys) => Object.assign({}, sessionStore),
+          set: async (obj) => { Object.assign(sessionStore, obj); },
+        },
+      },
+      alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+      runtime: {
+        lastError: null,
+        getManifest: () => ({ version: '1.5.0' }),
+        onMessage: { addListener: (fn) => onMessageListeners.push(fn) },
+        onStartup: { addListener: () => {} },
+        onInstalled: { addListener: () => {} },
+      },
+      tabs: {
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
+        query: async () => [{ id: 55, active: true, status: 'complete', url: 'https://gemini.google.com/app/conv_old' }],
+        get: (id, cb) => cb({ id, active: true, status: 'complete', url: 'https://gemini.google.com/app/conv_new' }),
+        update: async () => ({ id: 55, status: 'complete', url: 'https://gemini.google.com/app/conv_new' }),
+        sendMessage: (tabId, msg, cb) => {
+          if (msg.type === 'BRIDGE_DOM_STATUS') {
+            return cb({ ok: true, editorReady: true, url: 'https://gemini.google.com/app/conv_old', conversationId: 'conv_old', conversationTitle: 'Old', isNewChat: false });
+          }
+          if (msg.type === 'BRIDGE_LIST_CONVERSATIONS') {
+            return cb({
+              ok: true,
+              items: [{ id: 'conv_new', title: 'Exact History Chat', url: 'https://gemini.google.com/app/conv_new', active: false }],
+            });
+          }
+          if (msg.type === 'BRIDGE_CONVERSATION_PROGRESS') {
+            if (msg.payload && msg.payload.exact === true) sawExactFlag = true;
+            progCallCount++;
+            if (progCallCount === 1) {
+              // Still hydrating: partial answer
+              return cb({ ok: true, conversationId: 'conv_new', url: 'https://gemini.google.com/app/conv_new', title: 'Exact History Chat', userTurnCount: 1, responseCount: 1, answerPreview: 'Partial...', answerChars: 10, lastUserPrompt: 'Multi\nLine\nPrompt', phase: 'completed' });
+            }
+            // Stabilized full answer
+            return cb({ ok: true, conversationId: 'conv_new', url: 'https://gemini.google.com/app/conv_new', title: 'Exact History Chat', userTurnCount: 1, responseCount: 1, answerPreview: 'Partial... Complete exact answer!', answerChars: 33, lastUserPrompt: 'Multi\nLine\nPrompt', phase: 'completed' });
+          }
+          return cb({ ok: true });
+        },
+      },
+      scripting: { executeScript: async () => [] },
+    },
+  };
+  sandbox.self = sandbox;
+  sandbox.globalThis = sandbox;
+
+  try {
+    vm.runInNewContext(wsCode, sandbox, { filename: 'bridge-ws.js' });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(wsSockets.length >= 1, 'initial WS connected');
+    const firstSock = wsSockets[0];
+
+    // 1) OPEN_CONVERSATION must pass exact=true, wait for stabilized full answer, and persist list
+    firstSock.onmessage({
+      data: JSON.stringify({ type: 'OPEN_CONVERSATION', target: '1', requestId: 'req_exact_1' }),
+    });
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline && !sentMsgs.some((m) => m.type === 'CONVERSATION_OPENED' && m.requestId === 'req_exact_1')) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    const opened = sentMsgs.find((m) => m.type === 'CONVERSATION_OPENED' && m.requestId === 'req_exact_1');
+    assert.ok(opened && opened.ok === true, 'OPEN_CONVERSATION should succeed');
+    assert.equal(sawExactFlag, true, 'OPEN_CONVERSATION must request exact=true');
+    assert.equal(opened.lastReply, 'Partial... Complete exact answer!', 'must wait for hydration stabilization');
+    assert.equal(opened.lastUserPrompt, 'Multi\nLine\nPrompt', 'must preserve multiline prompt');
+    assert.ok(Array.isArray(sessionStore.gwb_last_conversations) && sessionStore.gwb_last_conversations.length === 1);
+
+    // 2) Zombie WS heartbeat watchdog closes stale socket
+    const alive = sandbox.GeminiBridgeWS.checkHeartbeatHealth(Date.now() + 60000);
+    assert.equal(alive, false, 'stale WS must be closed by heartbeat watchdog');
+    assert.equal(firstSock.closed, true, 'first socket must be closed');
+
+    // 3) TURN_DONE emitted while WS is disconnected must be buffered and flushed after reconnect
+    sentMsgs.length = 0;
+    const listener = onMessageListeners[0];
+    listener(
+      { type: 'BRIDGE_EVENT', event: { type: 'TURN_DONE', turnId: 'turn_buf_1', finalText: 'Buffered reply' } },
+      { tab: { id: 55, url: 'https://gemini.google.com/app/conv_new' } },
+      () => {}
+    );
+    assert.equal(sandbox.GeminiBridgeWS.getPendingEventCount(), 1, 'TURN_DONE should be buffered while disconnected');
+
+    const flushDeadline = Date.now() + 3000;
+    while (Date.now() < flushDeadline && !sentMsgs.some((m) => m.type === 'TURN_DONE' && m.turnId === 'turn_buf_1')) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    const flushed = sentMsgs.find((m) => m.type === 'TURN_DONE' && m.turnId === 'turn_buf_1');
+    assert.ok(flushed && flushed.finalText === 'Buffered reply', 'buffered TURN_DONE must flush on reconnect');
+    assert.equal(sandbox.GeminiBridgeWS.getPendingEventCount(), 0);
+  } finally {
+    for (const id of activeIntervals) clearInterval(id);
+    for (const id of activeTimeouts) clearTimeout(id);
+    for (const s of wsSockets) { try { s.close(); } catch (e) {} }
+  }
+}
+
 (async () => {
   await testEarlyCancelBeforeSend();
   await testLateReflowBeforeTurnDone();
@@ -948,6 +1105,7 @@ async function testInspectTabIsolationAndFailedOpenGuard() {
   await testOpenConversationHydratesLastReply();
   await testStaticSvgToolCardAndThoughtProgressIsolation();
   await testInspectTabIsolationAndFailedOpenGuard();
+  await testWsStabilityAndExactOpen();
 })().catch((err) => {
   console.error(err);
   process.exit(1);

@@ -609,34 +609,50 @@ def stream_plain(
     payload = {"contents": [{"role": "user", "parts": [{"text": expanded.prompt}]}]}
     answer_chunks: list[str] = []
     thought_chunks: list[str] = []
+    transient_errors = (
+        httpx.ConnectError,
+        httpx.RemoteProtocolError,
+        httpx.ReadError,
+        httpx.WriteError,
+        httpx.ConnectTimeout,
+    )
+    retry_delays = (0.6, 1.5)
     try:
-        with client.stream("POST", url, headers=headers, json=payload, timeout=None) as resp:
-            if resp.status_code != 200:
-                err_txt = resp.read().decode("utf-8", errors="replace")
-                if json_output:
-                    print(json.dumps({"ok": False, "status": resp.status_code, "error": err_txt}, ensure_ascii=False))
-                else:
-                    print(f"HTTP {resp.status_code}: {err_txt}", file=sys.stderr)
-                return 1
-            for line in resp.iter_lines():
-                if not line or not line.startswith("data: "):
-                    continue
-                try:
-                    frame = json.loads(line[6:])
-                except Exception:
-                    continue
-                for cand in frame.get("candidates") or []:
-                    for part in (cand.get("content") or {}).get("parts") or []:
-                        txt = part.get("text")
-                        if not txt:
-                            continue
-                        if part.get("thought"):
-                            thought_chunks.append(txt)
+        for attempt in range(len(retry_delays) + 1):
+            try:
+                with client.stream("POST", url, headers=headers, json=payload, timeout=None) as resp:
+                    if resp.status_code != 200:
+                        err_txt = resp.read().decode("utf-8", errors="replace")
+                        if json_output:
+                            print(json.dumps({"ok": False, "status": resp.status_code, "error": err_txt}, ensure_ascii=False))
                         else:
-                            answer_chunks.append(txt)
-                            if not json_output:
-                                sys.stdout.write(txt)
-                                sys.stdout.flush()
+                            print(f"HTTP {resp.status_code}: {err_txt}", file=sys.stderr)
+                        return 1
+                    for line in resp.iter_lines():
+                        if not line or not line.startswith("data: "):
+                            continue
+                        try:
+                            frame = json.loads(line[6:])
+                        except Exception:
+                            continue
+                        for cand in frame.get("candidates") or []:
+                            for part in (cand.get("content") or {}).get("parts") or []:
+                                txt = part.get("text")
+                                if not txt:
+                                    continue
+                                if part.get("thought"):
+                                    thought_chunks.append(txt)
+                                else:
+                                    answer_chunks.append(txt)
+                                    if not json_output:
+                                        sys.stdout.write(txt)
+                                        sys.stdout.flush()
+                break
+            except transient_errors:
+                if not answer_chunks and not thought_chunks and attempt < len(retry_delays):
+                    time.sleep(retry_delays[attempt])
+                    continue
+                raise
         if json_output:
             print(
                 json.dumps(
@@ -1717,57 +1733,98 @@ def stream_rich(
         _pin_status_bar(busy=True)
         spin_thread.start()
 
-        with client.stream("POST", url, headers=headers, json=payload, timeout=None) as resp:
-            if resp.status_code != 200:
-                clear_spinner()
-                err_body = resp.read().decode("utf-8", errors="replace")
-                console.print(f"[bold #ef4444]HTTP {resp.status_code}:[/] {err_body}")
-                return 1
+        def _process_sse_line(raw_line: str) -> None:
+            nonlocal has_output, has_answer, rolling_step
+            line = raw_line.strip()
+            if not line or not line.startswith("data: "):
+                return
+            try:
+                frame = json.loads(line[6:])
+            except Exception:
+                return
+            for cand in frame.get("candidates") or []:
+                for part in (cand.get("content") or {}).get("parts") or []:
+                    txt = part.get("text")
+                    if not txt:
+                        continue
+                    has_output = True
+                    if part.get("thought"):
+                        latest = renderer.record_thought(txt)
+                        if hide_thoughts:
+                            continue
+                        if expand_thoughts:
+                            clear_spinner()
+                            renderer.emit_thought_expanded(txt)
+                        else:
+                            with spinner_lock:
+                                if latest:
+                                    rolling_step = latest
+                    else:
+                        if not has_answer:
+                            clear_spinner()
+                            if not hide_thoughts:
+                                cinfo = _get_console_cursor_info()
+                                if last_trace_store is not None and cinfo is not None:
+                                    last_trace_store["thought_y"] = cinfo[0]
+                                renderer.finalize_collapsed_thought_summary()
+                            has_answer = True
+                        answer_chunks.append(txt)
+                        renderer.emit_answer(txt)
 
-            buf = ""
-            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-            for chunk_bytes in resp.iter_bytes(chunk_size=128):
-                if not chunk_bytes:
+        transient_errors = (
+            httpx.ConnectError,
+            httpx.RemoteProtocolError,
+            httpx.ReadError,
+            httpx.WriteError,
+            httpx.ConnectTimeout,
+        )
+        retry_delays = (0.6, 1.5)
+        for attempt in range(len(retry_delays) + 1):
+            try:
+                with client.stream("POST", url, headers=headers, json=payload, timeout=None) as resp:
+                    if resp.status_code != 200:
+                        clear_spinner()
+                        err_body = resp.read().decode("utf-8", errors="replace")
+                        console.print(f"[bold #ef4444]HTTP {resp.status_code}:[/] {err_body}")
+                        return 1
+
+                    buf = ""
+                    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                    for chunk_bytes in resp.iter_bytes(chunk_size=128):
+                        if not chunk_bytes:
+                            continue
+                        buf += decoder.decode(chunk_bytes, final=False)
+                        while "\n" in buf:
+                            line, buf = buf.split("\n", 1)
+                            _process_sse_line(line)
+                    buf += decoder.decode(b"", final=True)
+                    if buf.strip():
+                        _process_sse_line(buf)
+                break
+            except transient_errors:
+                if not has_output and attempt < len(retry_delays):
+                    time.sleep(retry_delays[attempt])
                     continue
-                buf += decoder.decode(chunk_bytes, final=False)
-                while "\n" in buf:
-                    line, buf = buf.split("\n", 1)
-                    line = line.strip()
-                    if not line or not line.startswith("data: "):
-                        continue
+                if has_output:
+                    # Attempt lightweight recovery of the completed answer via /api/progress
+                    recovered = ""
                     try:
-                        frame = json.loads(line[6:])
+                        ok_p, prog_data = _fetch_progress_report(client, base_url, "", full=True)
+                        if ok_p and isinstance(prog_data, dict) and prog_data.get("phase") == "completed":
+                            ans_full = str((prog_data.get("content") or {}).get("answer_preview") or "")
+                            emitted = "".join(answer_chunks)
+                            if ans_full and len(ans_full) > len(emitted) and ans_full.startswith(emitted):
+                                recovered = ans_full[len(emitted):]
                     except Exception:
-                        continue
-                    for cand in frame.get("candidates") or []:
-                        for part in (cand.get("content") or {}).get("parts") or []:
-                            txt = part.get("text")
-                            if not txt:
-                                continue
-                            has_output = True
-                            if part.get("thought"):
-                                latest = renderer.record_thought(txt)
-                                if hide_thoughts:
-                                    continue
-                                if expand_thoughts:
-                                    clear_spinner()
-                                    renderer.emit_thought_expanded(txt)
-                                else:
-                                    with spinner_lock:
-                                        if latest:
-                                            rolling_step = latest
-                            else:
-                                if not has_answer:
-                                    clear_spinner()
-                                    if not hide_thoughts:
-                                        cinfo = _get_console_cursor_info()
-                                        if last_trace_store is not None and cinfo is not None:
-                                            last_trace_store["thought_y"] = cinfo[0]
-                                        renderer.finalize_collapsed_thought_summary()
-                                    has_answer = True
-                                answer_chunks.append(txt)
-                                renderer.emit_answer(txt)
-            buf += decoder.decode(b"", final=True)
+                        recovered = ""
+                    if recovered:
+                        if not has_answer:
+                            clear_spinner()
+                            has_answer = True
+                        answer_chunks.append(recovered)
+                        renderer.emit_answer(recovered)
+                        break
+                raise
 
         clear_spinner()
         if not has_answer and renderer.thought_steps and not expand_thoughts and not hide_thoughts:
