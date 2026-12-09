@@ -415,7 +415,10 @@ def test_serve_media_sandboxes_non_image_files_and_honors_strict_auth(
             assert r.status_code == 200
             assert r.headers.get("x-content-type-options") == "nosniff"
             assert r.headers.get("content-security-policy") == "sandbox"
-            assert "attachment;" in (r.headers.get("content-disposition") or "")
+            disp = r.headers.get("content-disposition") or ""
+            assert "attachment;" in disp
+            assert f"filename*=UTF-8''{rec['filename']}" in disp
+            assert "{utf8_name}" not in disp
             assert r.headers.get("content-type", "").startswith("application/octet-stream")
 
         # Safe raster images remain inline for Companion UI gallery previews
@@ -604,6 +607,16 @@ def test_remote_files_endpoints_forward_secondary_slot_tab_id(
         r_dl = client.post("/api/files/download", json={"target": "latest"}, headers={"X-Bridge-Session": "dl_worker"})
         assert r_dl.status_code == 200
         assert sent_reqs[-1]["type"] == "DOWNLOAD_GENERATED_FILES"
+        assert sent_reqs[-1]["tabId"] == 505
+        assert sent_reqs[-1]["slotId"] == res.slot.slot_id
+
+        r_chat_list = client.post(
+            "/v1beta/models/gemini-web:generateContent",
+            headers={"x-goog-api-key": srv.state.token, "X-Bridge-Session": "dl_worker"},
+            json={"contents": [{"role": "user", "parts": [{"text": "/download list"}]}]},
+        )
+        assert r_chat_list.status_code == 200
+        assert sent_reqs[-1]["type"] == "LIST_GENERATED_FILES"
         assert sent_reqs[-1]["tabId"] == 505
         assert sent_reqs[-1]["slotId"] == res.slot.slot_id
 

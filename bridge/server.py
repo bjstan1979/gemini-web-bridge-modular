@@ -1115,6 +1115,14 @@ def _extract_request_session_key(request: Request) -> str:
     return normalize_session_key(raw)
 
 
+def _attach_slot_target(payload: Dict[str, Any], slot: Optional[SlotState]) -> Dict[str, Any]:
+    """Attach explicit `tabId` / `slotId` when `slot` is an open secondary window slot."""
+    if slot is not None and not slot.is_primary and slot.tab_id:
+        payload["tabId"] = slot.tab_id
+        payload["slotId"] = slot.slot_id
+    return payload
+
+
 def _extract_request_timeout_s(request: Request) -> Optional[float]:
     """Parse optional per-request timeout in seconds from X-Bridge-Timeout header or ?timeout=."""
     raw = (
@@ -1975,9 +1983,11 @@ async def stream_turn_chunks(
     # 3.7) /download — list or download generated files from current Gemini Web chat
     if directive.command == "download":
         op, selector = _parse_download_selector(directive.arg)
+        dl_slot = state.slot_pool.find_by_session_key(session_key) if session_key else None
         if op == "list":
             try:
-                resp = await state.send_ext_request(ext, {"type": "LIST_GENERATED_FILES"}, timeout_s=20.0)
+                list_payload = _attach_slot_target({"type": "LIST_GENERATED_FILES"}, dl_slot)
+                resp = await state.send_ext_request(ext, list_payload, timeout_s=20.0)
                 items = resp.get("files") or []
                 if not items:
                     yield build_gemini_chunk(
@@ -2002,11 +2012,10 @@ async def stream_turn_chunks(
             return
 
         try:
-            dl_payload: Dict[str, Any] = {"type": "DOWNLOAD_GENERATED_FILES", "selector": selector}
-            dl_slot = state.slot_pool.find_by_session_key(session_key) if session_key else None
-            if dl_slot is not None and not dl_slot.is_primary and dl_slot.tab_id:
-                dl_payload["tabId"] = dl_slot.tab_id
-                dl_payload["slotId"] = dl_slot.slot_id
+            dl_payload = _attach_slot_target(
+                {"type": "DOWNLOAD_GENERATED_FILES", "selector": selector},
+                dl_slot,
+            )
             async with state.download_lock:
                 resp = await state.send_ext_request(
                     ext,
@@ -2738,7 +2747,7 @@ async def serve_media(filename: str, request: Request) -> FileResponse:
         headers={
             "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "sandbox",
-            "Content-Disposition": f'attachment; filename="{ascii_name}"; filename*=UTF-8''{utf8_name}',
+            "Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8_name}",
         },
     )
 
@@ -3792,10 +3801,7 @@ async def api_list_remote_files(request: Request, session: str = "") -> JSONResp
         raise HTTPException(status_code=503, detail="Extension not connected.")
     req_session = normalize_session_key(session or _extract_request_session_key(request))
     target_slot = state.slot_pool.find_by_session_key(req_session) if req_session else None
-    list_payload: Dict[str, Any] = {"type": "LIST_GENERATED_FILES"}
-    if target_slot is not None and not target_slot.is_primary and target_slot.tab_id:
-        list_payload["tabId"] = target_slot.tab_id
-        list_payload["slotId"] = target_slot.slot_id
+    list_payload = _attach_slot_target({"type": "LIST_GENERATED_FILES"}, target_slot)
     resp = await state.send_ext_request(ext, list_payload, timeout_s=20.0)
     return JSONResponse(
         {
@@ -3819,10 +3825,10 @@ async def api_download_remote_files(request: Request) -> JSONResponse:
         selector = {"mode": "latest"} if op == "list" else parsed_sel
     req_session = normalize_session_key(body.get("session_key") or _extract_request_session_key(request))
     target_slot = state.slot_pool.find_by_session_key(req_session) if req_session else None
-    dl_payload: Dict[str, Any] = {"type": "DOWNLOAD_GENERATED_FILES", "selector": selector}
-    if target_slot is not None and not target_slot.is_primary and target_slot.tab_id:
-        dl_payload["tabId"] = target_slot.tab_id
-        dl_payload["slotId"] = target_slot.slot_id
+    dl_payload = _attach_slot_target(
+        {"type": "DOWNLOAD_GENERATED_FILES", "selector": selector},
+        target_slot,
+    )
     async with state.download_lock:
         resp = await state.send_ext_request(
             ext,
