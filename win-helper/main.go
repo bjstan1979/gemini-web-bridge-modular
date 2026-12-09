@@ -40,6 +40,11 @@ var (
 	procGetClassNameW            = modUser32.NewProc("GetClassNameW")
 	procGetWindow                = modUser32.NewProc("GetWindow")
 	procPostMessageW             = modUser32.NewProc("PostMessageW")
+	procGetForegroundWindow      = modUser32.NewProc("GetForegroundWindow")
+	procAttachThreadInput        = modUser32.NewProc("AttachThreadInput")
+	procBringWindowToTop         = modUser32.NewProc("BringWindowToTop")
+	procAllowSetForegroundWindow = modUser32.NewProc("AllowSetForegroundWindow")
+	procIsWindow                 = modUser32.NewProc("IsWindow")
 
 	procCreateToolhelp32Snapshot  = modKernel32.NewProc("CreateToolhelp32Snapshot")
 	procProcess32FirstW           = modKernel32.NewProc("Process32FirstW")
@@ -47,6 +52,7 @@ var (
 	procOpenProcess               = modKernel32.NewProc("OpenProcess")
 	procReadProcessMemory         = modKernel32.NewProc("ReadProcessMemory")
 	procCloseHandle               = modKernel32.NewProc("CloseHandle")
+	procGetCurrentThreadId        = modKernel32.NewProc("GetCurrentThreadId")
 	procNtQueryInformationProcess = modNtdll.NewProc("NtQueryInformationProcess")
 	procShellExecuteW             = modShell32.NewProc("ShellExecuteW")
 )
@@ -70,6 +76,7 @@ const (
 	swpNoSize     = 0x0001
 	swpNoZOrder   = 0x0004
 	swpNoActivate = 0x0010
+	hwndBottom    = uintptr(1)
 
 	gwOwner = 4
 	wmClose = 0x0010
@@ -115,6 +122,7 @@ type rpcRequest struct {
 	Args         []string `json:"args"`
 	WindowStyle  string   `json:"window_style"`
 	Path         string   `json:"path"`
+	Hwnd         int64    `json:"hwnd"`
 }
 
 func readProcessCommandLine(pid uint32) string {
@@ -399,7 +407,7 @@ func handleVisibility(profileDir string, profilesRoot string, action string) map
 		for _, h := range hwnds {
 			setTaskbarVisible(h, false)
 			off := int32(-32000)
-			procSetWindowPos.Call(h, 0, uintptr(uint32(off)), uintptr(uint32(off)), 0, 0, swpNoSize|swpNoZOrder|swpNoActivate)
+			procSetWindowPos.Call(h, hwndBottom, uintptr(uint32(off)), uintptr(uint32(off)), 0, 0, swpNoSize|swpNoActivate)
 		}
 		nowHidden = true
 	} else if act == "show" {
@@ -453,6 +461,58 @@ func handleStopBrowsers(profileDir string, profilesRoot string) map[string]any {
 		procPostMessageW.Call(h, wmClose, 0, 0)
 	}
 	return map[string]any{"ok": true, "closed_windows": len(hwnds), "pids": pids}
+}
+
+func getForegroundHwnd() int64 {
+	h, _, _ := procGetForegroundWindow.Call()
+	return int64(h)
+}
+
+func restoreFocus(hwndVal int64) bool {
+	if hwndVal <= 0 {
+		return false
+	}
+	target := uintptr(hwndVal)
+	valid, _, _ := procIsWindow.Call(target)
+	if valid == 0 {
+		return false
+	}
+	curFg, _, _ := procGetForegroundWindow.Call()
+	if curFg == target {
+		return true
+	}
+	var curPid, targetPid uint32
+	var fgTid uintptr
+	if curFg != 0 {
+		fgTid, _, _ = procGetWindowThreadProcessId.Call(curFg, uintptr(unsafe.Pointer(&curPid)))
+	}
+	targetTid, _, _ := procGetWindowThreadProcessId.Call(target, uintptr(unsafe.Pointer(&targetPid)))
+	myTid, _, _ := procGetCurrentThreadId.Call()
+
+	attachedFg := false
+	attachedTarget := false
+	if fgTid != 0 && fgTid != myTid {
+		r, _, _ := procAttachThreadInput.Call(myTid, fgTid, 1)
+		attachedFg = r != 0
+	}
+	if targetTid != 0 && targetTid != myTid {
+		r, _, _ := procAttachThreadInput.Call(myTid, targetTid, 1)
+		attachedTarget = r != 0
+	}
+	defer func() {
+		if attachedTarget {
+			procAttachThreadInput.Call(myTid, targetTid, 0)
+		}
+		if attachedFg {
+			procAttachThreadInput.Call(myTid, fgTid, 0)
+		}
+	}()
+
+	procAllowSetForegroundWindow.Call(^uintptr(0)) // ASFW_ANY (-1)
+	procBringWindowToTop.Call(target)
+	procSetForegroundWindow.Call(target)
+	afterFg, _, _ := procGetForegroundWindow.Call()
+	return afterFg == target
 }
 
 func handleOpenPath(target string) map[string]any {
@@ -521,6 +581,11 @@ func main() {
 			writeJSON(handleStopBrowsers(req.ProfileDir, req.ProfilesRoot))
 		case "open_path":
 			writeJSON(handleOpenPath(req.Path))
+		case "get_foreground_hwnd":
+			writeJSON(map[string]any{"ok": true, "hwnd": getForegroundHwnd()})
+		case "restore_focus":
+			restored := restoreFocus(req.Hwnd)
+			writeJSON(map[string]any{"ok": true, "restored": restored})
 		default:
 			writeJSON(map[string]any{"ok": false, "error": "unsupported op: " + req.Op})
 		}

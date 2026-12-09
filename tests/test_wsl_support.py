@@ -727,3 +727,107 @@ def test_launch_all_terminates_cli_child_on_sigterm(tmp_path: Path, monkeypatch:
     assert len(spawned) == 1
     assert spawned[0].poll() is not None, "bridge.cli child must not be orphaned when launcher gets SIGTERM"
     assert stop_calls == [fake_root]
+
+
+def test_validate_wsl_win_op_allows_focus_ops() -> None:
+    assert srv._validate_wsl_win_op({"op": "get_foreground_hwnd"}, wsl_proc) == {
+        "op": "get_foreground_hwnd"
+    }
+    assert srv._validate_wsl_win_op({"op": "restore_focus", "hwnd": 123456}, wsl_proc) == {
+        "op": "restore_focus",
+        "hwnd": 123456,
+    }
+    with pytest.raises(srv.HTTPException) as exc_info:
+        srv._validate_wsl_win_op({"op": "restore_focus", "hwnd": 0}, wsl_proc)
+    assert exc_info.value.status_code == 400
+
+
+def test_cmd_launch_all_captures_and_restores_terminal_focus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Launching interactive CLI must save terminal HWND before Chrome starts and restore focus after hide."""
+    from bridge import wsl_launcher
+
+    fake_root = tmp_path / "launch_focus_test"
+    fake_root.mkdir(parents=True, exist_ok=True)
+    (fake_root / "config.json").write_text(
+        json.dumps({"host": "127.0.0.1", "port": 19890, "gemini_mode": "chat"}),
+        encoding="utf-8",
+    )
+    (fake_root / "logs").mkdir(exist_ok=True)
+
+    timeline: List[str] = []
+
+    monkeypatch.setattr(wsl_launcher, "_ensure_bootstrap_js", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        wsl_launcher,
+        "ensure_bridge_running",
+        lambda *_a, **_kw: {"ok": True, "extension_connected": False},
+    )
+    monkeypatch.setattr(wsl_launcher, "_resolve_venv_python", lambda _root: sys.executable)
+    monkeypatch.setattr(wsl_proc, "resolve_wsl_windows_profile_dir", lambda *_a, **_kw: r"C:\fake\default")
+    monkeypatch.setattr(wsl_launcher, "cmd_stop_all", lambda _r: 0)
+
+    def fake_win_op(_host, _port, payload, **_kw):
+        op = payload.get("op")
+        if op == "get_foreground_hwnd":
+            timeline.append("capture_fg")
+            return {"ok": True, "hwnd": 987654}
+        if op == "find_browser_pids":
+            return {"ok": True, "pids": []}
+        if op == "restore_focus":
+            timeline.append(f"restore_fg:{payload.get('hwnd')}")
+            return {"ok": True, "restored": True}
+        return {"ok": True}
+
+    def fake_start_engine(*_a, **_kw):
+        timeline.append("start_chrome")
+        return 0
+
+    def fake_http(_host, _port, method, path, **_kw):
+        if path == "/api/health":
+            return {"ok": True, "extension_connected": True}
+        if path == "/api/browser/visibility":
+            timeline.append("hide_chrome")
+            return {"ok": True}
+        return {"ok": True}
+
+    class FakeProc:
+        def wait(self) -> int:
+            timeline.append("cli_running")
+            return 0
+
+        def poll(self) -> int:
+            return 0
+
+    monkeypatch.setattr(wsl_launcher, "_win_op", fake_win_op)
+    monkeypatch.setattr(wsl_launcher, "cmd_start_engine", fake_start_engine)
+    monkeypatch.setattr(wsl_launcher, "_http_json", fake_http)
+    monkeypatch.setattr(wsl_launcher.subprocess, "Popen", lambda *_a, **_kw: FakeProc())
+
+    rc = wsl_launcher.cmd_launch_all(fake_root, no_companion=True)
+    assert rc == 0
+    assert timeline[0] == "capture_fg"
+    assert timeline.index("capture_fg") < timeline.index("start_chrome")
+    assert timeline.index("start_chrome") < timeline.index("hide_chrome")
+    assert timeline.index("hide_chrome") < timeline.index("restore_fg:987654")
+    assert timeline.index("restore_fg:987654") < timeline.index("cli_running")
+
+
+def test_native_win_helper_smoke_focus_rpc() -> None:
+    """Smoke-test the compiled windowsgui gwb-win-helper.exe JSON pipe & get_foreground_hwnd on WSL."""
+    if not wsl_proc.is_wsl():
+        pytest.skip("WSL only")
+    exe = wsl_proc.find_native_win_helper_exe()
+    if not exe:
+        pytest.skip("gwb-win-helper.exe not present")
+    worker = wsl_proc.WSLWinWorker()
+    try:
+        ping = worker.request({"op": "ping"}, timeout_s=5.0)
+        assert ping is not None and ping.get("ok") is True
+        assert worker.backend == "native-go"
+        fg = worker.request({"op": "get_foreground_hwnd"}, timeout_s=5.0)
+        assert fg is not None and fg.get("ok") is True
+        assert isinstance(fg.get("hwnd"), int)
+    finally:
+        worker.shutdown()

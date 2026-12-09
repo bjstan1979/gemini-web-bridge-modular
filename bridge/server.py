@@ -883,6 +883,15 @@ async def _ensure_slot_window(
     """Provision (or reset) an independent Chrome window for a secondary pool slot."""
     if slot.is_primary:
         return True, ""
+    saved_fg_hwnd = 0
+    if not state.browser_windows_visible and not os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            from bridge import wsl_proc
+
+            if wsl_proc.is_wsl():
+                saved_fg_hwnd = await asyncio.to_thread(wsl_proc.get_wsl_foreground_hwnd, 2.0)
+        except Exception:
+            saved_fg_hwnd = 0
     try:
         ensure_payload: Dict[str, Any] = {
             "type": "ENSURE_SLOT_WINDOW",
@@ -923,6 +932,8 @@ async def _ensure_slot_window(
                 )
                 if win_profile_dir:
                     await asyncio.to_thread(wsl_proc.control_wsl_browser_visibility, win_profile_dir, "hide")
+                    if saved_fg_hwnd > 0:
+                        await asyncio.to_thread(wsl_proc.restore_wsl_foreground_hwnd, saved_fg_hwnd, 2.0)
         except Exception as exc:
             logger.debug("Best-effort off-screen hide for %s skipped: %s", slot.slot_id, exc)
     return True, ""
@@ -3149,7 +3160,15 @@ Write-Output ("COUNT=" + $wins.Count + ";HIDDEN=" + $hiddenNow)
         return JSONResponse({"ok": False, "error": str(exc)})
 
 
-_ALLOWED_WSL_WIN_OPS = {"ping", "find_browser_pids", "launch_browser", "stop_browsers", "open_path"}
+_ALLOWED_WSL_WIN_OPS = {
+    "ping",
+    "find_browser_pids",
+    "launch_browser",
+    "stop_browsers",
+    "open_path",
+    "get_foreground_hwnd",
+    "restore_focus",
+}
 _ALLOWED_WSL_BROWSER_EXES = {"msedge.exe", "chrome.exe"}
 _ALLOWED_WSL_WINDOW_STYLES = {"Normal", "Minimized", "Maximized", "Hidden"}
 
@@ -3183,6 +3202,18 @@ def _validate_wsl_win_op(body: Dict[str, Any], wsl_proc_mod: Any) -> Dict[str, A
 
     if op == "ping":
         return {"op": "ping"}
+
+    if op == "get_foreground_hwnd":
+        return {"op": "get_foreground_hwnd"}
+
+    if op == "restore_focus":
+        try:
+            hwnd_val = int(body.get("hwnd") or 0)
+        except Exception:
+            raise HTTPException(status_code=400, detail="restore_focus requires an integer hwnd.")
+        if hwnd_val <= 0:
+            raise HTTPException(status_code=400, detail="restore_focus requires a positive hwnd.")
+        return {"op": "restore_focus", "hwnd": hwnd_val}
 
     if op == "find_browser_pids":
         return {

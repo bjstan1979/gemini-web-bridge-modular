@@ -550,6 +550,16 @@ def cmd_launch_all(
     _ensure_bootstrap_js(root, host, port, active_profile)
     health = ensure_bridge_running(root, cfg, quiet=True)
 
+    # Capture the user's active terminal HWND BEFORE Chrome launches so we can
+    # hand keyboard focus right back once Chrome is tucked off-screen.
+    saved_fg_hwnd = 0
+    fg_resp = _win_op(host, port, {"op": "get_foreground_hwnd"}, timeout=3.0, root=root)
+    if fg_resp and fg_resp.get("ok"):
+        try:
+            saved_fg_hwnd = int(fg_resp.get("hwnd") or 0)
+        except Exception:
+            saved_fg_hwnd = 0
+
     win_profile_dir = wsl_proc.resolve_wsl_windows_profile_dir(root, active_profile, configured_root)
     ext_connected = bool(health and health.get("extension_connected"))
     if not ext_connected:
@@ -577,6 +587,8 @@ def cmd_launch_all(
         timeout=6.0,
         extra_headers=_vis_headers,
     )
+    if saved_fg_hwnd > 0:
+        _win_op(host, port, {"op": "restore_focus", "hwnd": saved_fg_hwnd}, timeout=3.0, root=root)
 
     if with_companion and not no_companion:
         comp_win_dir = wsl_proc.resolve_wsl_windows_profile_dir(root, "_companion", configured_root)
@@ -591,6 +603,11 @@ def cmd_launch_all(
             if st and (st.get("extension") or {}).get("chat_mode") == "Task":
                 break
             time.sleep(0.15)
+
+    # Restore terminal focus once more right before handing control to interactive CLI
+    # (guards against late Chrome window activation while extension connected).
+    if saved_fg_hwnd > 0:
+        _win_op(host, port, {"op": "restore_focus", "hwnd": saved_fg_hwnd}, timeout=3.0, root=root)
 
     # Launch standalone CLI and guarantee cleanup on exit.
     # Let the foreground `bridge.cli` child handle Ctrl+C (SIGINT interrupts an

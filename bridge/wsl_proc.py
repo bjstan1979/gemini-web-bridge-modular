@@ -777,6 +777,12 @@ public class WinVis {
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int dwProcessId);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll", EntryPoint="GetWindowLongPtr")] public static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll", EntryPoint="SetWindowLongPtr")] public static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
@@ -798,6 +804,31 @@ public class WinVis {
         ShowWindow(hWnd, 0);
         SetWindowLongPtr64(hWnd, GWL_EXSTYLE, new IntPtr(ex));
         ShowWindow(hWnd, showOnTaskbar ? 9 : 4);
+    }
+    public static bool RestoreFocus(long hwndVal) {
+        if (hwndVal <= 0) return false;
+        IntPtr target = new IntPtr(hwndVal);
+        if (!IsWindow(target)) return false;
+        IntPtr curFg = GetForegroundWindow();
+        if (curFg == target) return true;
+        uint curPid;
+        uint fgTid = (curFg != IntPtr.Zero) ? GetWindowThreadProcessId(curFg, out curPid) : 0;
+        uint targetPid;
+        uint targetTid = GetWindowThreadProcessId(target, out targetPid);
+        uint myTid = GetCurrentThreadId();
+        bool attachedFg = false;
+        bool attachedTarget = false;
+        try {
+            if (fgTid != 0 && fgTid != myTid) attachedFg = AttachThreadInput(myTid, fgTid, true);
+            if (targetTid != 0 && targetTid != myTid) attachedTarget = AttachThreadInput(myTid, targetTid, true);
+            AllowSetForegroundWindow(-1);
+            BringWindowToTop(target);
+            SetForegroundWindow(target);
+        } finally {
+            if (attachedTarget) AttachThreadInput(myTid, targetTid, false);
+            if (attachedFg) AttachThreadInput(myTid, fgTid, false);
+        }
+        return GetForegroundWindow() == target;
     }
     public static List<IntPtr> FindForPids(HashSet<uint> pids) {
         var res = new List<IntPtr>();
@@ -896,7 +927,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             foreach ($h in $wins) {
                 if ($shouldHide) {
                     [WinVis]::SetTaskbarVisible($h, $false)
-                    [void][WinVis]::SetWindowPos($h, [IntPtr]::Zero, -2400, -2400, 1280, 900, 0x0014)
+                    [void][WinVis]::SetWindowPos($h, [IntPtr](1), -2400, -2400, 1280, 900, 0x0010)
                     $hiddenNow = $true
                 } else {
                     [WinVis]::SetTaskbarVisible($h, $true)
@@ -945,6 +976,13 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             $target = [string]$req.path
             Start-Process -FilePath $target | Out-Null
             $resp = @{ ok = $true }
+        } elseif ($op -eq 'get_foreground_hwnd') {
+            $fg = [WinVis]::GetForegroundWindow().ToInt64()
+            $resp = @{ ok = $true; hwnd = $fg }
+        } elseif ($op -eq 'restore_focus') {
+            $targetHwnd = if ($req.hwnd) { [int64]$req.hwnd } else { 0 }
+            $okFocus = [WinVis]::RestoreFocus($targetHwnd)
+            $resp = @{ ok = $true; restored = $okFocus }
         } else {
             $resp = @{ ok = $false; error = "Unknown op: $op" }
         }
@@ -974,19 +1012,21 @@ def find_native_win_helper_exe(project_root: Optional[Path] = None) -> Optional[
             try:
                 dst_dir = Path(wsl_dir_str)
                 dst_dir.mkdir(parents=True, exist_ok=True)
-                dst = dst_dir / "gwb-win-helper.exe"
                 s_st = src.stat()
-                need_copy = True
-                if dst.is_file():
-                    d_st = dst.stat()
-                    if d_st.st_size == s_st.st_size and int(d_st.st_mtime) >= int(s_st.st_mtime):
-                        need_copy = False
-                if need_copy:
+                dst = dst_dir / f"gwb-win-helper-{s_st.st_size}-{int(s_st.st_mtime)}.exe"
+                if not dst.is_file() or dst.stat().st_size != s_st.st_size:
                     shutil.copyfile(src, dst)
                     try:
                         os.chmod(dst, 0o755)
                     except OSError:
                         pass
+                    # Best-effort cleanup of older unlocked staged binaries
+                    for old in dst_dir.glob("gwb-win-helper*.exe"):
+                        if old != dst:
+                            try:
+                                old.unlink()
+                            except OSError:
+                                pass
                 return str(dst)
             except OSError:
                 pass
@@ -1188,6 +1228,25 @@ atexit.register(_GLOBAL_WIN_WORKER.shutdown)
 
 def get_win_worker() -> WSLWinWorker:
     return _GLOBAL_WIN_WORKER
+
+
+def get_wsl_foreground_hwnd(timeout_s: float = 3.0) -> int:
+    """Return the current Windows foreground window HWND (0 if unavailable)."""
+    resp = _GLOBAL_WIN_WORKER.request({"op": "get_foreground_hwnd"}, timeout_s=timeout_s)
+    if isinstance(resp, dict) and resp.get("ok"):
+        try:
+            return int(resp.get("hwnd") or 0)
+        except Exception:
+            return 0
+    return 0
+
+
+def restore_wsl_foreground_hwnd(hwnd: int, timeout_s: float = 3.0) -> bool:
+    """Restore Windows foreground keyboard focus to a previously captured HWND."""
+    if not hwnd or hwnd <= 0:
+        return False
+    resp = _GLOBAL_WIN_WORKER.request({"op": "restore_focus", "hwnd": int(hwnd)}, timeout_s=timeout_s)
+    return bool(isinstance(resp, dict) and resp.get("ok") and resp.get("restored"))
 
 
 def control_wsl_browser_visibility(profile_dir: str, action: str) -> Dict[str, Any]:
