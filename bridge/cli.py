@@ -70,6 +70,7 @@ from bridge.features import (
     read_cached_update_status,
     start_background_update_check,
 )
+from bridge.tui_tasks import TuiTaskManager, TuiTaskSession, TurnJob
 
 CONFIG_PATH = PROJECT_ROOT / "config.json"
 SECRETS_PATH = PROJECT_ROOT / "secrets.json"
@@ -93,7 +94,10 @@ SLASH_COMMANDS: list[Tuple[str, str]] = [
     ("/think", "查看或切换思考深度 (/think low | medium | high)"),
     ("/model", "列出或切换网页端模型 (如 /model Auto, /model Everyday help)"),
     ("/usage", "同步官方 Gemini Web 配额 (Usage limits) 与本地账本"),
-    ("/new", "在网页端新建空白对话并清零上下文计数"),
+    ("/new", "新建对话（若当前会话在后台运行中，自动新开并发会话）"),
+    ("/tasks", "查看/切换并行任务会话 (/tasks 列表 · /task <编号> 切换 · /task new 新开 · /task close <编号>)"),
+    ("/switch", "切换到指定并行任务会话 (同 /task <编号>)"),
+    ("/bg", "在新会话后台并行执行任务，不阻塞当前输入 (/bg <问题>)"),
     ("/handoff", "总结压缩当前会话 -> 存盘 handoffs/ -> 自动开新对话续接"),
     ("/resume", "切换到指定历史会话 (同 /history，如 /resume 1 或关键词)"),
     ("/web", "使用原生 Google Search 并保留引用链接"),
@@ -260,6 +264,7 @@ def print_help(console: Console) -> None:
         ("  4. 常用快捷键：", "#cbd5e1"),
         ("Ctrl+T", "bold #facc15"), (" 查看思考轨迹（←/→ 翻轮） · ", "#94a3b8"),
         ("F2 / Ctrl+O", "bold #facc15"), (" 隐藏/切换轨迹 · ", "#94a3b8"),
+        ("Ctrl+B", "bold #facc15"), (" 切后台（不中断，可 /new 开新会话） · ", "#94a3b8"),
         ("Ctrl+C", "bold #facc15"), (" 强行打断 · ", "#94a3b8"),
         ("Shift+Enter / Ctrl+J / Alt+Enter", "bold #facc15"), (" 换行", "#94a3b8"),
     )
@@ -320,7 +325,13 @@ def _hud_chat_budget() -> int:
     return max(14, min(28, cols - 68))
 
 
-def build_bottom_toolbar(state_cache: Dict[str, Any], client: httpx.Client, base_url: str) -> HTML:
+def build_bottom_toolbar(
+    state_cache: Dict[str, Any],
+    client: httpx.Client,
+    base_url: str,
+    *,
+    task_badge: str = "",
+) -> HTML:
     now = time.monotonic()
     if now - state_cache.get("ts", 0.0) >= 1.5:
         state_cache["data"] = fetch_state(client, base_url)
@@ -383,6 +394,10 @@ def build_bottom_toolbar(state_cache: Dict[str, Any], client: httpx.Client, base
     default_mode = str(((st or {}).get("config") or {}).get("gemini_mode") or "task").title()
     mode = html.escape(str(ext.get("chat_mode") or default_mode), quote=False)
     chunks.append(f"<style fg='#c084fc'><b>{model}{think}</b></style> <style fg='#64748b'>·</style> <style fg='#e2e8f0'>{mode}</style>")
+
+    if task_badge:
+        safe_badge = html.escape(task_badge, quote=False)
+        chunks.append(f"<style fg='#38bdf8'><b>{safe_badge}</b></style>")
 
     sep = " <style fg='#475569'>│</style> "
     return HTML(" " + sep.join(chunks) + "  <style fg='#64748b'>(/help)</style> ")
@@ -1901,6 +1916,509 @@ def stream_rich(
         _unpin_status_bar()
 
 
+def _sync_client_session_header(client: httpx.Client, session_key: str) -> None:
+    """Keep the interactive REST client pointed at the currently active TUI session."""
+    skey = (session_key or "").strip()
+    if skey:
+        client.headers["X-Bridge-Session"] = skey
+    else:
+        for key in list(client.headers.keys()):
+            if key.lower() == "x-bridge-session":
+                client.headers.pop(key, None)
+
+
+class _DetachKeyWatcher:
+    """Non-blocking watcher for Ctrl+B (0x02) during live turn streaming.
+
+    Leaves Ctrl+C (SIGINT) intact by using POSIX cbreak mode instead of raw mode.
+    Accepts an optional `poll_fn` callback for deterministic testing without a TTY.
+    """
+
+    def __init__(self, poll_fn: Optional[Callable[[], bool]] = None) -> None:
+        self._poll_fn = poll_fn
+        self._fd: Optional[int] = None
+        self._saved_termios: Any = None
+
+    def __enter__(self) -> "_DetachKeyWatcher":
+        if self._poll_fn is not None:
+            return self
+        if os.name == "posix":
+            try:
+                if sys.stdin.isatty() and is_tty_foreground(sys.stdin):
+                    import termios
+                    import tty
+
+                    fd = sys.stdin.fileno()
+                    self._saved_termios = termios.tcgetattr(fd)
+                    tty.setcbreak(fd)
+                    self._fd = fd
+            except Exception:
+                self._fd = None
+                self._saved_termios = None
+        return self
+
+    def poll(self) -> bool:
+        if self._poll_fn is not None:
+            return bool(self._poll_fn())
+        if os.name == "posix" and self._fd is not None:
+            try:
+                ready, _, _ = select.select([self._fd], [], [], 0)
+                if ready:
+                    ch = os.read(self._fd, 1)
+                    if ch == b"\x02":
+                        return True
+            except Exception:
+                return False
+            return False
+        if os.name == "nt":
+            try:
+                import msvcrt
+
+                while msvcrt.kbhit():
+                    ch = msvcrt.getch()
+                    if ch == b"\x02":
+                        return True
+                    if ch == b"\x03":
+                        raise KeyboardInterrupt()
+            except KeyboardInterrupt:
+                raise
+            except Exception:
+                return False
+        return False
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self._fd is not None and self._saved_termios is not None:
+            try:
+                import termios
+
+                termios.tcsetattr(self._fd, termios.TCSADRAIN, self._saved_termios)
+            except Exception:
+                pass
+        self._fd = None
+        self._saved_termios = None
+
+
+def attach_job_live(
+    console: Console,
+    manager: TuiTaskManager,
+    session: TuiTaskSession,
+    job: TurnJob,
+    *,
+    trace_mode: str = "collapsed",
+    last_trace_store: Optional[Dict[str, Any]] = None,
+    state_cache: Optional[Dict[str, Any]] = None,
+    poll_detach_key: Optional[Callable[[], bool]] = None,
+) -> Tuple[str, str]:
+    """Attach live to a background `TurnJob` with `Ctrl+B` detach and `Ctrl+C` cancel.
+
+    Returns `(outcome, answer_text)` where `outcome` is one of:
+    `"done"`, `"detached"`, `"cancelled"`, `"error"`.
+    """
+    expand_thoughts = trace_mode == "expanded"
+    hide_thoughts = trace_mode == "hidden"
+    renderer = _StreamRenderer(expand_thoughts=expand_thoughts)
+    answer_chunks: list[str] = []
+    has_answer = False
+    has_output = False
+    spinner_lock = threading.Lock()
+    spinner_stop = threading.Event()
+    spinner_active = True
+    started_at = job.started_at
+    rolling_step = ""
+
+    with job.cond:
+        job.attached = True
+        job.unseen_done = False
+
+    def _draw_status_bar(bar: str) -> None:
+        sys.stdout.write(status_bar_draw_sequence(bar, shutil.get_terminal_size((100, 30))))
+        sys.stdout.flush()
+
+    def _pin_status_bar(busy: bool = True) -> None:
+        st = (state_cache or {}).get("data")
+        with spinner_lock:
+            _draw_status_bar(_render_ansi_status_bar(st, busy=busy))
+
+    def _unpin_status_bar() -> None:
+        _, rows = shutil.get_terminal_size((100, 30))
+        with spinner_lock:
+            sys.stdout.write("\033[r")
+            if rows >= 6:
+                sys.stdout.write(f"\033[{rows};1H\033[2K")
+            sys.stdout.flush()
+
+    spinner_lines = 1
+
+    def _spin_loop() -> None:
+        nonlocal spinner_lines
+        stars = [
+            "\033[1;38;2;66;133;244m✦\033[0m",
+            "\033[1;38;2;155;114;203m✧\033[0m",
+            "\033[1;38;2;217;101;112m✦\033[0m",
+            "\033[1;38;2;56;189;248m✧\033[0m",
+        ]
+        idx = 0
+        while not spinner_stop.is_set():
+            elapsed = max(0, int(time.monotonic() - started_at))
+            cols, rows = shutil.get_terminal_size((100, 30))
+            with spinner_lock:
+                if spinner_active:
+                    prefix = f"Thinking ({elapsed}s)" if elapsed >= 1 else "Thinking..."
+                    hint = f"  [会话 #{session.index} · Ctrl+B 切后台 · Ctrl+C 中断]"
+                    header = f"{stars[idx % len(stars)]} \033[3;38;2;100;116;139m{prefix}{hint}\033[0m"
+                    if rolling_step:
+                        avail = max(16, cols - 6)
+                        preview = _truncate_for_cols(rolling_step, avail)
+                        sub = f"\033[38;2;71;85;105m  │ \033[3;38;2;100;116;139m{preview}\033[0m"
+                        if spinner_lines == 2:
+                            sys.stdout.write(f"\033[1A\r\033[2K{header}\n\r\033[2K{sub}")
+                        else:
+                            sys.stdout.write(f"\r\033[2K{header}\n\r\033[2K{sub}")
+                            spinner_lines = 2
+                    else:
+                        if spinner_lines == 2:
+                            sys.stdout.write(f"\r\033[2K\033[1A\r\033[2K{header}")
+                            spinner_lines = 1
+                        else:
+                            sys.stdout.write(f"\r\033[2K{header}")
+                    if idx % 10 == 0 and rows >= 6:
+                        _draw_status_bar(
+                            _render_ansi_status_bar((state_cache or {}).get("data"), busy=True)
+                        )
+                        sys.stdout.write(f"\033[{rows - 1};1H")
+                    sys.stdout.flush()
+            idx += 1
+            spinner_stop.wait(0.16)
+
+    spin_thread = threading.Thread(target=_spin_loop, daemon=True)
+
+    def clear_spinner() -> None:
+        nonlocal spinner_active, spinner_lines
+        spinner_stop.set()
+        with spinner_lock:
+            if spinner_active:
+                _, rows = shutil.get_terminal_size((100, 30))
+                if spinner_lines == 2:
+                    sys.stdout.write("\r\033[2K\033[1A\r\033[2K")
+                else:
+                    sys.stdout.write("\r\033[2K")
+                if rows >= 6:
+                    sys.stdout.write(f"\033[{rows};1H\033[2K\033[{rows - 1};1H")
+                sys.stdout.flush()
+                spinner_active = False
+                spinner_lines = 1
+
+    def _emit_event(kind: str, txt: str) -> None:
+        nonlocal has_output, has_answer, rolling_step
+        has_output = True
+        if kind == "thought":
+            latest = renderer.record_thought(txt)
+            if hide_thoughts:
+                return
+            if expand_thoughts:
+                clear_spinner()
+                renderer.emit_thought_expanded(txt)
+            else:
+                with spinner_lock:
+                    if latest:
+                        rolling_step = latest
+        else:
+            if not has_answer:
+                clear_spinner()
+                if not hide_thoughts:
+                    cinfo = _get_console_cursor_info()
+                    if last_trace_store is not None and cinfo is not None:
+                        last_trace_store["thought_y"] = cinfo[0]
+                    renderer.finalize_collapsed_thought_summary()
+                has_answer = True
+            answer_chunks.append(txt)
+            renderer.emit_answer(txt)
+
+    cursor = 0
+    final_status = "running"
+    final_error = ""
+    detached = False
+
+    try:
+        _pin_status_bar(busy=True)
+        spin_thread.start()
+        with _DetachKeyWatcher(poll_fn=poll_detach_key) as watcher:
+            while True:
+                batch, cursor, final_status, final_error = job.read_events_since(cursor, wait_s=0.05)
+                for kind, txt in batch:
+                    _emit_event(kind, txt)
+                if final_status != "running":
+                    # Drain any trailing events that arrived concurrently with finish().
+                    tail, cursor, final_status, final_error = job.read_events_since(cursor, wait_s=0.0)
+                    for kind, txt in tail:
+                        _emit_event(kind, txt)
+                    break
+                if watcher.poll():
+                    detached = True
+                    with job.cond:
+                        job.attached = False
+                    break
+
+        clear_spinner()
+        if detached:
+            renderer.flush()
+            console.print(
+                f"\n[#38bdf8][已切入后台][/] 会话 [bold]#{session.index}[/] 仍在继续执行。"
+                "输入 [bold #7dd3fc]/new [问题][/] 新开并发会话，"
+                "[bold #7dd3fc]/tasks[/] 查看全部任务，"
+                f"[bold #7dd3fc]/task {session.index}[/] 随时切回。"
+            )
+            return "detached", ""
+
+        if final_status == "error":
+            renderer.flush()
+            console.print(f"\n[bold #ef4444]{final_error or 'Task failed'}[/]")
+            with job.cond:
+                job.attached = False
+                job.unseen_done = False
+            return "error", ""
+
+        if final_status == "cancelled":
+            renderer.flush()
+            console.print(f"\n[#eab308][会话 #{session.index} 任务已中断][/]")
+            with job.cond:
+                job.attached = False
+                job.unseen_done = False
+            return "cancelled", ""
+
+        if not has_answer and renderer.thought_steps and not expand_thoughts and not hide_thoughts:
+            cinfo = _get_console_cursor_info()
+            if last_trace_store is not None and cinfo is not None:
+                last_trace_store["thought_y"] = cinfo[0]
+            renderer.finalize_collapsed_thought_summary()
+        renderer.flush()
+        ans_md = "".join(answer_chunks)
+        if last_trace_store is not None:
+            elapsed_t = renderer.thought_elapsed_s or max(1, job.elapsed_s)
+            last_trace_store["prompt"] = job.prompt
+            last_trace_store["answer"] = ans_md
+            last_trace_store["expanded"] = expand_thoughts
+            if renderer.thought_steps:
+                last_trace_store["steps"] = list(renderer.thought_steps)
+                last_trace_store["elapsed_s"] = elapsed_t
+                cols, _ = shutil.get_terminal_size((100, 30))
+                if hide_thoughts:
+                    last_trace_store["block_rows"] = 0
+                else:
+                    hint_txt = "Ctrl+T 展开 · F2 隐藏/切换"
+                    hdr_line = f"✦ Thought for {elapsed_t}s · {len(renderer.thought_steps)} steps ({hint_txt})"
+                    blk: list[str] = [hdr_line]
+                    if expand_thoughts:
+                        for s in renderer.thought_steps:
+                            blk.append(f"  │ {s}")
+                    blk.append("")
+                    blk.extend(_render_answer_lines_ansi(ans_md))
+                    blk.append("")
+                    blk.append("─" * cols)
+                    last_trace_store["block_rows"] = sum(_visual_rows_for_line(ln, cols) for ln in blk)
+            else:
+                last_trace_store["steps"] = []
+                last_trace_store["elapsed_s"] = 0
+                last_trace_store["block_rows"] = 0
+        if not has_output:
+            console.print("[#64748b](empty response)[/]")
+        with job.cond:
+            job.attached = False
+            job.unseen_done = False
+        return "done", ans_md
+    except KeyboardInterrupt:
+        clear_spinner()
+        renderer.flush()
+        with job.cond:
+            job.attached = False
+            job.unseen_done = False
+        manager.cancel_job(job)
+        console.print(f"\n[#eab308][已强行打断会话 #{session.index} 的本轮生成][/]")
+        return "cancelled", ""
+    finally:
+        clear_spinner()
+        with job.cond:
+            if job.status == "running" and not detached:
+                job.attached = False
+        _unpin_status_bar()
+
+
+def _render_tasks_table(console: Console, task_manager: TuiTaskManager) -> None:
+    tbl = Table(
+        title=f"交互式并发任务会话 (当前: #{task_manager.active_index})",
+        border_style="#334155",
+        header_style="bold #93c5fd",
+    )
+    tbl.add_column("#", style="bold #60a5fa", no_wrap=True)
+    tbl.add_column("当前", justify="center", no_wrap=True)
+    tbl.add_column("Session", style="#cbd5e1", no_wrap=True)
+    tbl.add_column("状态", no_wrap=True)
+    tbl.add_column("轮数", justify="right", style="#94a3b8")
+    tbl.add_column("标题", style="#e2e8f0")
+    for sess in task_manager.list_sessions():
+        is_cur = "●" if sess.index == task_manager.active_index else ""
+        job = sess.current_job
+        if sess.is_running and job:
+            st_lbl = f"[bold #eab308]● 运行中 ({job.elapsed_s}s)[/]"
+        elif sess.has_unseen_result and job:
+            if job.status == "done":
+                st_lbl = f"[bold #22c55e]✓ 已完成 (未读 · {job.elapsed_s}s)[/]"
+            else:
+                st_lbl = "[bold #ef4444]✗ 出错 (未读)[/]"
+        elif job and job.status == "done":
+            st_lbl = "[#38bdf8]● 空闲 (已读)[/]"
+        elif job and job.status == "cancelled":
+            st_lbl = "[#94a3b8]○ 已中断[/]"
+        elif job and job.status == "error":
+            st_lbl = "[#ef4444]○ 上轮出错[/]"
+        else:
+            st_lbl = "[#64748b]○ 空闲[/]"
+        tbl.add_row(
+            str(sess.index),
+            f"[bold #38bdf8]{is_cur}[/]" if is_cur else "",
+            sess.session_key or "default",
+            st_lbl,
+            str(sess.turn_count),
+            sess.title,
+        )
+    console.print(tbl)
+    console.print(
+        "[#94a3b8]提示: /task <编号> 切换 · /new [问题] 开新并发会话 · "
+        "/bg <问题> 后台并行跑 · /task close <编号> 关闭空闲会话[/]"
+    )
+
+
+def _close_backend_slot_for_session(client: httpx.Client, base_url: str, session_key: str) -> None:
+    if not session_key:
+        return
+    try:
+        r = client.get(f"{base_url}/api/slots", timeout=5.0)
+        if r.status_code != 200:
+            return
+        for s in (r.json() or {}).get("slots") or []:
+            if s.get("session_key") == session_key and s.get("slot_id") and s.get("slot_id") != "slot_0":
+                client.post(f"{base_url}/api/slots/{s['slot_id']}/close", timeout=10.0)
+                break
+    except Exception:
+        pass
+
+
+def _consume_queued_attachments(prompt_text: str, queued_attachments: list[str], console: Console) -> str:
+    if not queued_attachments:
+        return prompt_text
+    outgoing = compose_prompt_with_attachments(prompt_text, list(queued_attachments))
+    console.print(
+        f"[#94a3b8]附带 {len(queued_attachments)} 个文件："
+        + "、".join(Path(p).name for p in queued_attachments)
+        + "[/]"
+    )
+    queued_attachments.clear()
+    return outgoing
+
+
+def _handle_multitask_command(
+    user_in: str,
+    *,
+    console: Console,
+    client: httpx.Client,
+    base_url: str,
+    task_manager: TuiTaskManager,
+    send_turn: Callable[[str], Tuple[int, str]],
+    present_session: Callable[[TuiTaskSession], None],
+    prepare_prompt: Callable[[str], str],
+    queued_attachments: list[str],
+) -> bool:
+    """Handle `/tasks`, `/task`, `/switch`, `/bg`, and smart concurrent `/new`."""
+    low = user_in.lower()
+
+    if low in {"/tasks", "/task", "/switch"} or low.startswith(("/tasks ", "/task ", "/switch ")):
+        cmd_word = user_in.split(" ", 1)[0]
+        arg = user_in[len(cmd_word) :].strip()
+        if not arg:
+            _render_tasks_table(console, task_manager)
+            return True
+        parts = arg.split(None, 1)
+        sub = parts[0].lower()
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if sub == "new":
+            prev_idx = task_manager.active_index
+            new_sess = task_manager.create_session(switch=True)
+            _sync_client_session_header(client, new_sess.session_key)
+            note = f"（原会话 #{prev_idx} 保留，输入 /task {prev_idx} 可随时切回）"
+            console.print(f"[#38bdf8]已新开并发会话 #{new_sess.index}[/] [#94a3b8]{note}[/]")
+            if rest:
+                outgoing = _consume_queued_attachments(rest, queued_attachments, console)
+                send_turn(outgoing)
+            return True
+        if sub in {"close", "rm", "del"}:
+            if not rest:
+                console.print("[#eab308]用法: /task close <会话编号>[/]")
+                return True
+            raw_idx = rest.split()[0].lstrip("#")
+            if not raw_idx.isdigit():
+                console.print(f"[bold #ef4444]无效会话编号:[/] {rest}")
+                return True
+            idx = int(raw_idx)
+            target = task_manager.get_session(idx)
+            skey = target.session_key if target else ""
+            ok, err = task_manager.remove_session(idx)
+            if not ok:
+                console.print(f"[bold #ef4444]{err}[/]")
+                return True
+            _close_backend_slot_for_session(client, base_url, skey)
+            _sync_client_session_header(client, task_manager.active_session.session_key)
+            console.print(f"[#22c55e]已关闭会话 #{idx}[/] [#94a3b8]（当前已回到会话 #{task_manager.active_index}）[/]")
+            return True
+        raw_idx = sub.lstrip("#")
+        if raw_idx.isdigit():
+            idx = int(raw_idx)
+            target = task_manager.switch_session(idx)
+            if target is None:
+                console.print(f"[bold #ef4444]不存在会话 #{idx}[/] [#94a3b8]（输入 /tasks 查看全部会话）[/]")
+                return True
+            present_session(target)
+            return True
+        console.print("[#eab308]用法: /tasks · /task <编号> · /task new [问题] · /task close <编号>[/]")
+        return True
+
+    if low == "/bg" or low.startswith(("/bg ", "/bg\t")):
+        prompt_body = user_in[len("/bg") :].strip()
+        if not prompt_body:
+            console.print("[#eab308]用法: /bg <问题> — 在新会话后台并行执行，不阻塞当前输入[/]")
+            return True
+        outgoing = _consume_queued_attachments(prompt_body, queued_attachments, console)
+        prepared = prepare_prompt(outgoing)
+        new_sess = task_manager.create_session(switch=False)
+        task_manager.start_turn(new_sess, prepared, attached=False)
+        console.print(
+            f"[#22c55e]已在后台启动会话 #{new_sess.index}[/] [#94a3b8]（{new_sess.session_key}）。"
+            f"输入 /task {new_sess.index} 随时切入查看，/tasks 查看全部任务。[/]"
+        )
+        return True
+
+    if low == "/new" or low.startswith(("/new ", "/new\t")):
+        rest = user_in[len("/new") :].strip()
+        active = task_manager.active_session
+        if active.is_running:
+            prev_idx = active.index
+            new_sess = task_manager.create_session(switch=True)
+            _sync_client_session_header(client, new_sess.session_key)
+            console.print(
+                f"[#38bdf8]已新开并发会话 #{new_sess.index}[/] "
+                f"[#94a3b8]（原会话 #{prev_idx} 仍在后台继续执行；输入 /task {prev_idx} 随时切回）[/]"
+            )
+            if rest:
+                outgoing = _consume_queued_attachments(rest, queued_attachments, console)
+                send_turn(outgoing)
+            return True
+        active.title = active.session_key or "主会话"
+        active.turn_count = 0
+        send_turn(user_in)
+        return True
+
+    return False
+
+
 _SHUTDOWN_DONE = False
 _CTRL_HANDLER_REF = None
 
@@ -2243,9 +2761,10 @@ def reap_stale_tty_clis() -> list[int]:
     return killed
 
 
-def run_tui(client: httpx.Client, base_url: str, token: str) -> int:
+def run_tui(client: httpx.Client, base_url: str, token: str, *, session_key: str = "") -> int:
     reap_stale_tty_clis()
-    install_windows_close_hook()
+    if not session_key:
+        install_windows_close_hook()
     initial_ppid = os.getppid()
     console = Console()
     sys.stdout.write("\033[3J\033[2J\033[H")
@@ -2259,11 +2778,20 @@ def run_tui(client: httpx.Client, base_url: str, token: str) -> int:
     print_banner(console, base_url, state_cache["data"])
     _cfg = (state_cache["data"] or {}).get("config") if isinstance(state_cache["data"], dict) else None
     start_background_update_check(PROJECT_ROOT, current_version=CLI_VERSION, config=_cfg)
+    max_slots_cfg = int(((_cfg or {}).get("pool") or {}).get("max_slots") or 3)
+    task_manager = TuiTaskManager(
+        base_url=base_url,
+        token=token,
+        primary_session_key=session_key,
+        max_sessions=max_slots_cfg,
+    )
+    _sync_client_session_header(client, task_manager.active_session.session_key)
 
     pt_style = PTStyle.from_dict(
         {
             "prompt": "bold #60a5fa",
             "attach": "#94a3b8",
+            "task": "#38bdf8",
             "bottom-toolbar": "noreverse bg:#0b1120 #94a3b8",
             "bottom-toolbar.text": "noreverse bg:#0b1120 #94a3b8",
             "completion-menu.completion": "noreverse bg:#1e293b #e2e8f0",
@@ -2329,33 +2857,114 @@ def run_tui(client: httpx.Client, base_url: str, token: str) -> int:
         reserved_commands=reserved_cmds,
     )
 
-    def _send_turn(prompt_text: str) -> Tuple[int, str]:
-        prepared = feature_router.preprocess_prompt(prompt_text, console)
-        console.print()
-        rc = stream_rich(
-            console,
-            client,
-            base_url,
-            token,
-            prepared,
-            trace_mode=trace_mode,
-            last_trace_store=last_trace,
-            state_cache=state_cache,
-        )
+    def _record_trace_history(prompt_for_trace: str) -> None:
         if last_trace.get("steps"):
             turn_history.append(
                 {
                     "turn_no": len(turn_history) + 1,
-                    "prompt": last_trace.get("prompt") or prepared,
+                    "prompt": last_trace.get("prompt") or prompt_for_trace,
                     "steps": list(last_trace["steps"]),
                     "elapsed_s": int(last_trace.get("elapsed_s") or 1),
                 }
             )
+
+    def _send_turn(prompt_text: str) -> Tuple[int, str]:
+        active = task_manager.active_session
+        if active.is_running:
+            console.print(
+                f"[#eab308]会话 #{active.index} 仍在后台运行中。[/]"
+                f"输入 [bold #7dd3fc]/new {prompt_text[:20]}[/] 在新会话并行执行，"
+                f"或 [bold #7dd3fc]/task {active.index}[/] 切回查看。"
+            )
+            return 1, ""
+        prepared = feature_router.preprocess_prompt(prompt_text, console)
+        console.print()
+        job = task_manager.start_turn(active, prepared, attached=True)
+        outcome, ans_md = attach_job_live(
+            console,
+            task_manager,
+            active,
+            job,
+            trace_mode=trace_mode,
+            last_trace_store=last_trace,
+            state_cache=state_cache,
+        )
+        if outcome == "done":
+            _record_trace_history(prepared)
         console.print()
         state_cache["ts"] = 0.0
-        return rc, str(last_trace.get("answer") or "")
+        rc = 0 if outcome in {"done", "detached"} else (130 if outcome == "cancelled" else 1)
+        return rc, ans_md
+
+    def _present_session_on_switch(target: TuiTaskSession) -> None:
+        _sync_client_session_header(client, target.session_key)
+        state_cache["ts"] = 0.0
+        job = target.current_job
+        if target.is_running and job is not None:
+            console.print(
+                f"[#38bdf8]已切回运行中的会话 #{target.index}[/] "
+                f"[#94a3b8]（{target.title} · 已运行 {job.elapsed_s}s，按 Ctrl+B 再次切后台 · Ctrl+C 中断）[/]"
+            )
+            console.print()
+            outcome, _ = attach_job_live(
+                console,
+                task_manager,
+                target,
+                job,
+                trace_mode=trace_mode,
+                last_trace_store=last_trace,
+                state_cache=state_cache,
+            )
+            if outcome == "done":
+                _record_trace_history(job.prompt)
+            console.print()
+            state_cache["ts"] = 0.0
+            return
+        if target.has_unseen_result and job is not None:
+            with job.cond:
+                job.unseen_done = False
+            if job.status == "error":
+                console.print(
+                    f"[bold #ef4444]会话 #{target.index} 后台任务失败[/] [#94a3b8]（耗时 {job.elapsed_s}s）:[/] {job.error}"
+                )
+                return
+            console.print(
+                f"[#22c55e]── 会话 #{target.index} 后台任务已完成（耗时 {job.elapsed_s}s）──[/]"
+            )
+            thought_txt = job.thought_text
+            ans_md = job.answer_text
+            if thought_txt:
+                tmp_r = _StreamRenderer(expand_thoughts=False)
+                for kind, txt in job.events:
+                    if kind == "thought":
+                        tmp_r.record_thought(txt)
+                if tmp_r.thought_steps:
+                    last_trace["prompt"] = job.prompt
+                    last_trace["answer"] = ans_md
+                    last_trace["steps"] = list(tmp_r.thought_steps)
+                    last_trace["elapsed_s"] = max(1, job.elapsed_s)
+                    _record_trace_history(job.prompt)
+                    console.print(
+                        f"[#94a3b8]✦ Thought for {max(1, job.elapsed_s)}s · {len(tmp_r.thought_steps)} steps (Ctrl+T 查看)[/]"
+                    )
+            if ans_md.strip():
+                console.print(Markdown(ans_md))
+            else:
+                console.print("[#64748b](empty response)[/]")
+            console.print()
+            return
+        console.print(
+            f"[#38bdf8]已切换到会话 #{target.index}[/] [bold]{target.title}[/] "
+            f"[#94a3b8]（共 {target.turn_count} 轮，直接输入即可继续对话）[/]"
+        )
 
     last_toolbar_html: list[HTML] = [HTML("")]
+
+    def _current_task_badge() -> str:
+        bg = task_manager.background_badge()
+        if len(task_manager.sessions) > 1:
+            return f"会话 #{task_manager.active_index}" + (f" · {bg}" if bg else "")
+        return bg
 
     def _safe_bottom_toolbar() -> HTML:
         fg = is_tty_foreground(sys.stdin)
@@ -2369,7 +2978,7 @@ def run_tui(client: httpx.Client, base_url: str, token: str) -> int:
             os._exit(0)
         if not fg:
             return last_toolbar_html[0]
-        rendered = build_bottom_toolbar(state_cache, client, base_url)
+        rendered = build_bottom_toolbar(state_cache, client, base_url, task_badge=_current_task_badge())
         last_toolbar_html[0] = rendered
         return rendered
 
@@ -2387,13 +2996,23 @@ def run_tui(client: httpx.Client, base_url: str, token: str) -> int:
     queued_attachments: list[str] = []
 
     def _prompt_message() -> list[tuple[str, str]]:
-        if not queued_attachments:
-            return [("class:prompt", "❯ ")]
-        names = ", ".join(Path(p).name for p in queued_attachments)
-        return [
-            ("class:attach", f"待发送 {len(queued_attachments)} 个附件: {names}\n"),
-            ("class:prompt", "❯ "),
-        ]
+        parts: list[tuple[str, str]] = []
+        bg = task_manager.background_badge()
+        if len(task_manager.sessions) > 1 or bg:
+            active = task_manager.active_session
+            header = f"会话 #{active.index}"
+            if bg:
+                header += f" · 后台: {bg}"
+            if active.is_running:
+                header += " · /new 开新会话 · /task 切回"
+            elif bg:
+                header += " · /tasks 切换"
+            parts.append(("class:task", header + "\n"))
+        if queued_attachments:
+            names = ", ".join(Path(p).name for p in queued_attachments)
+            parts.append(("class:attach", f"待发送 {len(queued_attachments)} 个附件: {names}\n"))
+        parts.append(("class:prompt", "❯ "))
+        return parts
 
     def _remember_attachment(path: Path) -> None:
         text = str(path)
@@ -2403,7 +3022,7 @@ def run_tui(client: httpx.Client, base_url: str, token: str) -> int:
     while True:
         console.print(Rule(style="#334155"))
         try:
-            user_in = session.prompt(_prompt_message()).strip()
+            user_in = session.prompt(_prompt_message).strip()
         except KeyboardInterrupt:
             continue
         except EOFError:
@@ -2427,9 +3046,26 @@ def run_tui(client: httpx.Client, base_url: str, token: str) -> int:
                 )
                 continue
             if low in {"/exit", "/quit", "exit", "quit"}:
+                task_manager.cancel_all()
+                if session_key:
+                    console.print(f"[#64748b]已退出独立会话 ({session_key})，桥接与主浏览器保持运行。[/]")
+                    return 0
                 console.print("[#64748b]正在关闭桥接与后台浏览器进程...[/]")
                 shutdown_all_processes()
                 return 0
+            if _handle_multitask_command(
+                user_in,
+                console=console,
+                client=client,
+                base_url=base_url,
+                task_manager=task_manager,
+                send_turn=_send_turn,
+                present_session=_present_session_on_switch,
+                prepare_prompt=lambda p: feature_router.preprocess_prompt(p, console),
+                queued_attachments=queued_attachments,
+            ):
+                state_cache["ts"] = 0.0
+                continue
             if low in {"/ui", "/panel", "/companion"}:
                 launch_companion_ui(console)
                 continue
@@ -2652,7 +3288,7 @@ def main() -> int:
 
         if non_interactive_prompt is not None:
             return stream_plain(client, base_url, token, non_interactive_prompt, json_output=args.json_output)
-        return run_tui(client, base_url, token)
+        return run_tui(client, base_url, token, session_key=session_key)
 
 
 if __name__ == "__main__":
