@@ -80,10 +80,20 @@ class TurnJob:
 
     def finish(self, status: str, *, error: str = "") -> None:
         with self.cond:
+            if self.status != "running":
+                return
             self.status = status
             self.error = error
             self.finished_at = time.monotonic()
             if not self.attached and status in {"done", "error"}:
+                self.unseen_done = True
+            self.cond.notify_all()
+
+    def detach(self) -> None:
+        """Atomically mark detached; preserves an unread flag set by a concurrent finish()."""
+        with self.cond:
+            self.attached = False
+            if self.status in {"done", "error"}:
                 self.unseen_done = True
             self.cond.notify_all()
 
@@ -268,6 +278,11 @@ class TuiTaskManager:
         except Exception:
             pass
 
+    def _finish_job(self, session: TuiTaskSession, job: TurnJob, status: str, *, error: str = "") -> None:
+        """Finish a job and notify the callback exactly once."""
+        job.finish(status, error=error)
+        self._notify_job_finished(session, job)
+
     def _run_sse_job(self, session: TuiTaskSession, job: TurnJob) -> None:
         url = f"{self.base_url}/v1beta/models/gemini-web:streamGenerateContent?alt=sse"
         headers: Dict[str, str] = {"x-goog-api-key": self.token, "Content-Type": "application/json"}
@@ -301,13 +316,13 @@ class TuiTaskManager:
                             headers_received = True
                             if resp.status_code != 200:
                                 err_body = resp.read().decode("utf-8", errors="replace")
-                                job.finish("error", error=f"HTTP {resp.status_code}: {err_body}")
+                                self._finish_job(session, job, "error", error=f"HTTP {resp.status_code}: {err_body}")
                                 return
                             buf = ""
                             decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
                             for chunk_bytes in resp.iter_bytes(chunk_size=128):
                                 if job.cancel_event.is_set():
-                                    job.finish("cancelled")
+                                    self._finish_job(session, job, "cancelled")
                                     return
                                 if not chunk_bytes:
                                     continue
@@ -321,26 +336,25 @@ class TuiTaskManager:
                         break
                     except _TRANSIENT_ERRORS as exc:
                         if job.cancel_event.is_set():
-                            job.finish("cancelled")
+                            self._finish_job(session, job, "cancelled")
                             return
                         if not headers_received and not job.events and attempt < len(retry_delays):
                             time.sleep(retry_delays[attempt])
                             continue
-                        job.finish("error", error=f"Bridge connection error: {exc}")
+                        self._finish_job(session, job, "error", error=f"Bridge connection error: {exc}")
                         return
             if job.cancel_event.is_set():
-                job.finish("cancelled")
+                self._finish_job(session, job, "cancelled")
                 return
-            session.turn_count += 1
-            session.history.append(job)
-            job.finish("done")
-            self._notify_job_finished(session, job)
+            with self._lock:
+                session.turn_count += 1
+                session.history.append(job)
+            self._finish_job(session, job, "done")
         except Exception as exc:
             if job.cancel_event.is_set():
-                job.finish("cancelled")
+                self._finish_job(session, job, "cancelled")
             else:
-                job.finish("error", error=str(exc))
-                self._notify_job_finished(session, job)
+                self._finish_job(session, job, "error", error=str(exc))
 
     def _notify_job_finished(self, session: TuiTaskSession, job: TurnJob) -> None:
         if callable(self._on_job_finished):

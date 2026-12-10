@@ -37,6 +37,54 @@ class BridgeError(RuntimeError):
         self.exit_code = exit_code
 
 
+def _same_origin(url: str, base_url: str) -> bool:
+    """True when ``url`` targets the bridge origin (scheme/host/port)."""
+    from urllib.parse import urlsplit
+
+    a = urlsplit(url)
+    b = urlsplit(base_url)
+    if not a.scheme:
+        return True  # relative bridge paths are always same-origin
+    return (
+        a.scheme.lower() == b.scheme.lower()
+        and (a.hostname or "").lower() == (b.hostname or "").lower()
+        and (a.port or (443 if a.scheme.lower() == "https" else 80))
+        == (b.port or (443 if b.scheme.lower() == "https" else 80))
+    )
+
+
+def safe_local_target(dest: Path, name: str) -> Path:
+    """Resolve a download filename inside ``dest``; reject empty/dot/traversal names."""
+    clean = str(name or "").replace("\\", "/")
+    base = clean.rsplit("/", 1)[-1]
+    if not base or base in {".", ".."} or any(part in {"", ".", ".."} for part in clean.split("/")):
+        raise BridgeError(f"Unsafe download filename: {name!r}", exit_code=EXIT_AUTH_OR_CONFIG)
+    root = Path(dest).expanduser().resolve()
+    target = (root / base).resolve()
+    if not target.is_relative_to(root):
+        raise BridgeError(f"Unsafe download filename: {name!r}", exit_code=EXIT_AUTH_OR_CONFIG)
+    return target
+
+
+def _json_response(resp: httpx.Response) -> Dict[str, Any]:
+    """Decode a bridge JSON body with a structured error on non-JSON responses."""
+    try:
+        data = resp.json()
+    except Exception as exc:
+        raise BridgeError(
+            f"Bridge returned non-JSON response: {resp.text[:240]}",
+            status_code=resp.status_code,
+            exit_code=EXIT_REMOTE_ERROR,
+        ) from exc
+    if not isinstance(data, dict):
+        raise BridgeError(
+            f"Bridge returned unexpected JSON response: {resp.text[:240]}",
+            status_code=resp.status_code,
+            exit_code=EXIT_REMOTE_ERROR,
+        )
+    return data
+
+
 def load_connection_settings(
     base_url: Optional[str] = None,
     token: Optional[str] = None,
@@ -95,9 +143,10 @@ class GeminiBridgeClient:
                 headers=self._default_headers(),
             )
 
-    def _default_headers(self) -> Dict[str, str]:
+    def _default_headers(self, url: Optional[str] = None) -> Dict[str, str]:
         headers: Dict[str, str] = {}
-        if self.token:
+        # Never leak the bridge token to a foreign host (e.g. a stream_url).
+        if self.token and (url is None or _same_origin(url, self.base_url)):
             headers["x-goog-api-key"] = self.token
         if self.session_id:
             headers["X-Bridge-Session"] = self.session_id
@@ -130,11 +179,12 @@ class GeminiBridgeClient:
         headers: Optional[Dict[str, str]] = None,
         **kwargs: Any,
     ) -> httpx.Response:
-        merged_headers = self._default_headers()
+        url = self._url(path)
+        merged_headers = self._default_headers(url)
         if headers:
             merged_headers.update(headers)
         try:
-            resp = self._client.request(method, self._url(path), headers=merged_headers, **kwargs)
+            resp = self._client.request(method, url, headers=merged_headers, **kwargs)
         except httpx.HTTPError as e:
             raise BridgeError(f"Bridge unreachable: {e}", exit_code=EXIT_UNREACHABLE) from e
 
@@ -223,11 +273,11 @@ class GeminiBridgeClient:
         as_file: bool = False,
     ) -> Dict[str, Any]:
         """Trigger generated-file capture and optionally stream files to a local path."""
-        data = self._request(
+        data = _json_response(self._request(
             "POST",
             "/api/files/download",
             json={"target": target},
-        ).json()
+        ))
 
         files = list(data.get("files") or [])
         saved_paths: List[str] = []
@@ -243,7 +293,11 @@ class GeminiBridgeClient:
                 stream_url = str(item.get("stream_url") or item.get("http_url") or "")
                 if not stream_url:
                     continue
-                target_file = dest_path if (as_file and len(files) == 1) else (dest_path / Path(fname).name)
+                target_file = (
+                    dest_path.resolve()
+                    if (as_file and len(files) == 1)
+                    else safe_local_target(dest_path, fname)
+                )
                 r = self._request("GET", stream_url)
                 target_file.write_bytes(r.content)
                 saved_paths.append(str(target_file.resolve()))
@@ -260,13 +314,14 @@ class GeminiBridgeClient:
         """Stream SSE chunks from /v1beta/models/{model}:streamGenerateContent?alt=sse."""
         path = f"/v1beta/models/{model}:streamGenerateContent?alt=sse"
         payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
-        headers = self._default_headers()
+        url = self._url(path)
+        headers = self._default_headers(url)
         headers["Content-Type"] = "application/json"
 
         try:
             with self._client.stream(
                 "POST",
-                self._url(path),
+                url,
                 headers=headers,
                 json=payload,
             ) as resp:
@@ -346,12 +401,16 @@ class GeminiBridgeClient:
 
         path = f"/v1beta/models/{model}:generateContent"
         payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
-        data = self._request("POST", path, json=payload).json()
+        data = _json_response(self._request("POST", path, json=payload))
         cands = data.get("candidates") or []
         if not cands:
             return ""
         parts = (cands[0].get("content") or {}).get("parts") or []
-        return "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
+        return "".join(
+            str(p.get("text") or "")
+            for p in parts
+            if isinstance(p, dict) and not p.get("thought")
+        )
 
     def new_chat(self) -> str:
         return self.ask("/new", stream=False)
@@ -371,7 +430,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--base-url", default=None, help="Bridge base URL (default: from config.json / GWB_BASE_URL)")
     p.add_argument("--token", default=None, help="Bridge API token (default: from secrets.json / GWB_TOKEN)")
     p.add_argument("--session", default=None, help="Sticky session key for isolated concurrent slot (or GWB_SESSION)")
-    p.add_argument("--timeout", type=float, default=180.0, help="HTTP request timeout in seconds")
+    p.add_argument("--timeout", type=_positive_timeout, default=180.0, help="HTTP request timeout in seconds")
 
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("health", help="Check bridge health JSON")
@@ -400,6 +459,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--source", default="upload")
 
     return p
+
+
+def _positive_timeout(value: str) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("--timeout must be a positive number of seconds") from None
+    if parsed <= 0 or parsed != parsed:
+        raise argparse.ArgumentTypeError("--timeout must be a positive number of seconds")
+    return parsed
 
 
 def main(argv: Optional[List[str]] = None) -> int:
