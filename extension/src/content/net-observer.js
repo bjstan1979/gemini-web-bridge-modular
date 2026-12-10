@@ -316,6 +316,9 @@
         feedXhrText(true);
         finish('net_error');
       }
+      function onTimeout() {
+        finish('net_error');
+      }
       function finish(evName) {
         if (settled) return;
         settled = true;
@@ -324,6 +327,7 @@
           xhr.removeEventListener('loadend', onLoadEnd);
           xhr.removeEventListener('error', onErr);
           xhr.removeEventListener('abort', onErr);
+          xhr.removeEventListener('timeout', onTimeout);
         } catch (e) { /* ignore */ }
         if (isGenStream) {
           activeStreams = Math.max(0, activeStreams - 1);
@@ -339,6 +343,7 @@
         xhr.addEventListener('loadend', onLoadEnd);
         xhr.addEventListener('error', onErr);
         xhr.addEventListener('abort', onErr);
+        xhr.addEventListener('timeout', onTimeout);
       } catch (e) { /* ignore */ }
 
       try {

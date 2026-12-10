@@ -25,7 +25,7 @@
    * Extract optional Google multi-account URL prefix (e.g. "/u/1") from a Gemini URL.
    */
   function extractAccountPrefix(urlStr) {
-    const m = String(urlStr || '').match(/^https?:\/\/(?:[^/]+\.)?gemini\.google\.com(\/u\/\d+)(?:\/|$)/i);
+    const m = String(urlStr || '').match(/^https?:\/\/(?:[^/]+\.)?gemini\.google\.com(\/u\/\d+)(?:\/|[?#]|$)/i);
     return m ? m[1] : '';
   }
 
@@ -60,16 +60,13 @@
 
     function push(chunkText, isFinal) {
       if (chunkText) buffer += String(chunkText);
-      if (buffer.length > MAX_STREAM_BUFFER_CHARS) {
-        // Guard against malformed/unbounded streams without newlines.
-        const lastNl = buffer.lastIndexOf('\n');
-        buffer = lastNl !== -1 ? buffer.slice(lastNl + 1) : buffer.slice(-MAX_STREAM_BUFFER_CHARS);
-      }
       if (!strippedPrefix && buffer.length >= 4) {
         buffer = stripXssiPrefix(buffer);
         strippedPrefix = true;
       }
       const frames = [];
+      // Parse complete lines before enforcing the buffer ceiling: one large
+      // network chunk may contain many small, valid WRB frames.
       let nlIdx;
       while ((nlIdx = buffer.indexOf('\n')) !== -1) {
         const line = buffer.slice(0, nlIdx).trim();
@@ -79,6 +76,11 @@
           const parsed = JSON.parse(line);
           if (Array.isArray(parsed)) frames.push(parsed);
         } catch (e) { /* skip non-JSON line */ }
+      }
+      if (buffer.length > MAX_STREAM_BUFFER_CHARS) {
+        // Guard against malformed/unbounded streams without newlines.
+        const lastNl = buffer.lastIndexOf('\n');
+        buffer = lastNl !== -1 ? buffer.slice(lastNl + 1) : buffer.slice(-MAX_STREAM_BUFFER_CHARS);
       }
       if (isFinal) {
         const tail = buffer.trim();

@@ -12,6 +12,7 @@
 
   const STORAGE_KEY = 'gemini_bridge_settings';
   const CONVERSATIONS_CACHE_KEY = 'gwb_last_conversations';
+  const SLOT_TABS_CACHE_KEY = 'gwb_slot_tabs';
   const KEEPALIVE_ALARM = 'gwb-ws-keepalive';
   const HEARTBEAT_MS = 20000;
   const HEARTBEAT_TIMEOUT_MS = 45000;
@@ -63,6 +64,33 @@
   // Independent background window pool for concurrent named sessions (1 window = 1 active tab).
   const slotTabs = new Map(); // slotId -> { windowId, tabId }
   const slotTabIds = new Set();
+  const slotEnsureLocks = new Map(); // slotId -> in-flight ensureSlotWindow promise
+
+  function persistSlotTabs() {
+    try {
+      if (chrome && chrome.storage && chrome.storage.session && typeof chrome.storage.session.set === 'function') {
+        const entries = [];
+        slotTabs.forEach(function (value, key) { entries.push([key, value]); });
+        chrome.storage.session.set({ [SLOT_TABS_CACHE_KEY]: entries });
+      }
+    } catch (e) { /* session storage is best effort */ }
+  }
+
+  function restoreSlotTabs() {
+    try {
+      if (!chrome || !chrome.storage || !chrome.storage.session || typeof chrome.storage.session.get !== 'function') return;
+      chrome.storage.session.get([SLOT_TABS_CACHE_KEY], function (res) {
+        const entries = res && res[SLOT_TABS_CACHE_KEY];
+        if (!Array.isArray(entries)) return;
+        entries.forEach(function (entry) {
+          if (!Array.isArray(entry) || !entry[0] || !entry[1] || !entry[1].tabId) return;
+          slotTabs.set(String(entry[0]), entry[1]);
+          slotTabIds.add(Number(entry[1].tabId));
+        });
+      });
+    } catch (e) { /* session storage is best effort */ }
+  }
+  restoreSlotTabs();
 
   function unregisterSlotTab(tabId) {
     if (!tabId) return;
@@ -72,11 +100,13 @@
         slotTabs.delete(entry[0]);
       }
     }
+    persistSlotTabs();
   }
 
   async function getTabByIdSafe(tabId) {
     if (!tabId) return null;
     try {
+      // Native tabs.get rejects stale IDs, which must be treated as missing.
       return await new Promise(function (resolve) {
         chrome.tabs.get(tabId, function (t) {
           if (chrome.runtime && chrome.runtime.lastError) return resolve(null);
@@ -115,7 +145,20 @@
         url: (primary && primary.url) || ''
       };
     }
+    // Serialize concurrent commands for the same slot so two callers cannot
+    // both create a dedicated window before the first registration lands.
+    const pending = slotEnsureLocks.get(slotId);
+    if (pending) return await pending;
+    const work = ensureSlotWindowUnlocked(msg, slotId);
+    slotEnsureLocks.set(slotId, work);
+    try {
+      return await work;
+    } finally {
+      if (slotEnsureLocks.get(slotId) === work) slotEnsureLocks.delete(slotId);
+    }
+  }
 
+  async function ensureSlotWindowUnlocked(msg, slotId) {
     const primaryTab = await findGeminiTab(false);
     const accountPrefix = resolveTabAccountPrefix(primaryTab);
     const freshAppUrl = 'https://gemini.google.com' + accountPrefix + '/app';
@@ -180,6 +223,7 @@
 
     slotTabs.set(slotId, { windowId: win.id, tabId: createdTab.id });
     slotTabIds.add(createdTab.id);
+    persistSlotTabs();
     await waitForTabComplete(createdTab.id, 20000);
     const readyTab = (await waitForEditorReadyInTab(createdTab.id, 15000)) || createdTab;
     return {
@@ -199,6 +243,7 @@
     const targetTabId = (entry && entry.tabId) || (msg && msg.tabId) || null;
     if (slotId) slotTabs.delete(slotId);
     if (targetTabId) slotTabIds.delete(targetTabId);
+    persistSlotTabs();
     try {
       if (targetWinId && chrome.windows && typeof chrome.windows.remove === 'function') {
         await chrome.windows.remove(targetWinId);
@@ -475,7 +520,27 @@
   }
 
   const MAX_GENERATED_FILE_BYTES = 50 * 1024 * 1024;
+  const MEDIA_FETCH_TIMEOUT_MS = 60000;
+  const MEDIA_UPLOAD_TIMEOUT_MS = 30000;
   const tabCaptureQueues = new Map();
+
+  function buildLocalFileUrl(filename) {
+    const normalized = String(filename || '').replace(/\\/g, '/');
+    const drive = normalized.match(/^([A-Za-z]:)(\/.*)?$/);
+    if (drive) return 'file:///' + drive[1] + String(drive[2] || '').split('/').map(encodeURIComponent).join('/');
+    return 'file://' + normalized.split('/').map(encodeURIComponent).join('/');
+  }
+
+  function fetchWithTimeout(url, options, timeoutMs, kindLabel) {
+    if (typeof AbortController === 'undefined') return fetch(url, options);
+    const controller = new AbortController();
+    const timer = setTimeout(function () { controller.abort(); }, timeoutMs);
+    const init = Object.assign({}, options || {}, { signal: controller.signal });
+    return fetch(url, init).catch(function (err) {
+      if (controller.signal.aborted) throw new Error(kindLabel + ' request timed out');
+      throw err;
+    }).finally(function () { clearTimeout(timer); });
+  }
 
   function isAllowedGeneratedFileUrl(rawUrl) {
     try {
@@ -511,7 +576,7 @@
     if (!isAllowedGeneratedFileUrl(url)) {
       throw new Error('Blocked untrusted ' + kindLabel + ' URL origin');
     }
-    const resp = await fetch(url, { credentials: 'include' });
+    const resp = await fetchWithTimeout(url, { credentials: 'include' }, MEDIA_FETCH_TIMEOUT_MS, kindLabel);
     if (!resp.ok) {
       throw new Error('HTTP ' + resp.status);
     }
@@ -576,11 +641,11 @@
       if (cfg.token) {
         headers['x-goog-api-key'] = cfg.token;
       }
-      const resp = await fetch(base + '/api/media/stream?' + qs.toString(), {
+      const resp = await fetchWithTimeout(base + '/api/media/stream?' + qs.toString(), {
         method: 'POST',
         headers: headers,
         body: buf
-      });
+      }, MEDIA_UPLOAD_TIMEOUT_MS, 'Media upload');
       if (!resp.ok) return null;
       const data = await resp.json();
       if (data && data.ok && data.record) {
@@ -751,8 +816,8 @@
     if (Number(file.fileSize || file.bytesReceived || 0) > MAX_GENERATED_FILE_BYTES) {
       throw new Error('File exceeds 50MB limit');
     }
-    const url = 'file://' + String(file.filename).replace(/\\/g, '/').replace(/^\//, '/');
-    const resp = await fetch(url);
+    const url = buildLocalFileUrl(file.filename);
+    const resp = await fetchWithTimeout(url, undefined, MEDIA_FETCH_TIMEOUT_MS, 'Local file read');
     if (!resp.ok) throw new Error('cannot read downloaded file: HTTP ' + resp.status);
     const buf = await resp.arrayBuffer();
     if (buf.byteLength > MAX_GENERATED_FILE_BYTES) throw new Error('File exceeds 50MB limit');
@@ -1080,6 +1145,7 @@
   async function scrapeOfficialUsage() {
     // First try the active tab if it already shows the usage page / numbers.
     const activeTab = await findGeminiTab(false);
+    const usageAccountPrefix = resolveTabAccountPrefix(activeTab);
     if (activeTab && activeTab.id) {
       try {
         const quick = await sendTabMessage(activeTab.id, { type: 'BRIDGE_SCRAPE_USAGE_INLINE' });
@@ -1094,7 +1160,7 @@
     let tempTab = null;
     try {
       tempTab = await chrome.tabs.create({
-        url: 'https://gemini.google.com/usage',
+        url: 'https://gemini.google.com' + usageAccountPrefix + '/usage',
         active: false
       });
       if (tempTab && tempTab.id != null) {
@@ -1914,7 +1980,7 @@
         // If we were inside an existing chat (/app/<id>) and New Chat button wasn't visible,
         // navigate the tab directly to https://gemini.google.com/app and retry cleanly!
         if (resp && !resp.ok && resp.needsNavigateToApp) {
-          await chrome.tabs.update(tab.id, { url: 'https://gemini.google.com/app' });
+          await chrome.tabs.update(tab.id, { url: 'https://gemini.google.com' + resolveTabAccountPrefix(tab) + '/app' });
           await waitForTabComplete(tab.id, 15000);
           await new Promise(function (r) { setTimeout(r, 1400); });
           const freshTab = await chrome.tabs.get(tab.id);
@@ -2174,7 +2240,10 @@
           });
         }
       } else if (type === 'STOP_TURN' || type === 'CANCEL_TURN') {
-        const resp = await ensureContentScriptAndSend(tab, { type: 'BRIDGE_STOP_TURN' });
+        const resp = await ensureContentScriptAndSend(tab, {
+          type: 'BRIDGE_STOP_TURN',
+          turnId: msg.turnId || null
+        });
         if (type === 'STOP_TURN' || msg.requestId) {
           wsSend({
             type: 'STOP_TURN_RESULT',
@@ -2368,6 +2437,7 @@
       }, CONNECT_TIMEOUT_MS);
 
       sock.onopen = function () {
+        if (ws !== sock) return;
         clearConnectWatchdog();
         connecting = false;
         wsConnected = true;
@@ -2381,6 +2451,7 @@
       };
 
       sock.onmessage = function (evt) {
+        if (ws !== sock) return;
         lastPongAt = Date.now();
         let msg = null;
         try {
@@ -2392,11 +2463,13 @@
       };
 
       sock.onerror = function () {
+        if (ws !== sock) return;
         clearConnectWatchdog();
         connecting = false;
       };
 
       sock.onclose = function () {
+        if (ws !== sock) return;
         clearConnectWatchdog();
         connecting = false;
         wsConnected = false;
@@ -2421,11 +2494,7 @@
 
   chrome.alarms.onAlarm.addListener(function (alarm) {
     if (alarm && alarm.name === KEEPALIVE_ALARM) {
-      if (!ws || ws.readyState !== WebSocket.OPEN) {
-        connect();
-      } else {
-        wsSend({ type: 'PING', ts: Date.now() });
-      }
+      if (!checkHeartbeatHealth()) connect();
     }
   });
 
@@ -2492,12 +2561,13 @@
       captureGeneratedFilesInTab(tabId, msg.targets)
         .then(function (res) {
           if (res.files && res.files.length) {
-            wsSend({
+            const ev = {
               type: 'OUTPUT_FILES',
               turnId: msg.turnId || null,
               files: res.files,
               errors: res.errors || []
-            });
+            };
+            if (!wsSend(ev)) enqueueTurnEvent(ev);
           }
           sendResponse({ ok: true, count: (res.files && res.files.length) || 0, errors: res.errors || [] });
         })
@@ -2516,7 +2586,7 @@
   });
 
   chrome.tabs.onUpdated.addListener(function (tabId, changeInfo, tab) {
-    if (tempInspectTabIds.has(tabId)) return;
+    if (tempInspectTabIds.has(tabId) || slotTabIds.has(tabId)) return;
     const isTargetTab = !lastTabInfo.tabId || tabId === lastTabInfo.tabId;
     if (isTargetTab && (changeInfo.status === 'complete' || changeInfo.url) && tab && isGeminiAppUrl(tab.url)) {
       lastTabInfo.tabId = tabId;
@@ -2534,12 +2604,16 @@
   async function dedupeBlankGeminiTabs() {
     try {
       const tabs = await chrome.tabs.query({
-        url: ['https://gemini.google.com/app', 'https://gemini.google.com/app/']
+        url: ['https://gemini.google.com/*']
       });
-      if (tabs && tabs.length > 1) {
-        // Keep the first (or active) /app tab, close extra duplicate blank /app tabs
-        const keep = tabs.find(function (t) { return t.active; }) || tabs[0];
-        for (const t of tabs) {
+      const blankAppTabs = (tabs || []).filter(function (t) {
+        return !slotTabIds.has(t.id) && /^https:\/\/gemini\.google\.com(?:\/u\/\d+)?\/app\/?(?:[?#]|$)/i.test(t.url || '');
+      });
+      if (blankAppTabs.length > 1) {
+        // Keep the first (or active) /app tab, close extra duplicate blank /app tabs.
+        // Dedicated slot windows are deliberately excluded.
+        const keep = blankAppTabs.find(function (t) { return t.active; }) || blankAppTabs[0];
+        for (const t of blankAppTabs) {
           if (t.id !== keep.id) {
             try { await chrome.tabs.remove(t.id); } catch (e) {}
           }

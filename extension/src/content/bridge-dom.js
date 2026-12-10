@@ -687,12 +687,14 @@
 
   async function switchChatMode(target) {
     const want = String(target || '').toLowerCase();
+    const appPath = location.pathname.replace(/^\/u\/\d+/, '');
+    const onNewChatPage = /^\/app\/?$/.test(appPath);
     let btns = findChatModeButtons();
     let el = want === 'task' ? btns.task : btns.chat;
 
     // Gemini only renders the Chat/Task pill toggle on the New Chat landing page (/app).
     // If we are inside an existing chat, click New Chat first.
-    if (!el && location.pathname !== '/app') {
+    if (!el && !onNewChatPage) {
       await openNewChat(true);
     }
 
@@ -711,7 +713,7 @@
     if (!el) {
       return {
         ok: false,
-        needsNavigateToApp: location.pathname !== '/app',
+        needsNavigateToApp: !onNewChatPage,
         chatMode: getActiveChatMode(),
         error: 'Chat/Task toggle button not found on page.'
       };
@@ -2182,7 +2184,8 @@
 
   async function openNewChat(noHardReload) {
     const currentEditor = findEditor();
-    if (/^\/app\/?$/.test(location.pathname) && currentEditor &&
+    const appPath = location.pathname.replace(/^\/u\/\d+/, '');
+    if (/^\/app\/?$/.test(appPath) && currentEditor &&
         countExistingUserTurns() === 0 && !normText(currentEditor.innerText || '')) {
       return noHardReload ? true : { ok: true, url: location.href };
     }
@@ -2605,7 +2608,9 @@
           // Count confirmation / tool cards observed during this turn
           const confCards = document.querySelectorAll('remy-confirmation-card-v2, tool-call-card');
           for (const c of confCards) {
-            if (!seenToolCards.has(c) && (!targetResp || targetResp.contains(c) || isVisible(c))) {
+            // Only count cards belonging to this turn. Historically visible cards
+            // from earlier prompts must not extend the current settle window.
+            if (!seenToolCards.has(c) && targetResp && targetResp.contains(c) && isVisible(c)) {
               seenToolCards.add(c);
               toolCardCount++;
             }
@@ -2802,7 +2807,7 @@
 
       // 6) Capture generated output images & files before TURN_DONE
       const outputImages = await captureResponseImages(targetResp, minCapturePx);
-      if (outputImages.length) {
+      if (!turnState.cancelled && outputImages.length) {
         sendBridgeEvent({
           type: 'OUTPUT_IMAGES',
           turnId: turnId,
@@ -2907,6 +2912,10 @@
     }
 
     if (msg.type === 'BRIDGE_STOP_TURN') {
+      if (msg.turnId && activeTurn && msg.turnId !== activeTurn.turnId) {
+        sendResponse({ ok: true, clickedStop: false, ignoredStaleTurn: true });
+        return false;
+      }
       let clicked = false;
       const candidates = document.querySelectorAll(
         'button[aria-label*="Stop" i], button[aria-label*="Cancel" i], button[aria-label*="停止"], button[aria-label*="取消"], button.stop, button.send-button'
