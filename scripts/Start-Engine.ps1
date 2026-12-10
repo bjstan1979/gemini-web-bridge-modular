@@ -5,7 +5,8 @@
     [switch]$SkipBrowser,
     [switch]$Minimized,
     [switch]$OffScreen,
-    [switch]$Quiet
+    [switch]$Quiet,
+    [switch]$SwitchAccounts
 )
 
 function Write-Info {
@@ -163,14 +164,61 @@ if (-not (Test-Path $profileDir)) {
 }
 $extDir = Join-Path $Root "extension"
 
-# Avoid opening duplicate Gemini tabs if this profile's browser is already running
-$profileDirRe = [regex]::Escape($profileDir) + '(?=["\s]|$)'
-$alreadyRunning = Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" -ErrorAction SilentlyContinue | Where-Object {
-    $_.CommandLine -and ($_.CommandLine -imatch $profileDirRe) -and $_.CommandLine -notlike "*--type=*"
+# --- Single-account enforcement -------------------------------------------------------------
+# Only ONE Gemini account may be authenticated at a time. Both probes below are needed: the
+# profiles-root scan catches a window opened for a *different* profile, while the exact-dir scan
+# catches the requested profile itself. Checking only the exact dir (the old behaviour) allowed a
+# second account to be launched alongside the first; both windows then shared one
+# bridge-bootstrap.js, so the older window's extension reconnected claiming the newer profileId
+# while still driving the older account's cookie jar.
+function Get-DedicatedBrowsers {
+    param([string]$RootPrefix, [string]$ExactDir, [string]$ExcludeDir = "")
+    $exactRe = if ($ExactDir) { [regex]::Escape($ExactDir) + '(?=["\s]|$)' } else { $null }
+    $prefix = if ($RootPrefix) { $RootPrefix.TrimEnd('\') + '\' } else { $null }
+    # The Companion mini-window lives under the profiles root but is not an account (throwaway
+    # profile, no --load-extension, --app= local UI only). Counting it would make launching the
+    # engine right after opening Companion fail as "another account is logged in".
+    $excludeRe = if ($ExcludeDir) { [regex]::Escape($ExcludeDir.TrimEnd('\')) + '(?=["\s]|$)' } else { $null }
+    Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" -ErrorAction SilentlyContinue | Where-Object {
+        if (-not $_.CommandLine) { return $false }
+        if ($_.CommandLine -like "*--type=*") { return $false }
+        if ($excludeRe -and ($_.CommandLine -imatch $excludeRe)) { return $false }
+        $hitExact = $exactRe -and ($_.CommandLine -imatch $exactRe)
+        $hitPrefix = $prefix -and ($_.CommandLine.IndexOf($prefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+        return ($hitExact -or $hitPrefix)
+    }
 }
-if ($alreadyRunning) {
-    Write-Info "[Engine] Browser profile '$Profile' is already running (skipping duplicate launch)." "Green"
-    exit 0
+
+$companionDir = Join-Path $profilesRoot "_companion"
+$runningAll = @(Get-DedicatedBrowsers -RootPrefix $profilesRoot -ExactDir $profileDir -ExcludeDir $companionDir)
+if ($runningAll.Count -gt 0) {
+    $ownOnly = @(Get-DedicatedBrowsers -RootPrefix "" -ExactDir $profileDir)
+    if ($ownOnly.Count -gt 0) {
+        Write-Info "[Engine] Browser profile '$Profile' is already running (skipping duplicate launch)." "Green"
+        exit 0
+    }
+    if (-not $SwitchAccounts) {
+        $pids = ($runningAll | ForEach-Object { $_.ProcessId }) -join ', '
+        Write-Error "[Engine] Error: another account's browser is already running (PID(s): $pids). Only one Gemini account may be logged in at a time. Close it first, or run Switch-Profile.ps1 to switch accounts safely."
+        exit 1
+    }
+    Write-Info "[Engine] Closing the current account's browser before switching to '$Profile'..." "Cyan"
+    $runningAll | ForEach-Object {
+        $proc = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
+        if ($proc) { $proc.CloseMainWindow() | Out-Null }
+    }
+    # Wait for them to really disappear; otherwise both accounts are briefly authenticated at once.
+    $deadline = (Get-Date).AddSeconds(10)
+    while ((Get-Date) -lt $deadline) {
+        if (@(Get-DedicatedBrowsers -RootPrefix $profilesRoot -ExactDir $profileDir -ExcludeDir $companionDir).Count -eq 0) { break }
+        Start-Sleep -Milliseconds 200
+    }
+    $left = @(Get-DedicatedBrowsers -RootPrefix $profilesRoot -ExactDir $profileDir -ExcludeDir $companionDir)
+    if ($left.Count -gt 0) {
+        $pids = ($left | ForEach-Object { $_.ProcessId }) -join ', '
+        Write-Error "[Engine] Error: the previous account's browser did not close (PID(s): $pids). Refusing to open a second account."
+        exit 1
+    }
 }
 
 Write-Info "[Engine] Launching browser with profile '$Profile' ($profileDir)..." "Cyan"

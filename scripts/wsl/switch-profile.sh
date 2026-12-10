@@ -100,4 +100,6 @@ PY
   echo "[Profile] Active profile set to '$PROFILE'"
 fi
 
-bash "$SCRIPT_DIR/start-engine.sh" --profile "$PROFILE" --browser "$BROWSER"
+# --switch-accounts: close the previously logged-in account first, so two accounts are
+# never authenticated at the same time.
+bash "$SCRIPT_DIR/start-engine.sh" --profile "$PROFILE" --browser "$BROWSER" --switch-accounts

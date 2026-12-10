@@ -53,6 +53,8 @@
   let connecting = false;
   let backoffMs = MIN_BACKOFF_MS;
   let reconnectTimer = 0;
+  // Set when the bridge told us this window is not the active account (see sock.onclose below).
+  let singleAccountBlocked = '';
   let heartbeatTimer = 0;
   let connectWatchdog = 0;
   let lastPongAt = 0;
@@ -320,6 +322,10 @@
     const httpUrl = boot.httpUrl || stored.httpUrl || 'http://127.0.0.1:18765';
     const token = boot.token || stored.token || '';
     const profileId = boot.profileId || stored.profileId || 'default';
+    // A rewritten bootstrap means this window was relaunched for an account; clear any block.
+    if (singleAccountBlocked && boot.profileId && stored.profileId !== boot.profileId) {
+      singleAccountBlocked = '';
+    }
 
     if (boot.token && (stored.token !== boot.token || stored.profileId !== profileId || stored.wsUrl !== wsUrl)) {
       try {
@@ -2427,7 +2433,18 @@
     }, HEARTBEAT_MS);
   }
 
+  function setSingleAccountBlocked(reason) {
+    singleAccountBlocked = reason || 'blocked';
+    stopHeartbeat();
+    const sock = ws;
+    ws = null;
+    try {
+      if (sock) sock.close();
+    } catch (e) { /* ignore */ }
+  }
+
   function scheduleReconnect() {
+    if (singleAccountBlocked) return;
     if (reconnectTimer) return;
     const delay = backoffMs;
     backoffMs = Math.min(MAX_BACKOFF_MS, Math.round(backoffMs * 1.8));
@@ -2438,6 +2455,7 @@
   }
 
   async function connect() {
+    if (singleAccountBlocked) return;
     if (connecting) return;
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
 
@@ -2507,13 +2525,28 @@
         connecting = false;
       };
 
-      sock.onclose = function () {
+      sock.onclose = function (ev) {
         if (ws !== sock) return;
         clearConnectWatchdog();
         connecting = false;
         wsConnected = false;
         stopHeartbeat();
         if (ws === sock) ws = null;
+        // 4003 = unknown profileId, 4004 = evicted because another account connected.
+        // Both mean "this browser is not the active account any more". Reconnecting would fight
+        // the other window for the connection forever, so stay disconnected until the next launch
+        // rewrites bridge-bootstrap.js (which triggers a reload) or the user reloads the extension.
+        const code = ev && ev.code;
+        if (code === 4004) {
+          warn('Another account connected; this window is no longer the active account. Staying disconnected.');
+          setSingleAccountBlocked('evicted');
+          return;
+        }
+        if (code === 4003) {
+          warn('Bridge rejected this profileId; stopping reconnect until the extension is reloaded.');
+          setSingleAccountBlocked('unknown-profile');
+          return;
+        }
         scheduleReconnect();
       };
     } catch (e) {

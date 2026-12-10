@@ -1392,6 +1392,56 @@ if ($closed.Count -gt 0) {{
     return pids
 
 
+def stop_wsl_windows_browsers_by_dir(profile_dir: str) -> List[int]:
+    """Gracefully close ONLY the browser instance whose --user-data-dir is exactly profile_dir.
+
+    Used so an account switch closes the previous account without touching the Companion
+    mini-window, which lives under the same profiles root.
+    """
+    cleaned = (profile_dir or "").strip().rstrip("\\/")
+    if not cleaned:
+        return []
+    if _GLOBAL_WIN_WORKER.is_running():
+        resp = _GLOBAL_WIN_WORKER.request({"op": "stop_browsers", "profile_dir": cleaned})
+        if resp and resp.get("ok"):
+            return [int(p) for p in (resp.get("pids") or [])]
+
+    escaped = cleaned.replace("'", "''")
+    ps_code = f"""
+$ErrorActionPreference = 'SilentlyContinue'
+$targetRe = [regex]::Escape('{escaped}') + '(?=["\\s]|$)'
+$closed = @()
+Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" | Where-Object {{
+    $_.CommandLine -and ($_.CommandLine -imatch $targetRe) -and $_.CommandLine -notlike '*--type=*'
+}} | ForEach-Object {{
+    $p = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
+    if ($p) {{
+        $p.CloseMainWindow() | Out-Null
+        $closed += $_.ProcessId
+    }}
+}}
+if ($closed.Count -gt 0) {{
+    Start-Sleep -Milliseconds 900
+    foreach ($pidVal in $closed) {{
+        $still = Get-Process -Id $pidVal -ErrorAction SilentlyContinue
+        if ($still) {{ Stop-Process -Id $pidVal -Force -ErrorAction SilentlyContinue }}
+    }}
+    Write-Output ($closed -join ' ')
+}}
+"""
+    try:
+        proc = _run_win_powershell(ps_code, timeout_s=15)
+    except Exception:
+        return []
+    if not proc or proc.returncode != 0:
+        return []
+    pids: List[int] = []
+    for tok in (proc.stdout or "").split():
+        if tok.isdigit():
+            pids.append(int(tok))
+    return pids
+
+
 # ---------------------------------------------------------------------------
 # CLI entrypoint for scripts/wsl/*.sh
 # ---------------------------------------------------------------------------

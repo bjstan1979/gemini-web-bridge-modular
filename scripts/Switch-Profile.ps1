@@ -43,4 +43,5 @@ if (-not $SkipConfigWrite) {
     Write-Host "[Profile] Active profile set to '$Profile'" -ForegroundColor Green
 }
 
-& (Join-Path $Root "scripts\Start-Engine.ps1") -Profile $Profile -Browser $Browser
+# -SwitchAccounts: close any other account's browser first, so the two are never logged in at once.
+& (Join-Path $Root "scripts\Start-Engine.ps1") -Profile $Profile -Browser $Browser -SwitchAccounts

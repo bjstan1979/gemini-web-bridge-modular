@@ -2584,13 +2584,66 @@ async def extension_websocket(ws: WebSocket) -> None:
 
     await ws.accept()
     profile_id = ws.query_params.get("profileId") or state.active_profile_id()
+
+    # --- Single-account enforcement ------------------------------------------------------------
+    # Only one Gemini account may be authenticated at a time, so only one extension may speak for
+    # the bridge. Two ways this used to be violated:
+    #   1. Two browsers opened from different --user-data-dir values, both holding a valid token.
+    #   2. One browser whose shared bridge-bootstrap.js was rewritten by a newer launch, so the
+    #      older window reconnected *claiming* the newer profileId while still driving the older
+    #      account's cookies.
+    # The profileId also has to be a configured profile: accepting any string let a client assert
+    # an identity the bridge had never created (and silently become "the" account).
+    known_profiles = set((state.config.get("profiles") or {}).get("items") or {})
+    known_profiles.add(state.active_profile_id())
+    if profile_id not in known_profiles:
+        logger.warning(
+            "Rejecting extension with unknown profile_id=%r (configured: %s)",
+            profile_id,
+            ",".join(sorted(known_profiles)) or "none",
+        )
+        await ws.close(code=4003, reason=f"Unknown profileId '{profile_id}'.")
+        return
+
+    # Evict any older connection before registering this one. Keeping both would let a stale
+    # window receive and answer bridge requests after the operator switched accounts.
+    evicted = list(state.extensions)
+    for old_id in evicted:
+        old_conn = state.extensions.pop(old_id, None)
+        if old_conn is None:
+            continue
+        logger.warning(
+            "Evicting previous extension connection client_id=%s profile_id=%s "
+            "(single-account policy: new client_id will be registered)",
+            old_conn.client_id,
+            old_conn.profile_id,
+        )
+        # Fail any RPC this connection still owns so callers do not wait out their timeout.
+        for req_id, owner_id in list(state.pending_request_owners.items()):
+            if owner_id == old_id:
+                fut = state.pending_requests.get(req_id)
+                if fut is not None and not fut.done():
+                    fut.set_exception(ConnectionError("Extension evicted: another account connected"))
+        try:
+            await old_conn.ws.close(code=4004, reason="Another account connected; only one account is allowed.")
+        except Exception as exc:
+            logger.debug("Failed to close evicted extension ws: %s", exc)
+
     conn = ExtensionConnection(
         ws=ws,
         client_id="ext_" + uuid.uuid4().hex[:8],
         profile_id=profile_id,
     )
     state.extensions[conn.client_id] = conn
-    logger.info("Extension connected: client_id=%s profile_id=%s", conn.client_id, conn.profile_id)
+    if evicted:
+        logger.warning(
+            "Extension connected as profile_id=%s client_id=%s; %d previous connection(s) evicted",
+            conn.profile_id,
+            conn.client_id,
+            len(evicted),
+        )
+    else:
+        logger.info("Extension connected: client_id=%s profile_id=%s", conn.client_id, conn.profile_id)
     await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
 
     # Post-connect automation:
@@ -3054,6 +3107,27 @@ async def api_switch_profile(request: Request) -> JSONResponse:
         dropped = state.slot_pool.purge_secondary_slots()
         if dropped:
             logger.info("Dropped %d secondary slot(s) on profile switch: %s", len(dropped), ",".join(dropped))
+        # Disconnect the previous account's extension right now. Otherwise it keeps its WebSocket
+        # and can answer bridge requests with the OLD account's cookies while config already says
+        # the new profile is active -- a silent two-account window during the switch.
+        evicted_ids = list(state.extensions)
+        for old_id in evicted_ids:
+            old_conn = state.extensions.pop(old_id, None)
+            if old_conn is None:
+                continue
+            logger.warning(
+                "Profile switch: disconnecting extension client_id=%s (profile_id=%s)",
+                old_conn.client_id, old_conn.profile_id,
+            )
+            for req_id, owner_id in list(state.pending_request_owners.items()):
+                if owner_id == old_id:
+                    fut = state.pending_requests.get(req_id)
+                    if fut is not None and not fut.done():
+                        fut.set_exception(ConnectionError("Account switched"))
+            try:
+                await old_conn.ws.close(code=4004, reason="Account switched; only one account is allowed.")
+            except Exception as exc:
+                logger.debug("Failed to close extension on profile switch: %s", exc)
     profiles["active"] = profile_id
     state.config["profiles"] = profiles
     (PROFILES_DIR / profile_id).mkdir(parents=True, exist_ok=True)

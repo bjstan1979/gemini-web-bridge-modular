@@ -11,6 +11,7 @@ SKIP_BROWSER=0
 MINIMIZED=0
 OFF_SCREEN=0
 QUIET=0
+SWITCH_ACCOUNTS=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -36,6 +37,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --quiet)
       QUIET=1
+      shift
+      ;;
+    --switch-accounts)
+      SWITCH_ACCOUNTS=1
       shift
       ;;
     *)
@@ -207,6 +212,11 @@ fi
 
 find_browser_exe() {
   local pref="$1"
+  # Test/override hook: lets the launcher be exercised without touching a real browser install.
+  if [[ -n "${GWB_BROWSER_EXE:-}" ]]; then
+    printf '%s\n' "$GWB_BROWSER_EXE"
+    return 0
+  fi
   local edge_paths=(
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
     "$HOME/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
@@ -242,12 +252,70 @@ PROFILE_DIR="$PROFILES_ROOT/$PROFILE"
 mkdir -p "$PROFILE_DIR"
 EXT_DIR="$ROOT/extension"
 
-# Strictly check if a browser main process for this exact profileDir (without --type=) is already running
-ALREADY_PIDS="$(PYTHONPATH="$ROOT" "$VENV_PYTHON" -m bridge.mac_proc find-browser-pids --profile-dir "$PROFILE_DIR" 2>/dev/null || true)"
+# --- Single-account enforcement -------------------------------------------------------------
+# Only ONE Gemini account may be authenticated at a time. Two probes are needed: the profiles-root
+# scan catches a window belonging to a *different* profile, the exact-dir scan catches this profile.
+# Checking only the exact dir (the old behaviour) let a second account be launched alongside the
+# first; both windows then shared one bridge-bootstrap.js, so the older window's extension
+# reconnected claiming the newer profileId while still driving the older account's cookies.
+find_pids() {
+  PYTHONPATH="$ROOT" "$VENV_PYTHON" -m bridge.mac_proc find-browser-pids "$@" 2>/dev/null || true
+}
 
-if [[ -n "$ALREADY_PIDS" ]]; then
-  log_info "[Engine] Browser profile '$PROFILE' is already running (skipping duplicate launch)."
-  exit 0
+# The Companion mini-window uses its own throwaway profile under the profiles root, with no
+# --load-extension and an --app= local-UI URL. It holds no Google session, so it must not count as
+# "another account is logged in" -- otherwise opening Companion would block the engine.
+COMPANION_DIR="$PROFILES_ROOT/_companion"
+COMPANION_PIDS="$(find_pids --profile-dir "$COMPANION_DIR")"
+
+minus_companion() {
+  local out=()
+  local pid skip cpid
+  for pid in $1; do
+    skip=0
+    for cpid in $COMPANION_PIDS; do
+      [[ "$pid" == "$cpid" ]] && skip=1 && break
+    done
+    [[ "$skip" -eq 0 ]] && out+=("$pid")
+  done
+  printf '%s\n' "${out[*]:-}"
+}
+
+ALL_PIDS="$(minus_companion "$(find_pids --profiles-root "$PROFILES_ROOT")")"
+OWN_PIDS="$(find_pids --profile-dir "$PROFILE_DIR")"
+RUNNING_PIDS="$ALL_PIDS"
+if [[ -n "$OWN_PIDS" && -z "$RUNNING_PIDS" ]]; then
+  RUNNING_PIDS="$OWN_PIDS"
+fi
+
+if [[ -n "$RUNNING_PIDS" ]]; then
+  if [[ -n "$OWN_PIDS" ]]; then
+    log_info "[Engine] Browser profile '$PROFILE' is already running (skipping duplicate launch)."
+    exit 0
+  fi
+  if [[ "$SWITCH_ACCOUNTS" -eq 0 ]]; then
+    echo "[Engine] Error: another account's browser is already running (PID(s): $(echo $ALL_PIDS))." >&2
+    echo "[Engine] Only one Gemini account may be logged in at a time." >&2
+    echo "[Engine] Close it first, or run switch-profile.sh --profile '$PROFILE' to switch accounts safely." >&2
+    exit 1
+  fi
+  log_info "[Engine] Closing the current account's browser before switching to '$PROFILE'..."
+  for pid in $ALL_PIDS $OWN_PIDS; do
+    kill "$pid" 2>/dev/null || true
+  done
+  # Wait for them to really disappear; otherwise both accounts are briefly authenticated at once.
+  for _ in $(seq 1 50); do
+    LEFT="$(minus_companion "$(find_pids --profiles-root "$PROFILES_ROOT")")"
+    [[ -z "$LEFT" ]] && break
+    sleep 0.2
+  done
+  LEFT="$(minus_companion "$(find_pids --profiles-root "$PROFILES_ROOT")")"
+  LEFT_OWN="$(find_pids --profile-dir "$PROFILE_DIR")"
+  if [[ -n "$LEFT" || -n "$LEFT_OWN" ]]; then
+    echo "[Engine] Error: the previous account's browser did not close (PID(s): $(echo $LEFT $LEFT_OWN))." >&2
+    echo "[Engine] Refusing to open a second account." >&2
+    exit 1
+  fi
 fi
 
 log_info "[Engine] Launching browser with profile '$PROFILE' ($PROFILE_DIR)..."
