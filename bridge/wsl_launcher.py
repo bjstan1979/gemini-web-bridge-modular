@@ -217,7 +217,12 @@ def _launch_windows_browser(
     def _ps_sq(s: str) -> str:
         return "'" + s.replace("'", "''") + "'"
 
-    args_ps = ", ".join(_ps_sq(a) for a in args)
+    def _ps_dq(s: str) -> str:
+        # PowerShell 5.1 Start-Process joins -ArgumentList with spaces. Wrap each
+        # argument in double quotes so paths with spaces stay a single argument.
+        return '"' + s.replace('"', '\\\\"') + '"'
+
+    args_ps = ", ".join(_ps_sq(_ps_dq(a)) for a in args)
     ps_code = (
         f"New-Item -ItemType Directory -Force -Path {_ps_sq(profile_dir)} | Out-Null\n"
         f"Start-Process -FilePath {_ps_sq(browser_exe)} -ArgumentList @({args_ps}) -WindowStyle {window_style} | Out-Null\n"
@@ -367,6 +372,16 @@ def _launch_bridge_via_systemd(
     return 0
 
 
+def _parse_systemctl_show_output(text: str) -> Dict[str, str]:
+    """Parse `systemctl show` Key=Value output (property order is not guaranteed)."""
+    props: Dict[str, str] = {}
+    for line in (text or "").splitlines():
+        key, sep, value = line.strip().partition("=")
+        if sep and key:
+            props[key] = value
+    return props
+
+
 def _stop_bridge_systemd_unit(root: Path) -> Optional[int]:
     """Stop the transient systemd --user unit for this project if active. Returns stopped PID if any."""
     if not _can_use_systemd_user():
@@ -375,7 +390,7 @@ def _stop_bridge_systemd_unit(root: Path) -> Optional[int]:
     sd_env = _systemd_user_env()
     try:
         show = subprocess.run(
-            ["systemctl", "--user", "show", "-p", "ActiveState", "-p", "MainPID", "--value", unit],
+            ["systemctl", "--user", "show", "-p", "ActiveState", "-p", "MainPID", unit],
             env=sd_env,
             capture_output=True,
             text=True,
@@ -383,9 +398,10 @@ def _stop_bridge_systemd_unit(root: Path) -> Optional[int]:
         )
         if show.returncode != 0:
             return None
-        lines = [ln.strip() for ln in show.stdout.splitlines() if ln.strip()]
-        active_state = lines[0] if len(lines) >= 1 else ""
-        pid_val = int(lines[1]) if len(lines) >= 2 and lines[1].isdigit() else 0
+        props = _parse_systemctl_show_output(show.stdout)
+        active_state = props.get("ActiveState", "")
+        pid_str = props.get("MainPID", "")
+        pid_val = int(pid_str) if pid_str.isdigit() else 0
         if active_state not in {"active", "activating", "reloading", "deactivating"} and pid_val <= 0:
             return None
         subprocess.run(
@@ -398,6 +414,14 @@ def _stop_bridge_systemd_unit(root: Path) -> Optional[int]:
         return pid_val if pid_val > 0 else None
     except Exception:
         return None
+
+
+def _require_bridge_health(health: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Fail clearly when the bridge could not be started or verified."""
+    if health is None:
+        print("[Bridge] Error: Bridge server failed to become healthy.", file=sys.stderr)
+        raise SystemExit(1)
+    return health
 
 
 def ensure_bridge_running(root: Path, cfg: Dict[str, Any], *, quiet: bool = False) -> Optional[Dict[str, Any]]:
@@ -503,7 +527,7 @@ def cmd_start_engine(
     configured_root = str(profiles_cfg.get("root_dir") or "").strip()
 
     _ensure_bootstrap_js(root, host, port, active_profile)
-    ensure_bridge_running(root, cfg, quiet=quiet)
+    _require_bridge_health(ensure_bridge_running(root, cfg, quiet=quiet))
 
     if skip_browser:
         return 0
@@ -775,7 +799,7 @@ def cmd_launch_all(
     desired_mode = str(cfg.get("gemini_mode") or "task")
 
     _ensure_bootstrap_js(root, host, port, active_profile)
-    health = ensure_bridge_running(root, cfg, quiet=True)
+    health = _require_bridge_health(ensure_bridge_running(root, cfg, quiet=True))
 
     # Capture the user's active terminal HWND BEFORE Chrome launches so we can
     # hand keyboard focus right back once Chrome is tucked off-screen.

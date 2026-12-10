@@ -44,7 +44,9 @@ if ([string]::IsNullOrWhiteSpace($Profile)) {
 
 # Load or generate bridge token (never print token)
 if (-not (Test-Path $SecretsPath)) {
-    & $VenvPython -c "import json, secrets, pathlib; pathlib.Path(r'$SecretsPath').write_text(json.dumps({'bridge_token': 'gwb_' + secrets.token_urlsafe(32)}, indent=2) + '\n', encoding='utf-8')"
+    $env:GWB_SECRETS_PATH = $SecretsPath
+    & $VenvPython -c "import json, os, secrets, pathlib; pathlib.Path(os.environ['GWB_SECRETS_PATH']).write_text(json.dumps({'bridge_token': 'gwb_' + secrets.token_urlsafe(32)}, indent=2) + '\n', encoding='utf-8')"
+    Remove-Item Env:GWB_SECRETS_PATH -ErrorAction SilentlyContinue
 }
 $sec = Get-Content -Raw -Encoding UTF8 $SecretsPath | ConvertFrom-Json
 $token = [string]$sec.bridge_token
@@ -149,7 +151,12 @@ if (-not $browserExe) {
     throw "Neither Google Chrome nor Microsoft Edge was found."
 }
 
-$profilesRoot = if ($cfg.profiles -and $cfg.profiles.root_dir) { [string]$cfg.profiles.root_dir } else { Join-Path $Root "profiles" }
+$profilesRoot = if ($cfg.profiles -and $cfg.profiles.root_dir) {
+    $configured = [string]$cfg.profiles.root_dir
+    if ([System.IO.Path]::IsPathRooted($configured)) { $configured } else { Join-Path $Root $configured }
+} else {
+    Join-Path $Root "profiles"
+}
 $profileDir = Join-Path $profilesRoot $Profile
 if (-not (Test-Path $profileDir)) {
     New-Item -ItemType Directory -Force -Path $profileDir | Out-Null
@@ -183,8 +190,14 @@ if ($OffScreen) {
     $browserArgs += "--window-position=-2400,-2400"
 }
 $browserArgs += "https://gemini.google.com/app"
+function Quote-Arg {
+    param([string]$a)
+    return '"' + $a.Replace('"', '\\"') + '"'
+}
+$quotedBrowserArgs = @()
+foreach ($a in $browserArgs) { $quotedBrowserArgs += Quote-Arg $a }
 $winStyle = if ($Minimized) { "Minimized" } else { "Normal" }
-Start-Process -FilePath $browserExe -ArgumentList $browserArgs -WindowStyle $winStyle | Out-Null
+Start-Process -FilePath $browserExe -ArgumentList $quotedBrowserArgs -WindowStyle $winStyle | Out-Null
 
 Write-Info "[Engine] Ready. Companion UI: $httpUrl" "Green"
 Write-Info "[Note] If Chrome 137+ ignores --load-extension on first run, open chrome://extensions -> enable Developer Mode -> Load unpacked -> $extDir (persists permanently for this profile)." "DarkYellow"

@@ -414,7 +414,8 @@ def sync_wsl_extension_mirror(project_root: Path) -> str:
         return win_ext
 
     wsl_mirror.mkdir(parents=True, exist_ok=True)
-    full_sync = (prev_target != mirror_key) or (not prev_manifest)
+    mirror_intact = (wsl_mirror / "manifest.json").is_file()
+    full_sync = (prev_target != mirror_key) or (not prev_manifest) or (not mirror_intact)
     failed_keys: set[str] = set()
 
     if full_sync:
@@ -863,6 +864,11 @@ public class WinVis {
 }
 "@
 
+function Quote-Arg {
+    param([string]$a)
+    return '"' + $a.Replace('"', '\\"') + '"'
+}
+
 function Get-BrowserMainPids {
     param([string]$ProfileDir, [string]$ProfilesRoot)
     $pids = New-Object 'System.Collections.Generic.List[int]'
@@ -951,7 +957,9 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             if ($pdir) {
                 New-Item -ItemType Directory -Force -Path $pdir | Out-Null
             }
-            Start-Process -FilePath $exe -ArgumentList $argsList -WindowStyle $winStyle | Out-Null
+            $quotedArgs = @()
+            foreach ($a in $argsList) { $quotedArgs += Quote-Arg $a }
+            Start-Process -FilePath $exe -ArgumentList $quotedArgs -WindowStyle $winStyle | Out-Null
             $resp = @{ ok = $true }
         } elseif ($op -eq 'stop_browsers') {
             $proot = [string]$req.profiles_root

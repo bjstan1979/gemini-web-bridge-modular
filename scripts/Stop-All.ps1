@@ -3,13 +3,28 @@
 
 $ErrorActionPreference = "SilentlyContinue"
 $Root = Split-Path -Parent $PSScriptRoot
-$ProfilesRoot = Join-Path $Root "profiles"
+$ConfigPath = Join-Path $Root "config.json"
+$profilesRoot = Join-Path $Root "profiles"
+if (Test-Path $ConfigPath) {
+    try {
+        $cfg = Get-Content -Raw -Encoding UTF8 $ConfigPath | ConvertFrom-Json
+        if ($cfg.profiles -and $cfg.profiles.root_dir) {
+            $configuredRoot = [string]$cfg.profiles.root_dir
+            if ([System.IO.Path]::IsPathRooted($configuredRoot)) {
+                $profilesRoot = $configuredRoot
+            } else {
+                $profilesRoot = Join-Path $Root $configuredRoot
+            }
+        }
+    } catch {}
+}
+$ProfilesPrefix = [System.IO.Path]::GetFullPath($profilesRoot).TrimEnd('\') + '\'
 
 & (Join-Path $Root "scripts\Stop-Bridge.ps1")
 
 $closed = @()
 Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" | Where-Object {
-    $_.CommandLine -and $_.CommandLine.IndexOf($ProfilesRoot, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -and $_.CommandLine -notlike "*--type=*"
+    $_.CommandLine -and $_.CommandLine.IndexOf($ProfilesPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -and $_.CommandLine -notlike "*--type=*"
 } | ForEach-Object {
     $p = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
     if ($p) {

@@ -12,13 +12,27 @@ if (Test-Path $ConfigPath) {
 }
 
 $stopped = @()
+$RootPrefix = $Root.TrimEnd('\') + '\'
+
+function Test-ProjectBridgeProcess {
+    param([int]$TargetPid)
+    $cim = Get-CimInstance Win32_Process -Filter "ProcessId=$TargetPid" -ErrorAction SilentlyContinue
+    if (-not $cim) { return $false }
+    $cmd = if ($cim.CommandLine) { [string]$cim.CommandLine } else { "" }
+    $exe = if ($cim.ExecutablePath) { [string]$cim.ExecutablePath } else { "" }
+    if ($cmd -notlike "*bridge.server*") { return $false }
+    if ($cmd.IndexOf($RootPrefix, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+        if ($exe.IndexOf($RootPrefix, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { return $false }
+    }
+    return $true
+}
 
 if (Test-Path $PidFile) {
     $pidText = (Get-Content -Raw $PidFile).Trim()
     if ($pidText -match '^\d+$') {
         $targetPid = [int]$pidText
         $p = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
-        if ($p -and $p.ProcessName -like "python*") {
+        if ($p -and $p.ProcessName -like "python*" -and (Test-ProjectBridgeProcess -TargetPid $targetPid)) {
             Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue
             $stopped += $targetPid
         }
@@ -34,7 +48,7 @@ foreach ($c in $conns) {
     $cim = Get-CimInstance Win32_Process -Filter "ProcessId=$owPid" -ErrorAction SilentlyContinue
     $cmd = if ($cim -and $cim.CommandLine) { [string]$cim.CommandLine } else { "" }
     $exe = if ($cim -and $cim.ExecutablePath) { [string]$cim.ExecutablePath } else { "" }
-    if ($cmd -like "*bridge.server*" -or $exe.ToLower().StartsWith($Root.ToLower())) {
+    if ((($cmd -like "*bridge.server*") -or ($exe.IndexOf($RootPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) -and (Test-ProjectBridgeProcess -TargetPid $owPid)) {
         Stop-Process -Id $owPid -Force -ErrorAction SilentlyContinue
         $stopped += $owPid
     }

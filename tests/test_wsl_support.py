@@ -887,8 +887,9 @@ def test_wsl_launcher_systemd_user_spawn_and_stop(tmp_path: Path, monkeypatch: p
     def fake_run(cmd, **_kw):
         run_cmds.append(list(cmd))
         if cmd[:3] == ["systemctl", "--user", "show"]:
+            # D-Bus property order is not tied to -p argument order.
             if "ActiveState" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, stdout="active\n55123\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="MainPID=55123\nActiveState=active\n", stderr="")
             return subprocess.CompletedProcess(cmd, 0, stdout="55123\n", stderr="")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 

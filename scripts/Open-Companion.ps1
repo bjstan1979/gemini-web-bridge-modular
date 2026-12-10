@@ -49,16 +49,29 @@ if (-not $exe) {
     exit 0
 }
 
-$companionProfile = Join-Path $Root "profiles\_companion"
+$profilesRoot = if ($cfg.profiles -and $cfg.profiles.root_dir) {
+    $configured = [string]$cfg.profiles.root_dir
+    if ([System.IO.Path]::IsPathRooted($configured)) { $configured } else { Join-Path $Root $configured }
+} else {
+    Join-Path $Root "profiles"
+}
+$companionProfile = Join-Path $profilesRoot "_companion"
 if (-not (Test-Path $companionProfile)) {
     New-Item -ItemType Directory -Force -Path $companionProfile | Out-Null
 }
 
-Start-Process -FilePath $exe -ArgumentList @(
+function Quote-Arg {
+    param([string]$a)
+    return '"' + $a.Replace('"', '\\"') + '"'
+}
+$companionArgs = @(
     "--user-data-dir=$companionProfile",
     "--app=$baseUrl",
     "--window-size=460,760",
     "--no-first-run",
     "--no-default-browser-check"
-) -WindowStyle Normal | Out-Null
+)
+$quotedCompanionArgs = @()
+foreach ($a in $companionArgs) { $quotedCompanionArgs += Quote-Arg $a }
+Start-Process -FilePath $exe -ArgumentList $quotedCompanionArgs -WindowStyle Normal | Out-Null
 Write-Host "[Companion] Opened mini-window for $baseUrl" -ForegroundColor Green
