@@ -31,6 +31,7 @@ from .goal_runner import (
     load_goal,
     parse_goal_args,
     run_goal_loop,
+    save_goal_state,
 )
 from .memory import (
     find_project_memory,
@@ -45,8 +46,20 @@ SendTurnCallback = Callable[[str], Tuple[int, str]]
 FetchStateCallback = Callable[[], Optional[Dict[str, Any]]]
 
 
+class UnexpandedPrompt(str):
+    """A prompt derived from untrusted text (git diff / model output).
+
+    The CLI must not run @file:/@git expansion on these prompts a second time.
+    """
+
+    skip_mention_expansion = True
+
+
 class FeatureRouter:
     """Stateful facade bridging v1.1 modular features into the interactive TUI."""
+
+    # Distinct from 0 (done) and 130 (Ctrl+C) so goal loops can pause on detach.
+    DETACHED_RC = 3
 
     def __init__(
         self,
@@ -83,25 +96,31 @@ class FeatureRouter:
     def reset_session_memory_flag(self) -> None:
         self._memory_injected_for_session = False
 
-    def preprocess_prompt(self, user_in: str, console: Console) -> str:
-        """Expand @file:/@git mentions and inject GEMINI.md on the first session turn."""
+    def preprocess_prompt(self, user_in: str, console: Console, *, expand_mentions: bool = True) -> str:
+        """Expand @file:/@git mentions and inject GEMINI.md on the first session turn.
+
+        ``expand_mentions=False`` is for prompts built from untrusted text such as
+        git diffs, model-generated plans, piped stdin or goal feedback.
+        """
         low = user_in.strip().lower()
         # Keep built-in server slash commands untouched (e.g. /new, /handoff, /usage, /history)
         if low.startswith("/") and not low.startswith(("/web ", "/raw ", "/mcp ")):
-            if low in {"/new", "/handoff"}:
+            if low in {"/new", "/handoff"} or low.startswith(("/new ", "/new\t")):
                 self.reset_session_memory_flag()
             return user_in
 
-        res = expand_prompt_mentions(user_in, self.cwd)
-        for w in res.warnings:
-            console.print(f"[#eab308]{w}[/]")
-        if res.injected_files or res.injected_git:
-            tags = [f"@file:{f}" for f in res.injected_files]
-            if res.injected_git:
-                tags.append("@git")
-            console.print(f"[#64748b]已附加本地上下文: {', '.join(tags)}[/]")
-
-        prompt = res.prompt
+        if expand_mentions:
+            res = expand_prompt_mentions(user_in, self.cwd)
+            for w in res.warnings:
+                console.print(f"[#eab308]{w}[/]")
+            if res.injected_files or res.injected_git:
+                tags = [f"@file:{f}" for f in res.injected_files]
+                if res.injected_git:
+                    tags.append("@git")
+                console.print(f"[#64748b]已附加本地上下文: {', '.join(tags)}[/]")
+            prompt = res.prompt
+        else:
+            prompt = user_in
         if self.memory_enabled and not self._memory_injected_for_session and not low.startswith("/raw "):
             mem = load_project_memory(self.cwd)
             if mem is not None:
@@ -186,7 +205,7 @@ class FeatureRouter:
                 console.print(f"[#eab308]{prompt_or_err}[/]")
                 return True, None
             console.print("[#60a5fa]正在将当前 Git 未提交 Diff 送入 Gemini 进行代码审查...[/]")
-            return True, prompt_or_err
+            return True, UnexpandedPrompt(prompt_or_err)
 
         if cmd == "/plan":
             return self._handle_plan(arg, console, client, base_url, send_turn, fetch_state)
@@ -357,7 +376,7 @@ class FeatureRouter:
             exec_prompt = build_plan_execution_prompt(self.plan_state)
             self.plan_state.clear()
             console.print("[#22c55e]已确认方案，正在按计划执行...[/]")
-            return True, exec_prompt
+            return True, UnexpandedPrompt(exec_prompt)
 
         if low == "goal" or low.startswith("goal "):
             if not self.plan_state.last_plan:
@@ -373,13 +392,7 @@ class FeatureRouter:
                 cwd=str(self.cwd),
                 config=cfg,
             )
-            run_goal_loop(
-                state=state,
-                goals_dir=self.goals_dir,
-                send_turn=send_turn,
-                fetch_state=fetch_state,
-                log=lambda m: console.print(m),
-            )
+            self._run_goal_loop(state, console, send_turn, fetch_state)
             return True, None
 
         # Start new read-only planning turn
@@ -434,7 +447,8 @@ class FeatureRouter:
             tbl.add_column("Turns", style="#94a3b8", no_wrap=True)
             tbl.add_column("Objective", style="#e2e8f0")
             for g in goals[:15]:
-                obj_short = g.objective.splitlines()[0][:55]
+                obj_lines = (g.objective or "").splitlines()
+                obj_short = (obj_lines[0] if obj_lines else "")[:55]
                 tbl.add_row(g.goal_id, g.status, f"{g.current_turn}/{g.config.max_turns}", obj_short)
             console.print(tbl)
             return
@@ -466,13 +480,7 @@ class FeatureRouter:
                 g.config.max_turns += 6
                 console.print(f"[#60a5fa]原轮数上限已满，本次续跑自动扩展上限至 {g.config.max_turns} 轮。[/]")
             console.print(f"[#22c55e]正在续跑长任务 {g.goal_id}（当前第 {g.current_turn} 轮）...[/]")
-            run_goal_loop(
-                state=g,
-                goals_dir=self.goals_dir,
-                send_turn=send_turn,
-                fetch_state=fetch_state,
-                log=lambda m: console.print(m),
-            )
+            self._run_goal_loop(g, console, send_turn, fetch_state)
             return
 
         # Launch a brand-new goal
@@ -486,10 +494,35 @@ class FeatureRouter:
             cwd=str(self.cwd),
             config=cfg,
         )
-        run_goal_loop(
+        self._run_goal_loop(state, console, send_turn, fetch_state)
+
+    def _run_goal_loop(
+        self,
+        state: GoalState,
+        console: Console,
+        send_turn: SendTurnCallback,
+        fetch_state: FetchStateCallback,
+    ) -> GoalState:
+        """Run a goal loop, pausing (not advancing) if the user detaches a turn."""
+        detached = {"value": False}
+
+        def _send_without_expansion(prompt: str) -> Tuple[int, str]:
+            rc, answer = send_turn(UnexpandedPrompt(prompt))
+            if rc == self.DETACHED_RC:
+                detached["value"] = True
+                # 130 is the goal runner's existing "user paused" code.
+                return 130, answer
+            return rc, answer
+
+        result = run_goal_loop(
             state=state,
             goals_dir=self.goals_dir,
-            send_turn=send_turn,
+            send_turn=_send_without_expansion,
             fetch_state=fetch_state,
             log=lambda m: console.print(m),
         )
+        if detached["value"]:
+            result.status = "paused"
+            result.stop_reason = "用户通过 Ctrl+B 将任务切至后台，长任务已暂停，可稍后续跑。"
+            save_goal_state(self.goals_dir, result)
+        return result

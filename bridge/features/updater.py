@@ -142,6 +142,22 @@ def _cache_path(project_root: Path) -> Path:
     return project_root / "logs" / "update_check.json"
 
 
+def _local_config(project_root: Path) -> Optional[Dict[str, Any]]:
+    """Load local config.json when the bridge hasn't supplied its config (offline)."""
+    path = Path(project_root) / "config.json"
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _resolve_config(project_root: Path, config: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    return config if isinstance(config, dict) else _local_config(project_root)
+
+
 def read_cached_update_status(
     project_root: Path,
     *,
@@ -223,6 +239,7 @@ def check_for_updates(
     now_fn: Callable[[], float] = time.time,
 ) -> UpdateCheckResult:
     """Check GitHub Releases for a newer version with 24h local caching and silent failure."""
+    config = _resolve_config(project_root, config)
     if is_update_check_disabled(config):
         return UpdateCheckResult(current_version=current_version, disabled=True)
 
@@ -289,6 +306,7 @@ def start_background_update_check(
     on_result: Optional[Callable[[UpdateCheckResult], None]] = None,
 ) -> Optional[threading.Thread]:
     """Refresh the 24h update cache in a daemon thread so CLI startup is never blocked."""
+    config = _resolve_config(project_root, config)
     if is_update_check_disabled(config):
         return None
     if os.environ.get("PYTEST_CURRENT_TEST"):

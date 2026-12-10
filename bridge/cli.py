@@ -32,6 +32,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterable, Optional, Tuple
 
 import httpx
@@ -70,6 +71,8 @@ from bridge.features import (
     read_cached_update_status,
     start_background_update_check,
 )
+from bridge.features.router import UnexpandedPrompt
+from bridge.sdk import safe_local_target
 from bridge.tui_tasks import TuiTaskManager, TuiTaskSession, TurnJob
 from bridge.tui_workspace import (
     load_workspace_state,
@@ -570,15 +573,18 @@ def _download_files_to_dest(
 
     for rec in files:
         http_url = str(rec.get("http_url") or "")
-        raw_fname = str(rec.get("filename") or "gemini_file").replace("\\", "/")
-        fname = Path(raw_fname).name or "gemini_file"
-        out_path = dest if single_file_target else (dest / fname)
+        raw_fname = str(rec.get("filename") or "gemini_file")
+        out_path = dest.resolve() if single_file_target else safe_local_target(dest, raw_fname)
         if http_url:
             fr = client.get(f"{base_url}{http_url}", timeout=60.0)
             fr.raise_for_status()
             out_path.write_bytes(fr.content)
         else:
-            src_path = Path(str(rec.get("path") or ""))
+            # Local fallback is restricted to the bridge media directory.
+            media_root = (PROJECT_ROOT / "media").resolve()
+            src_path = Path(str(rec.get("path") or "")).expanduser().resolve()
+            if not src_path.is_relative_to(media_root) or not src_path.is_file():
+                continue
             out_path.write_bytes(src_path.read_bytes())
         saved_paths.append(str(out_path))
 
@@ -598,6 +604,7 @@ def stream_plain(
     *,
     json_output: bool = False,
     timeout_s: Optional[float] = None,
+    expand_mentions: bool = True,
 ) -> int:
     """Plain stdout streaming (or structured --json) for non-interactive -p mode."""
     prog_cmd = _parse_progress_cli_command(prompt)
@@ -625,7 +632,7 @@ def stream_plain(
             print(f"Download failed: {msg}", file=sys.stderr)
         return 0 if ok else 1
 
-    expanded = expand_prompt_mentions(prompt, Path.cwd())
+    expanded = expand_prompt_mentions(prompt, Path.cwd()) if expand_mentions else SimpleNamespace(prompt=prompt)
     url = f"{base_url}/v1beta/models/gemini-web:streamGenerateContent?alt=sse"
     headers = {"x-goog-api-key": token, "Content-Type": "application/json"}
     eff_timeout: Optional[float] = float(timeout_s) if (timeout_s is not None and float(timeout_s) > 0) else None
@@ -638,7 +645,9 @@ def stream_plain(
     req_timeout: Any = (
         httpx.Timeout(
             connect=min(10.0, max(1.0, eff_timeout)),
-            read=min(25.0, max(0.05, eff_timeout)),
+            # No 25s cap: before SSE headers arrive there are no keepalives,
+            # so a long legitimate pre-header wait must not time out early.
+            read=max(0.05, eff_timeout),
             write=min(30.0, max(5.0, eff_timeout)),
             pool=10.0,
         )
@@ -2229,8 +2238,7 @@ def attach_job_live(
                     break
                 if watcher.poll():
                     detached = True
-                    with job.cond:
-                        job.attached = False
+                    job.detach()
                     break
 
         clear_spinner()
@@ -2510,7 +2518,9 @@ def _sync_sessions_meta_from_bridge(
             st = fetch_state(client, base_url)
         except Exception:
             st = None
-    if primary is not None and isinstance(st, dict) and st.get("ok"):
+    # Only the primary slot's metadata is exposed by /api/state. Syncing it in
+    # standalone --session mode would overwrite the bound session's own data.
+    if primary is not None and not primary.session_key and isinstance(st, dict) and st.get("ok"):
         ext = st.get("extension") or {}
         cid = str(ext.get("conversation_id") or "").strip()
         url = str(ext.get("url") or "").strip()
@@ -3174,7 +3184,11 @@ def run_tui(
                 f"或 [bold #7dd3fc]/task {active.index}[/] 切回查看。"
             )
             return 1, ""
-        prepared = feature_router.preprocess_prompt(prompt_text, console)
+        prepared = feature_router.preprocess_prompt(
+            prompt_text,
+            console,
+            expand_mentions=not isinstance(prompt_text, UnexpandedPrompt),
+        )
         console.print()
         job = task_manager.start_turn(active, prepared, attached=True)
         outcome, ans_md = attach_job_live(
@@ -3194,7 +3208,12 @@ def run_tui(
         console.print()
         state_cache["ts"] = 0.0
         _save_workspace(fetch_remote=(outcome == "done"))
-        rc = 0 if outcome in {"done", "detached"} else (130 if outcome == "cancelled" else 1)
+        rc = (
+            0 if outcome == "done"
+            else FeatureRouter.DETACHED_RC if outcome == "detached"
+            else 130 if outcome == "cancelled"
+            else 1
+        )
         return rc, ans_md
 
     def _present_session_on_switch(target: TuiTaskSession) -> None:
@@ -3542,14 +3561,21 @@ def run_tui(
 
 def _resolve_non_interactive_prompt(prompt_arg: Optional[str], stdin_is_tty: bool, stdin_text: str) -> Optional[str]:
     """Combine -p argument and piped stdin cleanly for script/harness invocation."""
+    return _split_non_interactive_prompt(prompt_arg, stdin_is_tty, stdin_text)[0]
+
+
+def _split_non_interactive_prompt(
+    prompt_arg: Optional[str], stdin_is_tty: bool, stdin_text: str
+) -> Tuple[Optional[str], str, Optional[str]]:
+    """Return ``(merged, human_typed, piped)`` so expansion can apply only to the latter."""
     piped = stdin_text.strip() if not stdin_is_tty else ""
     if prompt_arg is None:
-        return piped if piped else None
+        return (piped if piped else None), "", (piped or None)
     if prompt_arg == "-":
-        return piped
+        return piped, "", (piped or None)
     if piped:
-        return f"{prompt_arg}\n\n---\n[Piped Stdin]\n{piped}"
-    return prompt_arg
+        return f"{prompt_arg}\n\n---\n[Piped Stdin]\n{piped}", prompt_arg, piped
+    return prompt_arg, prompt_arg, ""
 
 
 def main() -> int:
@@ -3639,16 +3665,25 @@ def main() -> int:
 
         stdin_is_tty = sys.stdin.isatty()
         stdin_text = "" if stdin_is_tty else sys.stdin.read()
-        non_interactive_prompt = _resolve_non_interactive_prompt(args.prompt, stdin_is_tty, stdin_text)
+        non_interactive_prompt, human_typed, piped = _split_non_interactive_prompt(
+            args.prompt, stdin_is_tty, stdin_text
+        )
 
         if non_interactive_prompt is not None:
+            # Only text the human explicitly typed as the -p argument may
+            # trigger @file:/@git expansion. Piped stdin is untrusted.
+            prompt_to_send = non_interactive_prompt
+            if human_typed and piped:
+                expanded_typed = expand_prompt_mentions(human_typed, Path.cwd()).prompt
+                prompt_to_send = f"{expanded_typed}\n\n---\n[Piped Stdin]\n{piped}"
             return stream_plain(
                 client,
                 base_url,
                 token,
-                non_interactive_prompt,
+                prompt_to_send,
                 json_output=args.json_output,
                 timeout_s=timeout_s,
+                expand_mentions=bool(human_typed),
             )
         return run_tui(client, base_url, token, session_key=session_key, fresh=args.fresh_workspace)
 

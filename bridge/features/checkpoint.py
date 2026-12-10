@@ -55,7 +55,12 @@ def _repo_root(cwd: Path) -> Optional[Path]:
 
 
 def _meta_path(repo_root: Path) -> Path:
-    return repo_root / ".git" / "gemini-bridge-checkpoints.json"
+    # `.git` is a file in linked worktrees; resolve the real git dir.
+    rc, out, _ = _git(repo_root, ["rev-parse", "--git-dir"])
+    git_dir = Path(out).expanduser() if rc == 0 and out else repo_root / ".git"
+    if not git_dir.is_absolute():
+        git_dir = (repo_root / git_dir).resolve()
+    return git_dir / "gemini-bridge-checkpoints.json"
 
 
 def _load_meta(repo_root: Path) -> List[dict]:
@@ -85,7 +90,9 @@ def create_checkpoint(cwd: Path, note: str = "") -> Tuple[bool, str, Optional[Ch
         return False, f"Git 仓库尚无初始提交，无法创建快照: {err_head}", None
 
     _, branch, _ = _git(root, ["rev-parse", "--abbrev-ref", "HEAD"])
-    rc_stash, stash_sha, _ = _git(root, ["stash", "create", note or "gemini-bridge-checkpoint"])
+    # `git stash create` takes no message argument; a note starting with `-`
+    # would be parsed as a flag. Keep the note in our metadata file instead.
+    rc_stash, stash_sha, _ = _git(root, ["stash", "create"])
     snap_sha = stash_sha if (rc_stash == 0 and stash_sha) else head_sha
 
     ts = time.strftime("%Y%m%d_%H%M%S")
@@ -160,9 +167,12 @@ def restore_checkpoint(cwd: Path, checkpoint_id: str) -> Tuple[bool, str]:
 
     sha = str(target["commit_hash"])
     is_stash = bool(target.get("is_stash"))
+    if not sha:
+        return False, f"快照 `{target['checkpoint_id']}` 缺少 commit hash，无法回滚。"
 
-    # Reset tracked files to HEAD first so applying snapshot produces exact state
-    rc_rst, _, err_rst = _git(root, ["reset", "--hard", "HEAD"])
+    # Reset tracked files and HEAD to the recorded commit sha (clean-tree
+    # checkpoints record HEAD, and a later commit must actually be rolled back).
+    rc_rst, _, err_rst = _git(root, ["reset", "--hard", sha])
     if rc_rst != 0:
         return False, f"重置工作区失败: {err_rst}"
 
