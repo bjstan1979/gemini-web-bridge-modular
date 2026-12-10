@@ -621,7 +621,14 @@ def cmd_open_companion(root: Path, *, browser: str = "chrome") -> int:
     base_url = f"http://{host}:{port}"
     configured_root = str((cfg.get("profiles") or {}).get("root_dir") or "").strip()
 
-    ensure_bridge_running(root, cfg, quiet=True)
+    health = ensure_bridge_running(root, cfg, quiet=True)
+    if health is None:
+        # The companion window is itself a client that retries the connection, so a
+        # slow/failed bridge start is a warning here, not a reason to refuse to open it.
+        print(
+            f"[Companion] Warning: bridge at {base_url} is not healthy yet; the window will retry.",
+            file=sys.stderr,
+        )
     found = wsl_proc.find_windows_browser_exe(browser, project_root=root)
     if not found:
         if _win_op(host, port, {"op": "open_path", "path": base_url}, timeout=6.0, root=root):

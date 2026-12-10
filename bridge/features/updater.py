@@ -165,6 +165,9 @@ def read_cached_update_status(
     config: Optional[Dict[str, Any]] = None,
 ) -> Optional[UpdateCheckResult]:
     """Read local cached release metadata without touching the network."""
+    # Offline (bridge down) callers pass config=None; still honour the local
+    # config.json opt-out instead of reporting a cached update as available.
+    config = _resolve_config(project_root, config)
     if is_update_check_disabled(config):
         return UpdateCheckResult(current_version=current_version, disabled=True)
     path = _cache_path(project_root)

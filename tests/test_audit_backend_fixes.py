@@ -20,6 +20,7 @@ from bridge import server as srv
 from bridge.core import auth as core_auth
 from bridge.media_store import MediaStore
 from bridge.protocols.openai_chat import openai_chat_to_gemini_body
+from rich.console import Console
 from bridge.slot_pool import SlotPool
 
 
@@ -449,3 +450,79 @@ def test_ws_companion_requires_credentials_in_strict_mode(monkeypatch: pytest.Mo
         with client.websocket_connect(f"/ws/companion?token={srv.state.token}") as ws:
             msg = ws.receive_json()
             assert msg["type"] == "STATE"
+
+
+# ------------------------------------------------- L3 updater offline opt-out
+
+
+def test_cached_update_status_honours_local_config_opt_out(tmp_path: Path) -> None:
+    """Offline (config=None) callers must still respect config.json check_updates=false."""
+    import json as _json
+
+    from bridge.features.updater import read_cached_update_status
+
+    (tmp_path / "config.json").write_text(_json.dumps({"check_updates": False}), encoding="utf-8")
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "update_check.json").write_text(
+        _json.dumps({"latest_version": "99.9.9", "checked_at": 1}), encoding="utf-8"
+    )
+
+    res = read_cached_update_status(tmp_path, current_version="1.0.0", config=None)
+    assert res is not None
+    assert res.disabled is True
+    assert res.has_update is False
+
+
+def test_cached_update_status_still_reports_update_without_opt_out(tmp_path: Path) -> None:
+    import json as _json
+
+    from bridge.features.updater import read_cached_update_status
+
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "update_check.json").write_text(
+        _json.dumps({"latest_version": "99.9.9", "checked_at": 1}), encoding="utf-8"
+    )
+    res = read_cached_update_status(tmp_path, current_version="1.0.0", config=None)
+    assert res is not None and res.has_update is True and res.disabled is False
+
+
+# ------------------------------------------------- L4 goal list with empty objective
+
+
+def test_goal_list_renders_empty_objective_without_indexerror(tmp_path: Path) -> None:
+    """/goal list sliced objective.splitlines()[0], raising IndexError for an empty objective."""
+    from rich.console import Console
+
+    from bridge.features.goal_runner import GoalConfig, GoalState, save_goal_state
+    from bridge.features.router import FeatureRouter
+
+    goals_dir = tmp_path / "goals"
+    state = GoalState(goal_id="goal_empty", objective="", cwd=str(tmp_path), config=GoalConfig())
+    save_goal_state(goals_dir, state)
+
+    router = FeatureRouter(project_root=tmp_path, cwd=tmp_path)
+    router.goals_dir = goals_dir
+    console = Console(record=True)
+    handled, prompt = router.handle_command(
+        "/goal list",
+        console,
+        None,  # type: ignore[arg-type]
+        "http://127.0.0.1:18765",
+        lambda _p: (0, ""),
+        lambda: {},
+    )
+    assert handled is True and prompt is None
+    assert "goal_empty" in console.export_text()
+
+
+# ------------------------------------------------- L5 /new <prompt> resets memory
+
+
+def test_new_with_inline_prompt_still_resets_session_memory(tmp_path: Path) -> None:
+    """/new <prompt> used to keep the previous conversation's GEMINI.md injection flag."""
+    from bridge.features.router import FeatureRouter
+
+    router = FeatureRouter(project_root=tmp_path, cwd=tmp_path)
+    router._memory_injected_for_session = True
+    router.preprocess_prompt("/new explain this repo", Console())
+    assert router._memory_injected_for_session is False
