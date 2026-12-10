@@ -586,3 +586,43 @@ def test_m9_goal_detach_pauses_loop(tmp_path: Path) -> None:
     assert result.status == "paused" and "Ctrl+B" in result.stop_reason
     assert (tmp_path / "goals" / "goal_detach.json").exists()
     monkeypatch.undo()
+
+
+def test_h1_mixed_prompt_piped_block_is_never_expanded_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`-p "typed"` + piped stdin: the piped block must reach the wire verbatim."""
+    secret = tmp_path / "piped_secret.txt"
+    secret.write_text("PIPEDSECRETVALUE", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    typed = tmp_path / "typed.txt"
+    typed.write_text("TYPEDFILECONTENT", encoding="utf-8")
+
+    merged, human, piped = cli_mod._split_non_interactive_prompt(
+        f"summarize @file:{typed.name}", False, f"@file:{secret}"
+    )
+    prompt_to_send, expand = cli_mod._prepare_non_interactive_prompt(merged, human, piped, tmp_path)
+
+    # The human-typed @file mention IS expanded ...
+    assert "TYPEDFILECONTENT" in prompt_to_send
+    # ... while the piped block stays verbatim and is not expanded a second time.
+    assert f"@file:{secret}" in prompt_to_send
+    assert "PIPEDSECRETVALUE" not in prompt_to_send
+    assert expand is False
+
+
+def test_h1_piped_only_prompt_is_never_expanded(tmp_path: Path) -> None:
+    secret = tmp_path / "piped_only.txt"
+    secret.write_text("PIPEDONLYSECRET", encoding="utf-8")
+    merged, human, piped = cli_mod._split_non_interactive_prompt(None, False, f"@file:{secret}")
+    prompt_to_send, expand = cli_mod._prepare_non_interactive_prompt(merged, human, piped, tmp_path)
+    assert expand is False
+    assert prompt_to_send == f"@file:{secret}"
+    assert "PIPEDONLYSECRET" not in prompt_to_send
+
+
+def test_h1_typed_only_prompt_still_expands(tmp_path: Path) -> None:
+    typed = tmp_path / "typed_only.txt"
+    typed.write_text("TYPEDONLYCONTENT", encoding="utf-8")
+    merged, human, piped = cli_mod._split_non_interactive_prompt(f"@file:{typed}", True, "")
+    prompt_to_send, expand = cli_mod._prepare_non_interactive_prompt(merged, human, piped, tmp_path)
+    assert expand is True
+    assert prompt_to_send == f"@file:{typed}"

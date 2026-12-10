@@ -51,10 +51,13 @@ class SlotState:
     url: str = ""
     active_turn: Optional[Dict[str, Any]] = None
     last_used_at: float = field(default_factory=time.time)
+    # Set while a window teardown owns the slot. `reserve()` refuses such a slot, which closes
+    # the TOCTOU gap between "is it idle?" and "close its window" without touching lock internals.
+    reaping: bool = False
 
     @property
     def busy(self) -> bool:
-        return self.lock.locked()
+        return self.lock.locked() or self.reaping
 
     def snapshot(self) -> Dict[str, Any]:
         active = None
@@ -270,10 +273,16 @@ class SlotPool:
             slot.tab_id = None
             slot.window_id = None
 
-    def release_secondary_slot(self, slot_id: str) -> Optional[SlotState]:
-        """Remove an idle secondary slot from the pool (after closing its browser window)."""
+    def release_secondary_slot(self, slot_id: str, *, claimed: bool = False) -> Optional[SlotState]:
+        """Remove an idle secondary slot from the pool (after closing its browser window).
+
+        ``claimed=True`` is used by callers that already own the slot via ``try_claim_for_reap``
+        (so ``slot.busy`` is legitimately True for them).
+        """
         slot = self.slots.get(slot_id)
-        if not slot or slot.is_primary or slot.busy:
+        if not slot or slot.is_primary:
+            return None
+        if not claimed and slot.busy:
             return None
         return self.slots.pop(slot_id, None)
 
@@ -286,6 +295,44 @@ class SlotPool:
             if ts - slot.last_used_at >= self.idle_ttl_s:
                 out.append(slot)
         return out
+
+    def try_claim_for_reap(self, slot: SlotState) -> bool:
+        """Atomically claim an idle secondary slot for window teardown.
+
+        Checking ``slot.busy`` and later closing the window is a TOCTOU race: a new turn can
+        acquire the lock in between and its freshly created window would be closed underneath
+        it. Claiming marks the slot busy for the whole close sequence instead.
+        """
+        if slot.is_primary:
+            return False
+        if slot.busy:
+            return False
+        # No await happens between the check and the assignment, so this cannot interleave.
+        slot.reaping = True
+        return True
+
+    def finish_reap_claim(self, slot: SlotState) -> None:
+        """Release a reap claim (when the slot is kept in the pool)."""
+        slot.reaping = False
+
+    def forget_window_binding(self, slot_id: str) -> None:
+        """Drop a secondary slot's window/tab binding (used when the window is known to be gone)."""
+        slot = self.slots.get(slot_id)
+        if slot is None or slot.is_primary:
+            return
+        slot.tab_id = None
+        slot.window_id = None
+        slot.url = ""
+        slot.conversation_id = ""
+        slot.conversation_title = ""
+
+    def purge_secondary_slots(self) -> List[str]:
+        """Remove every secondary slot from the pool (used when the account changes)."""
+        removed: List[str] = []
+        for sid in [k for k in self.slots if k != "slot_0"]:
+            if self.slots.pop(sid, None) is not None:
+                removed.append(sid)
+        return removed
 
     def snapshot(self) -> Dict[str, Any]:
         ordered = [self.primary] + [

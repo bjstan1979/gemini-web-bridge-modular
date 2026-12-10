@@ -210,6 +210,15 @@
   if (!I18N[lang]) lang = 'zh';
   let currentState = null;
   let configDebounce = 0;
+  let configDirtyUntil = 0;
+
+  // A field is "busy" while it has focus or while a save for it is still in flight; repainting it
+  // from a server STATE snapshot in that window silently discards what the user just typed.
+  function isFieldBusy(id) {
+    const el = $(id);
+    if (el && document.activeElement === el) return true;
+    return Date.now() < configDirtyUntil;
+  }
   let toastTimer = 0;
 
   const $ = (id) => document.getElementById(id);
@@ -375,17 +384,21 @@
     $('ledgerBreakdown').textContent = parts.length ? tr('byModelToday') + parts.join(' | ') : '';
 
     // Extra prompt prefix (the MCP chip settings were removed)
+    // Only repaint inputs the user is not currently editing / has not edited inside the save
+    // debounce window: a STATE broadcast landing mid-edit used to revert typed text.
     const pref = (st.config && st.config.extra_prefix) || {};
-    $('cfgExtraScope').value = pref.scope || 'first_turn';
-    if (document.activeElement !== $('cfgExtraPrefix')) $('cfgExtraPrefix').value = pref.text || '';
+    if (!isFieldBusy('cfgExtraScope')) $('cfgExtraScope').value = pref.scope || 'first_turn';
+    if (!isFieldBusy('cfgExtraPrefix')) $('cfgExtraPrefix').value = pref.text || '';
 
     const mediaCfg = (st.config && st.config.media) || {};
-    $('cfgAutoOpenMedia').checked = !!mediaCfg.auto_open_image;
+    if (!isFieldBusy('cfgAutoOpenMedia')) $('cfgAutoOpenMedia').checked = !!mediaCfg.auto_open_image;
     $('mediaCount').textContent = st.media_count || 0;
   }
 
   function scheduleSaveConfig() {
     clearTimeout(configDebounce);
+    // Keep renderState from clobbering the values being edited until the POST round-trip settles.
+    configDirtyUntil = Date.now() + 2000;
     $('saveHint').textContent = tr('hintSaving');
     configDebounce = setTimeout(async () => {
       try {

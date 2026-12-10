@@ -155,7 +155,7 @@ def test_launcher_fallback_quotes_powershell_start_process_args(
     ps = base64.b64decode(calls[0][-1]).decode("utf-16-le")
     assert '-ArgumentList @(' in ps
     assert "'\"--user-data-dir=C:\\Users\\Alice\\My Profiles\\default\"'" in ps
-    assert '\\\\"quoted\\\\"' in ps
+    assert '\\"quoted\\"' in ps
     assert "'\"https://gemini.google.com/app\"'" in ps
 
 

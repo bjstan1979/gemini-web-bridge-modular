@@ -866,7 +866,7 @@ public class WinVis {
 
 function Quote-Arg {
     param([string]$a)
-    return '"' + $a.Replace('"', '\\"') + '"'
+    return '"' + $a.Replace('"', '\"') + '"'
 }
 
 function Get-BrowserMainPids {

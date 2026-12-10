@@ -128,13 +128,23 @@ def test_unified_auth_cookie_and_cross_origin_guard(monkeypatch: pytest.MonkeyPa
         r_strict_noauth = client.post("/api/turn/stop")
         assert r_strict_noauth.status_code == 401
 
-        # 3. GET / issues HttpOnly SameSite=Strict gwb_session cookie
+        # 3. GET / in strict mode must NOT hand out the equivalent-of-API-key cookie
         r_root = client.get("/")
         assert r_root.status_code == 200
-        set_cookie = r_root.headers.get("set-cookie", "")
+        assert core_auth.COMPANION_COOKIE_NAME not in r_root.headers.get("set-cookie", "")
+
+        # 3b. The cookie is only issued on explicit token login
+        r_login = client.post("/api/companion/session", headers={"x-goog-api-key": token})
+        assert r_login.status_code == 200
+        set_cookie = r_login.headers.get("set-cookie", "")
         assert core_auth.COMPANION_COOKIE_NAME in set_cookie
         assert "httponly" in set_cookie.lower()
         assert "samesite=strict" in set_cookie.lower()
+
+        # 3c. Token-less login is rejected
+        with TestClient(srv.app) as anon_client:
+            r_login_bad = anon_client.post("/api/companion/session")
+            assert r_login_bad.status_code == 401
 
         # 4. Subsequent write with that cookie succeeds in strict mode!
         r_strict_cookie = client.post("/api/turn/stop")

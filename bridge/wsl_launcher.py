@@ -220,7 +220,7 @@ def _launch_windows_browser(
     def _ps_dq(s: str) -> str:
         # PowerShell 5.1 Start-Process joins -ArgumentList with spaces. Wrap each
         # argument in double quotes so paths with spaces stay a single argument.
-        return '"' + s.replace('"', '\\\\"') + '"'
+        return '"' + s.replace('"', '\\"') + '"'
 
     args_ps = ", ".join(_ps_sq(_ps_dq(a)) for a in args)
     ps_code = (

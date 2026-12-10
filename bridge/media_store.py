@@ -46,6 +46,33 @@ MIME_TO_EXT = {
 # than a broken <img>. Everything else renders as a generic file card.
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 
+# `POST /api/media/open` hands the file to the OS default handler (os.startfile /
+# Start-Process). That must never be allowed for script/executable payloads that
+# Gemini Web can place in MEDIA_DIR, so opening is restricted to inert, previewable
+# document/media types. Anything else stays available for download only.
+OPENABLE_MEDIA_EXTS = IMAGE_EXTS | {
+    ".bmp",
+    ".svg",
+    ".pdf",
+    ".txt",
+    ".md",
+    ".csv",
+    ".json",
+    ".log",
+    ".mp3",
+    ".wav",
+    ".ogg",
+    ".mp4",
+    ".webm",
+    ".doc",
+    ".docx",
+    ".xls",
+    ".xlsx",
+    ".ppt",
+    ".pptx",
+    ".zip",
+}
+
 
 class MediaStore:
     def __init__(self, media_dir: Path, base_http_url: str = "http://127.0.0.1:18765") -> None:
@@ -220,5 +247,14 @@ class MediaStore:
             return None
         target = (self.media_dir / filename).resolve()
         if target.parent != self.media_dir.resolve() or not target.is_file():
+            return None
+        return target
+
+    def resolve_openable_path(self, filename: str) -> Optional[Path]:
+        """Like resolve_safe_path, but only for inert file types safe to hand to the OS."""
+        target = self.resolve_safe_path(filename)
+        if target is None:
+            return None
+        if target.suffix.lower() not in OPENABLE_MEDIA_EXTS:
             return None
         return target

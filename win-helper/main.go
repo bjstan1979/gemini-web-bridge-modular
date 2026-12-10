@@ -61,16 +61,17 @@ var (
 )
 
 const (
-	th32csSnapProcess = 0x00000002
-	processQueryLimit = 0x1000
-	processVmRead     = 0x0010
-	processTerminate  = 0x0001
-	waitTimeout       = 0xFFFFFFFF
-	waitObject0       = 0x00000000
+	th32csSnapProcess  = 0x00000002
+	processQueryLimit  = 0x1000
+	processVmRead      = 0x0010
+	processTerminate   = 0x0001
+	processSynchronize = 0x00100000
+	waitObject0        = 0x00000000
+	waitTimeout        = 0x00000102
+	waitFailed         = 0xFFFFFFFF
 
 	gwlStyle       = ^uintptr(15) // -16
 	gwlExStyle     = ^uintptr(19) // -20
-	isIconic       = 2
 	wsCaption      = 0x00C00000
 	wsExToolWindow = 0x00000080
 	wsExAppWindow  = 0x00040000
@@ -511,7 +512,7 @@ func handleStopBrowsers(profileDir string, profilesRoot string) map[string]any {
 	}
 	handles := []browserProc{}
 	for _, pid := range pids {
-		h, _, _ := procOpenProcess.Call(uintptr(processTerminate), 0, uintptr(pid))
+		h, _, _ := procOpenProcess.Call(uintptr(processTerminate|processSynchronize), 0, uintptr(pid))
 		if h != 0 {
 			handles = append(handles, browserProc{pid: pid, handle: h})
 		}
@@ -527,7 +528,7 @@ func handleStopBrowsers(profileDir string, profilesRoot string) map[string]any {
 		remaining := false
 		for _, p := range handles {
 			wait, _, _ := procWaitForSingleObject.Call(p.handle, uintptr(uint32(100)))
-			if uint32(wait) == waitTimeout {
+			if code := uint32(wait); code == waitTimeout || code == waitFailed {
 				remaining = true
 			}
 		}
@@ -539,7 +540,7 @@ func handleStopBrowsers(profileDir string, profilesRoot string) map[string]any {
 	forceKilled := []uint32{}
 	for _, p := range handles {
 		wait, _, _ := procWaitForSingleObject.Call(p.handle, 0)
-		if uint32(wait) == waitObject0 {
+		if code := uint32(wait); code == waitObject0 {
 			continue
 		}
 		r, _, _ := procTerminateProcess.Call(p.handle, 1)

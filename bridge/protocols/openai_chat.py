@@ -91,6 +91,30 @@ def openai_chat_to_gemini_body(body: Dict[str, Any]) -> Dict[str, Any]:
 
             gemini_role = "model" if role == "assistant" else "user"
             parts = _convert_content_to_gemini_parts(content)
+            # An assistant turn that only carries tool_calls has `content: null`. Dropping it would
+            # lose the call/result pairing, so keep a compact textual record of the calls.
+            if not parts and role == "assistant":
+                tool_calls = msg.get("tool_calls")
+                if isinstance(tool_calls, list) and tool_calls:
+                    rendered: List[str] = []
+                    for call in tool_calls:
+                        if not isinstance(call, dict):
+                            continue
+                        fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                        name = str(fn.get("name") or call.get("id") or "tool")
+                        raw_args = fn.get("arguments")
+                        if isinstance(raw_args, str):
+                            args_txt = raw_args
+                        elif raw_args is None:
+                            args_txt = ""
+                        else:
+                            try:
+                                args_txt = json.dumps(raw_args, ensure_ascii=False)
+                            except Exception:
+                                args_txt = str(raw_args)
+                        rendered.append(f"{name}({args_txt})")
+                    if rendered:
+                        parts = [{"text": "[tool_calls] " + "\n".join(rendered)}]
             if parts:
                 contents.append({"role": gemini_role, "parts": parts})
 

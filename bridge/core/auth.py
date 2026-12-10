@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 from fastapi import HTTPException, Request
 
 COMPANION_COOKIE_NAME = "gwb_session"
-_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "testclient"}
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "testclient", "testserver"}
 
 
 def derive_companion_session_token(bridge_token: str) -> str:
@@ -86,6 +86,49 @@ def is_strict_local_auth_enabled(config: Dict[str, Any]) -> bool:
         return True
     host = str(config.get("host") or "127.0.0.1").strip().lower()
     return host not in _LOOPBACK_HOSTS
+
+
+def _is_loopback_host_header(request: Request) -> bool:
+    """Return True when the request was addressed to a loopback host (blocks DNS-rebinding)."""
+    host = (request.headers.get("host") or "").strip().lower()
+    if not host:
+        return True
+    if host.startswith("["):
+        # IPv6 literal, e.g. [::1]:18765
+        host = host[1:].split("]", 1)[0]
+    else:
+        host = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+    return host in _LOOPBACK_HOSTS
+
+
+def should_issue_companion_cookie(request: Request, config: Dict[str, Any]) -> bool:
+    """Decide whether GET / may hand out the equivalent-of-API-key gwb_session cookie.
+
+    The cookie is only safe to auto-issue to a genuinely local browser: the peer must be
+    loopback, the Host header must be loopback (DNS-rebinding defence), and neither strict
+    auth nor a non-loopback bind may be active. Otherwise the caller must authenticate with
+    an explicit token first (``/api/companion/session``).
+    """
+    if is_strict_local_auth_enabled(config):
+        return False
+    return _is_loopback_client(request) and _is_loopback_host_header(request)
+
+
+def enforce_read_api_auth(request: Request, expected_token: str, config: Dict[str, Any]) -> None:
+    """Guard sensitive read-only /api/* endpoints in strict mode or on non-loopback binds.
+
+    Reads still never leak across origins (the Origin middleware handles that), but in strict
+    mode they must carry a token/cookie just like writes so an unauthenticated LAN client
+    cannot enumerate media, files, conversation state, or live progress.
+    """
+    if not is_strict_local_auth_enabled(config):
+        return
+    if has_valid_bridge_credentials(request, expected_token):
+        return
+    raise HTTPException(
+        status_code=401,
+        detail="Bridge authentication required for /api/* read endpoints in strict mode.",
+    )
 
 
 def enforce_api_write_guard(request: Request, expected_token: str, config: Dict[str, Any]) -> None:

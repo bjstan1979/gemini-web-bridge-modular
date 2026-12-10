@@ -62,7 +62,7 @@ if (-not (Test-Path $companionProfile)) {
 
 function Quote-Arg {
     param([string]$a)
-    return '"' + $a.Replace('"', '\\"') + '"'
+    return '"' + $a.Replace('"', '\"') + '"'
 }
 $companionArgs = @(
     "--user-data-dir=$companionProfile",

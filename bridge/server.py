@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
 import json
 import logging
 import mimetypes
@@ -39,8 +40,11 @@ from bridge.core.auth import (
     COMPANION_COOKIE_NAME,
     derive_companion_session_token,
     enforce_api_write_guard,
+    enforce_read_api_auth,
+    extract_request_token,
     has_valid_bridge_credentials,
     is_strict_local_auth_enabled,
+    should_issue_companion_cookie,
     verify_bridge_auth,
 )
 from bridge.core.formatting import (
@@ -59,7 +63,7 @@ from bridge.core.models import (
     _reset_extension_to_new_chat,
     _update_extension_conversation_meta,
 )
-from bridge.media_store import IMAGE_EXTS, MediaStore
+from bridge.media_store import IMAGE_EXTS, OPENABLE_MEDIA_EXTS, MediaStore
 from bridge.routes.media_stream import build_media_stream_router
 from bridge.slot_pool import SlotPool, SlotState, normalize_session_key
 from bridge.features.updater import (
@@ -487,24 +491,30 @@ async def _app_lifespan(_app: FastAPI):
                 continue
             ext = state.get_active_extension()
             for slot in idle_slots:
-                if slot.busy:
+                # Claim the slot lock first: checking `slot.busy` and closing later lets a new
+                # turn acquire the slot in between, and its fresh window would be killed.
+                if not state.slot_pool.try_claim_for_reap(slot):
                     continue
-                if ext is not None and (slot.window_id or slot.tab_id):
-                    try:
-                        await state.send_ext_request(
-                            ext,
-                            {
-                                "type": "CLOSE_SLOT_WINDOW",
-                                "slotId": slot.slot_id,
-                                "windowId": slot.window_id,
-                                "tabId": slot.tab_id,
-                            },
-                            timeout_s=10.0,
-                        )
-                    except Exception as exc:
-                        logger.debug("Idle slot %s close skipped: %s", slot.slot_id, exc)
-                state.slot_pool.release_secondary_slot(slot.slot_id)
-                logger.info("Reclaimed idle background slot %s (session=%s)", slot.slot_id, slot.session_key)
+                try:
+                    if ext is not None and (slot.window_id or slot.tab_id):
+                        try:
+                            await state.send_ext_request(
+                                ext,
+                                {
+                                    "type": "CLOSE_SLOT_WINDOW",
+                                    "slotId": slot.slot_id,
+                                    "windowId": slot.window_id,
+                                    "tabId": slot.tab_id,
+                                },
+                                timeout_s=10.0,
+                            )
+                        except Exception as exc:
+                            logger.debug("Idle slot %s close skipped: %s", slot.slot_id, exc)
+                    state.slot_pool.release_secondary_slot(slot.slot_id, claimed=True)
+                    logger.info("Reclaimed idle background slot %s (session=%s)", slot.slot_id, slot.session_key)
+                except Exception as exc:  # pragma: no cover - defensive
+                    state.slot_pool.finish_reap_claim(slot)
+                    logger.debug("Idle slot %s reap failed: %s", slot.slot_id, exc)
 
     usage_task = asyncio.create_task(_periodic_usage_loop())
     reap_task = asyncio.create_task(_periodic_slot_reap_loop())
@@ -534,6 +544,25 @@ def _companion_origins() -> List[str]:
 
 def _trusted_companion_origin(origin: str) -> bool:
     return origin in _companion_origins()
+
+
+def has_valid_bridge_credentials_ws(ws: WebSocket, expected_token: str) -> bool:
+    """WebSocket flavour of has_valid_bridge_credentials (headers + ?token= query + cookie)."""
+    if not expected_token:
+        return False
+    supplied = (ws.headers.get("x-goog-api-key") or "").strip()
+    if not supplied:
+        auth = ws.headers.get("authorization") or ""
+        if auth.lower().startswith("bearer "):
+            supplied = auth[7:].strip()
+    if not supplied:
+        supplied = (ws.query_params.get("token") or "").strip()
+    if supplied and hmac.compare_digest(supplied, expected_token):
+        return True
+    cookie_val = (ws.cookies.get(COMPANION_COOKIE_NAME) or "").strip()
+    if cookie_val:
+        return hmac.compare_digest(cookie_val, derive_companion_session_token(expected_token))
+    return False
 
 
 @app.middleware("http")
@@ -1074,6 +1103,11 @@ async def _ensure_slot_window(
     except Exception as exc:
         state.slot_pool.clear_window_binding(slot.slot_id)
         return False, (str(exc) or f"{exc.__class__.__name__} while opening {slot.slot_id}")
+    except asyncio.CancelledError:
+        # BaseException, so the branch above does not catch it. The half-created window must not
+        # keep the *previous* session's tab_id, otherwise the next reuse leaks that conversation.
+        state.slot_pool.forget_window_binding(slot.slot_id)
+        raise
 
     if not isinstance(resp, dict) or not resp.get("ok") or not resp.get("tabId"):
         state.slot_pool.clear_window_binding(slot.slot_id)
@@ -1309,7 +1343,7 @@ async def execute_web_turn(
                             ws_reconnect_grace_s,
                         )
                     if now_m - disconnected_since >= ws_reconnect_grace_s:
-                        state.session.last_failed_prompt = prompt_text
+                        slot_session.last_failed_prompt = prompt_text
                         err_txt = "Extension WebSocket disconnected mid-turn."
                         _record_terminal("disconnected", error=err_txt)
                         yield {"kind": "error", "code": "ws_disconnected", "error": err_txt}
@@ -1529,8 +1563,20 @@ async def execute_web_turn(
             state.active_turn = None
 
 
-async def perform_handoff(ext: ExtensionConnection) -> Tuple[bool, str, str]:
-    """Summarize current Gemini Web session, save handoff markdown, open fresh chat, reset counters."""
+async def perform_handoff(
+    ext: ExtensionConnection,
+    slot: Optional[SlotState] = None,
+) -> Tuple[bool, str, str]:
+    """Summarize current Gemini Web session, save handoff markdown, open fresh chat, reset counters.
+
+    Everything is routed through the *target slot*: a secondary slot must summarize, roll over
+    and seed its own tab/session, otherwise a `/handoff` issued from `slot_1` would silently
+    rewrite `slot_0`'s conversation while the caller reads the (still empty) brief of its own
+    slot session. The caller is expected to already hold ``slot.lock``.
+    """
+    state.slot_pool.sync_primary_refs(state.turn_lock, state.session)
+    target_slot = slot or state.slot_pool.primary
+    slot_session = target_slot.session
     ho = state.config.get("handoff") or {}
     handoff_prompt = str(
         ho.get("prompt")
@@ -1546,6 +1592,7 @@ async def perform_handoff(ext: ExtensionConnection) -> Tuple[bool, str, str]:
         apply_prefix=False,
         new_chat=False,
         count_in_session=False,
+        slot=target_slot,
     ):
         if ev["kind"] == "delta":
             summary_parts.append(ev["text"])
@@ -1563,8 +1610,9 @@ async def perform_handoff(ext: ExtensionConnection) -> Tuple[bool, str, str]:
     handoff_doc = (
         f"# Gemini Web Session Handoff ({stamp})\n\n"
         f"- Profile: `{state.active_profile_id()}`\n"
-        f"- Previous turns: {state.session.turn_count}\n"
-        f"- Previous est tokens: ~{state.session.total_est_tokens():,}\n\n"
+        f"- Slot: `{target_slot.slot_id}`\n"
+        f"- Previous turns: {slot_session.turn_count}\n"
+        f"- Previous est tokens: ~{slot_session.total_est_tokens():,}\n\n"
         f"---\n\n"
         f"{final_summary}\n"
     )
@@ -1573,16 +1621,25 @@ async def perform_handoff(ext: ExtensionConnection) -> Tuple[bool, str, str]:
     # Open a fresh chat to clear DOM bloat & reset context counters
     handoff_url = ""
     try:
-        new_resp = await state.send_ext_request(ext, {"type": "NEW_CHAT"}, timeout_s=20.0)
+        new_payload: Dict[str, Any] = {"type": "NEW_CHAT"}
+        if not target_slot.is_primary and target_slot.tab_id:
+            new_payload["tabId"] = target_slot.tab_id
+            new_payload["slotId"] = target_slot.slot_id
+        new_resp = await state.send_ext_request(ext, new_payload, timeout_s=20.0)
         if isinstance(new_resp, dict) and new_resp.get("url"):
             handoff_url = str(new_resp["url"])
     except Exception as exc:
         logger.warning("NEW_CHAT after handoff returned warning: %s", exc)
 
-    _reset_extension_to_new_chat(ext, handoff_url)
-    state.session.reset()
-    state.session.pending_handoff_brief = final_summary
-    state.session.last_handoff_path = str(handoff_file.resolve())
+    if target_slot.is_primary:
+        _reset_extension_to_new_chat(ext, handoff_url)
+    else:
+        target_slot.url = handoff_url or target_slot.url
+        target_slot.conversation_id = ""
+        target_slot.conversation_title = "New Chat"
+    slot_session.reset()
+    slot_session.pending_handoff_brief = final_summary
+    slot_session.last_handoff_path = str(handoff_file.resolve())
     await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
     return True, final_summary, str(handoff_file.resolve())
 
@@ -1876,15 +1933,25 @@ async def stream_turn_chunks(
             return
         else:
             try:
-                read_only_mode = state.turn_lock.locked()
-                open_payload: Dict[str, Any] = {"type": "OPEN_CONVERSATION", "target": target_chat}
+                # A history switch mutates the live browser tab and the session counters, so it must
+                # serialize against a concurrent generation on the same slot. When the lock is held
+                # (this very turn is running inside slot_0) we fall back to a read-only inspection
+                # instead of silently racing the active Task.
+                switch_lock = state.turn_lock if state.slot_pool.primary.lock is state.turn_lock else state.slot_pool.primary.lock
+                read_only_mode = state.turn_lock.locked() or switch_lock.locked()
                 if read_only_mode:
-                    open_payload["readOnly"] = True
-                resp = await state.send_ext_request(
-                    ext,
-                    open_payload,
-                    timeout_s=35.0,
-                )
+                    resp = await state.send_ext_request(
+                        ext,
+                        {"type": "OPEN_CONVERSATION", "target": target_chat, "readOnly": True},
+                        timeout_s=35.0,
+                    )
+                else:
+                    async with switch_lock:
+                        resp = await state.send_ext_request(
+                            ext,
+                            {"type": "OPEN_CONVERSATION", "target": target_chat},
+                            timeout_s=35.0,
+                        )
                 if resp.get("ok"):
                     item = resp.get("item") or {}
                     if not read_only_mode:
@@ -2133,7 +2200,7 @@ async def stream_turn_chunks(
         # 5) /handoff or /handoff <next_prompt>
         elif directive.command == "handoff":
             yield build_gemini_chunk("> [Handoff: summarizing current chat before rolling over...]\n\n", model_version=model_alias)
-            ok, summary_or_err, handoff_path = await perform_handoff(ext)
+            ok, summary_or_err, handoff_path = await perform_handoff(ext, slot)
             if not ok:
                 yield build_gemini_chunk(f"**Handoff failed:** {summary_or_err}", finish_reason="STOP", model_version=model_alias)
                 return
@@ -2705,11 +2772,32 @@ async def extension_websocket(ws: WebSocket) -> None:
 
 
 @app.get("/")
-async def companion_index() -> FileResponse:
+async def companion_index(request: Request) -> FileResponse:
     index_file = STATIC_DIR / "index.html"
     if not index_file.exists():
         raise HTTPException(status_code=404, detail="Companion UI not built yet.")
     resp = FileResponse(str(index_file))
+    # The gwb_session cookie is equivalent to the API key, so it must never be handed to an
+    # unauthenticated remote client. In strict mode (or on a non-loopback bind) the operator has
+    # to obtain it explicitly through POST /api/companion/session with the bridge token.
+    if should_issue_companion_cookie(request, state.config):
+        resp.set_cookie(
+            key=COMPANION_COOKIE_NAME,
+            value=derive_companion_session_token(state.token),
+            httponly=True,
+            samesite="strict",
+            path="/",
+        )
+    return resp
+
+
+@app.post("/api/companion/session")
+async def api_companion_session(request: Request) -> JSONResponse:
+    """Explicitly exchange the bridge API key for the Companion HttpOnly session cookie."""
+    supplied = extract_request_token(request)
+    if not supplied or not hmac.compare_digest(supplied, state.token):
+        raise HTTPException(status_code=401, detail="Invalid or missing bridge API key.")
+    resp = JSONResponse({"ok": True})
     resp.set_cookie(
         key=COMPANION_COOKIE_NAME,
         value=derive_companion_session_token(state.token),
@@ -2754,6 +2842,11 @@ async def serve_media(filename: str, request: Request) -> FileResponse:
 
 @app.websocket("/ws/companion")
 async def companion_websocket(ws: WebSocket) -> None:
+    # A missing Origin header is what a non-browser (or a rebound DNS name) looks like, so in
+    # strict mode require an explicit token/cookie instead of letting it straight through.
+    if is_strict_local_auth_enabled(state.config) and not has_valid_bridge_credentials_ws(ws, state.token):
+        await ws.close(code=1008)
+        return
     origin = ws.headers.get("origin")
     if origin and not _trusted_companion_origin(origin):
         await ws.close(code=1008)
@@ -2869,7 +2962,8 @@ async def api_reload_extension() -> JSONResponse:
 
 
 @app.get("/api/state")
-async def api_state() -> JSONResponse:
+async def api_state(request: Request) -> JSONResponse:
+    enforce_read_api_auth(request, state.token, state.config)
     return JSONResponse(state.snapshot())
 
 
@@ -2931,16 +3025,28 @@ async def api_switch_profile(request: Request) -> JSONResponse:
         raise HTTPException(status_code=400, detail="Expected JSON object.")
     profile_id = str(body.get("id") or "").strip()
     launch_browser = bool(body.get("launch", True))
+    state.slot_pool.sync_primary_refs(state.turn_lock, state.session)
     if state.turn_lock.locked():
         raise HTTPException(status_code=409, detail="Wait for the current response before switching accounts.")
+    # Busy secondary slots are still driving tabs of the *old* account, so the switch must not
+    # pretend it succeeded while they keep generating in the previous profile.
+    if state.slot_pool.any_busy():
+        raise HTTPException(
+            status_code=409,
+            detail="Wait for all background sessions to finish before switching accounts.",
+        )
     profiles = state.config.get("profiles") or {}
     items = profiles.get("items") or {}
     if profile_id not in items:
         raise HTTPException(status_code=404, detail=f"Unknown profile '{profile_id}'.")
 
     if profile_id != state.active_profile_id():
-        # Reset session metrics & pending handoff brief so context never leaks across accounts.
+        # Reset session metrics & pending handoff brief so context never leaks across accounts,
+        # and drop every secondary slot: their windows/tabs belong to the previous account.
         state.session = SessionMetrics()
+        dropped = state.slot_pool.purge_secondary_slots()
+        if dropped:
+            logger.info("Dropped %d secondary slot(s) on profile switch: %s", len(dropped), ",".join(dropped))
     profiles["active"] = profile_id
     state.config["profiles"] = profiles
     (PROFILES_DIR / profile_id).mkdir(parents=True, exist_ok=True)
@@ -3425,6 +3531,35 @@ _ALLOWED_WSL_WIN_OPS = {
 _ALLOWED_WSL_BROWSER_EXES = {"msedge.exe", "chrome.exe"}
 _ALLOWED_WSL_WINDOW_STYLES = {"Normal", "Minimized", "Maximized", "Hidden"}
 
+# A browser executable may only be launched from its real install location. Checking just the
+# file name let any %TEMP%\msedge.exe be started with arbitrary arguments.
+_ALLOWED_BROWSER_EXE_DIRS = (
+    "program files\\microsoft\\edge\\application",
+    "program files (x86)\\microsoft\\edge\\application",
+    "program files\\google\\chrome\\application",
+    "program files (x86)\\google\\chrome\\application",
+)
+# Per-user Chrome install: <drive>:\Users\<name>\AppData\Local\Google\Chrome\Application
+_ALLOWED_BROWSER_EXE_USER_RE = re.compile(
+    r"^users\\[^\\]+\\appdata\\local\\google\\chrome\\application\\[^\\]+\.exe$"
+)
+
+
+def _is_trusted_browser_exe_path(exe: str) -> bool:
+    """Return True when `exe` lives in a well-known Edge/Chrome install directory."""
+    norm = _norm_win_path(exe).lstrip("\\")
+    if not norm or len(norm) < 4 or norm[1] != ":" or norm[2] != "\\":
+        return False
+    rel = norm[3:]
+    # Reject traversal before comparing: "...\Application\..\..\Temp\msedge.exe" is not trusted.
+    if ".." in rel.split("\\"):
+        return False
+    for suffix in _ALLOWED_BROWSER_EXE_DIRS:
+        prefix = suffix + "\\"
+        if rel.startswith(prefix) and "\\" not in rel[len(prefix):]:
+            return True
+    return bool(_ALLOWED_BROWSER_EXE_USER_RE.match(rel))
+
 
 def _norm_win_path(raw: str) -> str:
     cleaned = raw.strip().replace("/", "\\")
@@ -3482,6 +3617,11 @@ def _validate_wsl_win_op(body: Dict[str, Any], wsl_proc_mod: Any) -> Dict[str, A
         exe_name = exe.replace("/", "\\").rsplit("\\", 1)[-1].lower()
         if exe_name not in _ALLOWED_WSL_BROWSER_EXES:
             raise HTTPException(status_code=400, detail=f"Disallowed browser executable: {exe_name}")
+        if not _is_trusted_browser_exe_path(exe):
+            raise HTTPException(
+                status_code=400,
+                detail="Browser executable must live in a trusted Edge/Chrome install directory.",
+            )
         win_style = str(body.get("window_style") or "Normal").strip() or "Normal"
         if win_style not in _ALLOWED_WSL_WINDOW_STYLES:
             raise HTTPException(status_code=400, detail=f"Invalid window_style: {win_style}")
@@ -3531,6 +3671,10 @@ def _validate_wsl_win_op(body: Dict[str, Any], wsl_proc_mod: Any) -> Dict[str, A
             return {"op": "open_path", "path": target}
         media_win_root = wsl_proc_mod.wsl_to_windows_path(MEDIA_DIR)
         if media_win_root and _is_win_subpath(target, media_win_root):
+            # Same inert-type whitelist as POST /api/media/open: never hand a script or
+            # executable payload from MEDIA_DIR to the Windows default handler.
+            if Path(target.replace("\\", "/")).suffix.lower() not in OPENABLE_MEDIA_EXTS:
+                raise HTTPException(status_code=400, detail="File type is not openable.")
             return {"op": "open_path", "path": target}
         raise HTTPException(status_code=400, detail="open_path is restricted to the local Companion URL or bridge media files.")
 
@@ -3588,11 +3732,16 @@ async def api_restore_slot_session(request: Request) -> JSONResponse:
         if conv_id and ext.conversation_id == conv_id:
             return JSONResponse({"ok": True, "restored": True, "slot_id": "slot_0", "already_open": True})
         try:
-            resp = await state.send_ext_request(
-                ext,
-                {"type": "OPEN_CONVERSATION", "target": conv_id or conv_url},
-                timeout_s=20.0,
-            )
+            # Opening a conversation replaces the live tab, so serialize it against a turn that
+            # may start right after the `locked()` probe above.
+            async with state.turn_lock:
+                if conv_id and ext.conversation_id == conv_id:
+                    return JSONResponse({"ok": True, "restored": True, "slot_id": "slot_0", "already_open": True})
+                resp = await state.send_ext_request(
+                    ext,
+                    {"type": "OPEN_CONVERSATION", "target": conv_id or conv_url},
+                    timeout_s=20.0,
+                )
             if resp.get("ok"):
                 item = resp.get("item") or {}
                 _update_extension_conversation_meta(
@@ -3633,24 +3782,30 @@ async def api_close_slot(slot_id: str, request: Request) -> JSONResponse:
         return JSONResponse({"ok": False, "error": f"Unknown slot: {slot_id}"}, status_code=404)
     if slot.is_primary:
         return JSONResponse({"ok": False, "error": "Cannot close primary slot_0."}, status_code=400)
-    if slot.busy:
+    # Claim the slot lock before touching the window: a plain `slot.busy` check would let a new
+    # turn grab the slot between the check and CLOSE_SLOT_WINDOW, killing its fresh window.
+    if not state.slot_pool.try_claim_for_reap(slot):
         return JSONResponse({"ok": False, "error": f"Slot {slot_id} is currently busy."}, status_code=409)
-    ext = state.get_active_extension()
-    if ext is not None and (slot.window_id or slot.tab_id):
-        try:
-            await state.send_ext_request(
-                ext,
-                {
-                    "type": "CLOSE_SLOT_WINDOW",
-                    "slotId": slot.slot_id,
-                    "windowId": slot.window_id,
-                    "tabId": slot.tab_id,
-                },
-                timeout_s=10.0,
-            )
-        except Exception:
-            pass
-    state.slot_pool.release_secondary_slot(slot_id)
+    try:
+        ext = state.get_active_extension()
+        if ext is not None and (slot.window_id or slot.tab_id):
+            try:
+                await state.send_ext_request(
+                    ext,
+                    {
+                        "type": "CLOSE_SLOT_WINDOW",
+                        "slotId": slot.slot_id,
+                        "windowId": slot.window_id,
+                        "tabId": slot.tab_id,
+                    },
+                    timeout_s=10.0,
+                )
+            except Exception:
+                pass
+        state.slot_pool.release_secondary_slot(slot_id, claimed=True)
+    except Exception as exc:  # pragma: no cover - defensive
+        state.slot_pool.finish_reap_claim(slot)
+        logger.debug("Close slot %s failed: %s", slot_id, exc)
     await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
     return JSONResponse({"ok": True, "closed": slot_id, "slots": state.slot_pool.snapshot()})
 
@@ -3693,12 +3848,19 @@ async def api_stop_turn(request: Request) -> JSONResponse:
     clicked = False
     if ext is not None and (stop_all or target_slot is not None):
         try:
-            stop_payload: Dict[str, Any] = {"type": "STOP_TURN"}
-            if target_slot is not None and not target_slot.is_primary and target_slot.tab_id:
-                stop_payload["tabId"] = target_slot.tab_id
-                stop_payload["slotId"] = target_slot.slot_id
-            resp = await state.send_ext_request(ext, stop_payload, timeout_s=5.0)
-            clicked = bool(resp.get("clickedStop"))
+            # `{"all": true}` must stop *every* browser tab too. Sending a single unscoped
+            # STOP_TURN only aborts slot_0 and leaves background slots generating forever, even
+            # though their server-side queues were already terminated.
+            stop_targets: List[Optional[SlotState]] = (
+                list(state.slot_pool.slots.values()) if stop_all else [target_slot]
+            )
+            for stop_target in stop_targets:
+                stop_payload: Dict[str, Any] = {"type": "STOP_TURN"}
+                if stop_target is not None and not stop_target.is_primary and stop_target.tab_id:
+                    stop_payload["tabId"] = stop_target.tab_id
+                    stop_payload["slotId"] = stop_target.slot_id
+                resp = await state.send_ext_request(ext, stop_payload, timeout_s=5.0)
+                clicked = clicked or bool(resp.get("clickedStop"))
         except Exception:
             pass
 
@@ -3758,7 +3920,7 @@ async def api_handoff() -> JSONResponse:
     if state.turn_lock.locked():
         raise HTTPException(status_code=429, detail="Busy generating another turn.")
     async with state.turn_lock:
-        ok, summary_or_err, handoff_path = await perform_handoff(ext)
+        ok, summary_or_err, handoff_path = await perform_handoff(ext, state.slot_pool.primary)
     return JSONResponse(
         {
             "ok": ok,
@@ -3771,7 +3933,8 @@ async def api_handoff() -> JSONResponse:
 
 
 @app.get("/api/media")
-async def api_list_media() -> JSONResponse:
+async def api_list_media(request: Request) -> JSONResponse:
+    enforce_read_api_auth(request, state.token, state.config)
     return JSONResponse({"items": state.media_store.list_media()})
 
 
@@ -3784,6 +3947,7 @@ async def api_conversation_progress(
     open_if_closed: bool = True,
     session: str = "",
 ) -> JSONResponse:
+    enforce_read_api_auth(request, state.token, state.config)
     req_session = (session or request.headers.get("x-bridge-session") or "").strip()
     report = await query_conversation_progress(
         target=target,
@@ -3796,6 +3960,7 @@ async def api_conversation_progress(
 
 @app.get("/api/files/remote")
 async def api_list_remote_files(request: Request, session: str = "") -> JSONResponse:
+    enforce_read_api_auth(request, state.token, state.config)
     ext = state.get_active_extension()
     if not ext:
         raise HTTPException(status_code=503, detail="Extension not connected.")
@@ -4120,9 +4285,11 @@ async def api_chat_send(request: Request) -> JSONResponse:
 async def api_open_media(request: Request) -> JSONResponse:
     body = await _read_optional_json(request)
     filename = str(body.get("filename") or "")
-    target = state.media_store.resolve_safe_path(filename)
+    # Only inert, previewable types may be handed to the OS default handler: a .bat/.exe/
+    # .ps1/.lnk that Gemini Web dropped into MEDIA_DIR must never be executed this way.
+    target = state.media_store.resolve_openable_path(filename)
     if not target:
-        raise HTTPException(status_code=404, detail="Media file not found.")
+        raise HTTPException(status_code=400, detail="File type is not openable.")
     ok, err = await asyncio.to_thread(open_local_path, target)
     if ok:
         return JSONResponse({"ok": True})

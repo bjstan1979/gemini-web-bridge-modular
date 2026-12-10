@@ -192,7 +192,7 @@ if ($OffScreen) {
 $browserArgs += "https://gemini.google.com/app"
 function Quote-Arg {
     param([string]$a)
-    return '"' + $a.Replace('"', '\\"') + '"'
+    return '"' + $a.Replace('"', '\"') + '"'
 }
 $quotedBrowserArgs = @()
 foreach ($a in $browserArgs) { $quotedBrowserArgs += Quote-Arg $a }

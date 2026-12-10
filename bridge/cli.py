@@ -3564,6 +3564,29 @@ def _resolve_non_interactive_prompt(prompt_arg: Optional[str], stdin_is_tty: boo
     return _split_non_interactive_prompt(prompt_arg, stdin_is_tty, stdin_text)[0]
 
 
+def _prepare_non_interactive_prompt(
+    merged: str,
+    human_typed: str,
+    piped: Optional[str],
+    cwd: Path,
+) -> Tuple[str, bool]:
+    """Return ``(prompt_to_send, expand_mentions)`` for non-interactive ``-p`` mode.
+
+    Only text the human typed as the ``-p`` argument may trigger ``@file:``/``@git``
+    expansion. Piped stdin is untrusted input (a diff, a log, another tool's output), so it
+    must never be expanded: ``@file:/etc/passwd`` inside it would otherwise be read and sent
+    upstream to the model.
+    """
+    if not human_typed:
+        return merged, False
+    if not piped:
+        return merged, True
+    # Mixed mode: expand only the typed part here, then disable expansion inside
+    # stream_plain so the piped block stays verbatim.
+    expanded_typed = expand_prompt_mentions(human_typed, cwd).prompt
+    return f"{expanded_typed}\n\n---\n[Piped Stdin]\n{piped}", False
+
+
 def _split_non_interactive_prompt(
     prompt_arg: Optional[str], stdin_is_tty: bool, stdin_text: str
 ) -> Tuple[Optional[str], str, Optional[str]]:
@@ -3672,10 +3695,9 @@ def main() -> int:
         if non_interactive_prompt is not None:
             # Only text the human explicitly typed as the -p argument may
             # trigger @file:/@git expansion. Piped stdin is untrusted.
-            prompt_to_send = non_interactive_prompt
-            if human_typed and piped:
-                expanded_typed = expand_prompt_mentions(human_typed, Path.cwd()).prompt
-                prompt_to_send = f"{expanded_typed}\n\n---\n[Piped Stdin]\n{piped}"
+            prompt_to_send, expand_mentions = _prepare_non_interactive_prompt(
+                non_interactive_prompt, human_typed, piped, Path.cwd()
+            )
             return stream_plain(
                 client,
                 base_url,
@@ -3683,7 +3705,7 @@ def main() -> int:
                 prompt_to_send,
                 json_output=args.json_output,
                 timeout_s=timeout_s,
-                expand_mentions=bool(human_typed),
+                expand_mentions=expand_mentions,
             )
         return run_tui(client, base_url, token, session_key=session_key, fresh=args.fresh_workspace)
 
