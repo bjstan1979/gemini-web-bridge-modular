@@ -28,6 +28,7 @@ if (-not $healthy) {
 }
 
 $env:GEMINI_BRIDGE_ROOT = $Root
+$env:PYTHONPATH = "$Root$([IO.Path]::PathSeparator)$env:PYTHONPATH"
 $env:PYTHONUTF8 = "1"
 & $VenvPython -m bridge.cli @args
 exit $LASTEXITCODE

@@ -51,7 +51,13 @@ if (-not $health) {
 
 # 2. Ensure dedicated Gemini browser engine is running & connected
 $activeProfile = if ($cfg.profiles -and $cfg.profiles.active) { [string]$cfg.profiles.active } else { "default" }
-$profileDir = Join-Path (Join-Path $Root "profiles") $activeProfile
+$profilesRoot = if ($cfg.profiles -and $cfg.profiles.root_dir) {
+    $configuredRoot = [string]$cfg.profiles.root_dir
+    if ([System.IO.Path]::IsPathRooted($configuredRoot)) { $configuredRoot } else { Join-Path $Root $configuredRoot }
+} else {
+    Join-Path $Root "profiles"
+}
+$profileDir = Join-Path $profilesRoot $activeProfile
 $engineRunning = $false
 try {
     $profileDirRe = [regex]::Escape($profileDir) + '(?=["\s]|$)'
@@ -84,6 +90,14 @@ try {
     $req.Timeout = 5000
     $bytes = [System.Text.Encoding]::UTF8.GetBytes('{"action":"hide"}')
     $req.ContentLength = $bytes.Length
+    $visibilityToken = if ($env:GWB_TOKEN) { [string]$env:GWB_TOKEN } else { "" }
+    if (-not $visibilityToken -and (Test-Path (Join-Path $Root "secrets.json"))) {
+        try {
+            $visibilitySecrets = Get-Content -Raw -Encoding UTF8 (Join-Path $Root "secrets.json") | ConvertFrom-Json
+            $visibilityToken = [string]$visibilitySecrets.bridge_token
+        } catch {}
+    }
+    if ($visibilityToken) { $req.Headers.Add("x-goog-api-key", $visibilityToken) }
     $st = $req.GetRequestStream()
     $st.Write($bytes, 0, $bytes.Length)
     $st.Close()
@@ -93,7 +107,7 @@ try {
 
 # 3. Companion mini-window is now opened on demand from CLI via `/ui` (or pass -WithCompanion)
 if ($WithCompanion -and -not $NoCompanion) {
-    $compDir = Join-Path $Root "profiles\_companion"
+    $compDir = Join-Path $profilesRoot "_companion"
     $compRunning = $false
     try {
         $cprocs = Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" -ErrorAction SilentlyContinue | Where-Object {

@@ -41,5 +41,6 @@ if ! curl --noproxy '*' -fsS --max-time 2 "${BASE_URL}/api/health" >/dev/null 2>
 fi
 
 export GEMINI_BRIDGE_ROOT="$ROOT"
+export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONUTF8=1
 exec "$VENV_PYTHON" -m bridge.cli "$@"

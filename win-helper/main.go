@@ -33,6 +33,7 @@ var (
 	procGetWindowRect            = modUser32.NewProc("GetWindowRect")
 	procSetForegroundWindow      = modUser32.NewProc("SetForegroundWindow")
 	procIsWindowVisible          = modUser32.NewProc("IsWindowVisible")
+	procIsIconic                 = modUser32.NewProc("IsIconic")
 	procGetWindowLongPtrW        = modUser32.NewProc("GetWindowLongPtrW")
 	procSetWindowLongPtrW        = modUser32.NewProc("SetWindowLongPtrW")
 	procGetWindowTextLengthW     = modUser32.NewProc("GetWindowTextLengthW")
@@ -50,6 +51,8 @@ var (
 	procProcess32FirstW           = modKernel32.NewProc("Process32FirstW")
 	procProcess32NextW            = modKernel32.NewProc("Process32NextW")
 	procOpenProcess               = modKernel32.NewProc("OpenProcess")
+	procTerminateProcess          = modKernel32.NewProc("TerminateProcess")
+	procWaitForSingleObject       = modKernel32.NewProc("WaitForSingleObject")
 	procReadProcessMemory         = modKernel32.NewProc("ReadProcessMemory")
 	procCloseHandle               = modKernel32.NewProc("CloseHandle")
 	procGetCurrentThreadId        = modKernel32.NewProc("GetCurrentThreadId")
@@ -61,9 +64,13 @@ const (
 	th32csSnapProcess = 0x00000002
 	processQueryLimit = 0x1000
 	processVmRead     = 0x0010
+	processTerminate  = 0x0001
+	waitTimeout       = 0xFFFFFFFF
+	waitObject0       = 0x00000000
 
 	gwlStyle       = ^uintptr(15) // -16
 	gwlExStyle     = ^uintptr(19) // -20
+	isIconic       = 2
 	wsCaption      = 0x00C00000
 	wsExToolWindow = 0x00000080
 	wsExAppWindow  = 0x00040000
@@ -172,12 +179,17 @@ func readProcessCommandLine(pid uint32) string {
 		return ""
 	}
 
-	buf := make([]uint16, cmdUS.Length/2)
+	bufLen := int(cmdUS.Length / 2)
+	if bufLen < 1 {
+		return ""
+	}
+	buf := make([]uint16, bufLen)
+	readLen := bufLen * 2 // ReadProcessMemory takes a byte count; never exceed the buffer.
 	r3, _, _ := procReadProcessMemory.Call(
 		h,
 		cmdUS.Buffer,
 		uintptr(unsafe.Pointer(&buf[0])),
-		uintptr(cmdUS.Length),
+		uintptr(readLen),
 		uintptr(unsafe.Pointer(&readBytes)),
 	)
 	if r3 == 0 {
@@ -190,12 +202,18 @@ func readProcessCommandLine(pid uint32) string {
 // Handles both the quoted and unquoted forms and trims trailing separators so callers can
 // compare the scope exactly instead of relying on substring tricks.
 func extractUserDataDir(cmd string) string {
-	lower := strings.ToLower(cmd)
-	i := strings.Index(lower, "--user-data-dir=")
+	marker := "--user-data-dir="
+	i := -1
+	for j := 0; j+len(marker) <= len(cmd); j++ {
+		if strings.EqualFold(cmd[j:j+len(marker)], marker) {
+			i = j
+			break
+		}
+	}
 	if i < 0 {
 		return ""
 	}
-	rest := cmd[i+len("--user-data-dir="):]
+	rest := cmd[i+len(marker):]
 	if strings.HasPrefix(rest, "\"") {
 		rest = rest[1:]
 		if j := strings.Index(rest, "\""); j >= 0 {
@@ -410,7 +428,8 @@ func handleVisibility(profileDir string, profilesRoot string, action string) map
 		var r rect
 		procGetWindowRect.Call(h, uintptr(unsafe.Pointer(&r)))
 		vis, _, _ := procIsWindowVisible.Call(h)
-		if vis == 0 || r.Left <= -10000 || r.Top <= -10000 {
+		mini, _, _ := procIsIconic.Call(h)
+		if vis == 0 || mini != 0 || r.Left <= -2400 || r.Top <= -2400 {
 			isHidden = true
 			break
 		}
@@ -483,7 +502,52 @@ func handleStopBrowsers(profileDir string, profilesRoot string) map[string]any {
 	for _, h := range hwnds {
 		procPostMessageW.Call(h, wmClose, 0, 0)
 	}
-	return map[string]any{"ok": true, "closed_windows": len(hwnds), "pids": pids}
+
+	// Hold terminate-capable handles: waiting on a handle avoids PID reuse races,
+	// and inaccessible handles are treated as already gone (no false force-kills).
+	type browserProc struct {
+		pid    uint32
+		handle uintptr
+	}
+	handles := []browserProc{}
+	for _, pid := range pids {
+		h, _, _ := procOpenProcess.Call(uintptr(processTerminate), 0, uintptr(pid))
+		if h != 0 {
+			handles = append(handles, browserProc{pid: pid, handle: h})
+		}
+	}
+	defer func() {
+		for _, p := range handles {
+			procCloseHandle.Call(p.handle)
+		}
+	}()
+
+	// Give WM_CLOSE up to ~3s to close the windows/processes gracefully.
+	for i := 0; i < 30; i++ {
+		remaining := false
+		for _, p := range handles {
+			wait, _, _ := procWaitForSingleObject.Call(p.handle, uintptr(uint32(100)))
+			if uint32(wait) == waitTimeout {
+				remaining = true
+			}
+		}
+		if !remaining {
+			return map[string]any{"ok": true, "closed_windows": len(hwnds), "pids": pids, "force_killed": []uint32{}}
+		}
+	}
+
+	forceKilled := []uint32{}
+	for _, p := range handles {
+		wait, _, _ := procWaitForSingleObject.Call(p.handle, 0)
+		if uint32(wait) == waitObject0 {
+			continue
+		}
+		r, _, _ := procTerminateProcess.Call(p.handle, 1)
+		if r != 0 {
+			forceKilled = append(forceKilled, p.pid)
+		}
+	}
+	return map[string]any{"ok": true, "closed_windows": len(hwnds), "pids": pids, "force_killed": forceKilled}
 }
 
 func getForegroundHwnd() int64 {
