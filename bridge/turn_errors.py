@@ -7,9 +7,9 @@ text chunk with ``finishReason=STOP`` and an HTTP 200::
 
 Clients that only look at the HTTP status therefore see a normal answer. Before this module
 existed, both the plain CLI (``stream_plain``) and the TUI SSE reader recorded such a turn as
-successful (``rc=0``) — which silently disabled ``/goal``'s consecutive-error circuit breaker
-and kept re-sending prompts into an account Google was already limiting. Keeping the marker
-and the code list in one dependency-free module lets every client agree on what a failure is.
+successful (``rc=0``), so any caller driving repeated turns kept re-sending prompts into an
+account Google was already limiting. Keeping the marker and the code list in one
+dependency-free module lets every client agree on what a failure is.
 
 Codes:
 

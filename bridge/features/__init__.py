@@ -13,19 +13,6 @@ from .checkpoint import (
 )
 from .context_inject import MentionResult, collect_git_context, expand_prompt_mentions
 from .custom_commands import CustomCommand, discover_custom_commands
-from .goal_runner import (
-    DONE_MARKER,
-    GoalConfig,
-    GoalState,
-    GoalTurnRecord,
-    latest_resumable_goal,
-    list_goals,
-    load_goal,
-    parse_goal_args,
-    run_goal_loop,
-    run_verify_command,
-    save_goal_state,
-)
 from .memory import (
     ProjectMemory,
     find_project_memory,
@@ -50,8 +37,7 @@ from .updater import (
 )
 
 V11_SLASH_COMMANDS = [
-    ("/goal", "启动自主长任务闭环 (/goal <目标> [--verify \"命令\"] [--max 12] | status | list | resume)"),
-    ("/plan", "只读规划模式 (/plan <任务> 产出方案 -> /plan run 执行 或 /plan goal 转长任务)"),
+    ("/plan", "只读规划模式 (/plan <任务> 产出方案 -> /plan run 执行)"),
     ("/review", "一键审查当前 Git 未提交改动 (/review [关注重点])"),
     ("/checkpoint", "Git 安全快照管理 (/checkpoint save [备注] | list | restore <id>)"),
     ("/init", "扫描当前项目生成 GEMINI.md 持久记忆文件 (/init [--force])"),
@@ -65,11 +51,7 @@ __all__ = [
     "APP_VERSION",
     "CheckpointInfo",
     "CustomCommand",
-    "DONE_MARKER",
     "FeatureRouter",
-    "GoalConfig",
-    "GoalState",
-    "GoalTurnRecord",
     "MIN_EXTENSION_VERSION",
     "MentionResult",
     "PlanState",
@@ -89,19 +71,12 @@ __all__ = [
     "init_project_memory",
     "is_extension_outdated",
     "is_newer_version",
-    "latest_resumable_goal",
     "list_checkpoints",
-    "list_goals",
-    "load_goal",
     "load_project_memory",
-    "parse_goal_args",
     "parse_semver",
     "read_cached_update_status",
     "restore_checkpoint",
-    "run_goal_loop",
     "run_safe_update",
-    "run_verify_command",
-    "save_goal_state",
     "start_background_update_check",
     "wrap_prompt_with_memory",
 ]

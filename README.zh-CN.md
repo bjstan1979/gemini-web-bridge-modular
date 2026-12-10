@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/No%20Cookie%20Scraping-Not%20a%20Reverse%20Proxy-14b8a6" alt="Not a Reverse Proxy" />
 </p>
 
-> 把你的 **Gemini 网页端订阅**（`https://gemini.google.com/app`）变成现代化、零 API 额外计费的本地终端 CLI —— 原生支持 **`/goal` 长任务闭环**、**Task 自主任务模式**、**思考轨迹查看**、**One-Dark 语法高亮流式输出**、**彻底隐身的后台浏览器**、**本机 OpenAI 兼容适配** 与 **可插拔任意 MCP 工具**。
+> 把你的 **Gemini 网页端订阅**（`https://gemini.google.com/app`）变成现代化、零 API 额外计费的本地终端 CLI —— 原生支持 **Task 自主任务模式**、**思考轨迹查看**、**One-Dark 语法高亮流式输出**、**彻底隐身的后台浏览器**、**本机 OpenAI 兼容适配** 与 **可插拔任意 MCP 工具**。
 
 ---
 
@@ -167,10 +167,9 @@ cd gemini-web-bridge-cli
 
 | 指令 / 快捷键 | 分类 | 功能说明 |
 | --- | --- | --- |
-| **`/goal <目标>`** | 长任务 | 启动多轮自主长任务闭环（支持 `--verify "<命令>"` 证据验收、`--max N`、自动 `/handoff`、配额低水位暂停、`STEERING.md` 中途纠偏、`/goal resume` 断点续跑） |
-| **`/plan <任务>`** | 规划 | 只读规划模式：先输出编号实现方案不改文件；确认后输 `/plan run` 执行，或 `/plan goal` 直接转入 `/goal` 闭环 |
+| **`/plan <任务>`** | 规划 | 只读规划模式：先输出编号实现方案不改文件；确认后输 `/plan run` 执行 |
 | **`/review [重点]`** | 审查 | 一键抓取当前 Git 未提交 Diff 送入 Gemini 进行代码审查 |
-| **`/checkpoint`** | 快照 | 非侵入 Git 安全快照管理（`/checkpoint save [备注]`、`list`、`restore <id>`）；`/goal` 启动前默认自动打快照 |
+| **`/checkpoint`** | 快照 | 非侵入 Git 安全快照管理（`/checkpoint save [备注]`、`list`、`restore <id>`） |
 | **`/init`** / **`/memory`** | 记忆 | `/init` 扫描仓库生成 `GEMINI.md`；新会话首轮自动加载 `GEMINI.md`/`AGENTS.md`（可用 `/memory on\|off` 开关） |
 | **`/commands`** | 扩展 | 自动加载 `<当前目录>/.gemini-bridge/commands/*.md` 自定义斜杠命令（支持 `$ARGUMENTS` 参数替换），实时注册到 `/` 菜单 |
 | **`/reload`** | 升级 | 一键热重载浏览器扩展（调用 `chrome.runtime.reload`），无需打开 `edge://extensions` |
@@ -301,8 +300,8 @@ flowchart LR
 
 > **⚠️ 账号与风控风险提示（请务必阅读）**
 > - 本项目**不是反代、不抓 Cookie、不走第三方中转**，仅在本机 `127.0.0.1` 驱动你本人登录的官方网页。
-> - 但**浏览器自动化本身处于 Google 服务条款的灰色地带**。如果你滥用 `/goal` 无人值守 24 小时高频狂刷或并发轰炸，**仍可能触发人机验证（CAPTCHA）、临时限流甚至账号风控**。
-> - 为将行为控制在接近真人的温和节奏，`/goal` 已内置 3 重保护：**默认 3 秒轮间冷却**（`--cooldown`）、**默认 12 轮上限**（`--max`）、**官方剩余配额 ≤10% 自动暂停**（`--min-quota`）。请合理、节制使用，风险自负。
+> - 但**浏览器自动化本身处于 Google 服务条款的灰色地带**。高频无人值守的自动化**仍可能触发人机验证（CAPTCHA）、临时限流甚至账号风控**。
+> - 自主长任务闭环 `/goal` 已**移除**：桥接不再自行驱动无人值守的多轮链条。如果你用自己的脚本连续发多轮，请自行控制节奏并留意验证码/限流信号。
 
 - **关于原生 Tool Call 支持**：
   - **Gemini 网页端侧**：支持原生工具调用——在网页端挂载任意 MCP Connector（如 `local-shell-mcp`、GitHub MCP）后，模型会触发原生工具调用卡片并由扩展自动放行。
@@ -316,7 +315,7 @@ flowchart LR
 - `profiles/` *（含 Google 登录 Cookie，**切勿提交**）*
 - `secrets.json` 与 `extension/src/shared/bridge-bootstrap.js` *（本地随机鉴权 Token）*
 - `config.json` *（含个人 MCP 名称与自定义前缀，仓库只提交 `config.example.json`）*
-- `logs/`、`media/`、`handoffs/`、`goals/`、`venv/`、`*.lnk`
+- `logs/`、`media/`、`handoffs/`、`venv/`、`*.lnk`
 
 ---
 

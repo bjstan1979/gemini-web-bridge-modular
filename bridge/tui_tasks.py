@@ -349,8 +349,8 @@ class TuiTaskManager:
                 return
             # The bridge reports turn-level failures (quota_limit / captcha / throttle /
             # upstream_error) as ordinary answer text with finishReason=STOP, so an
-            # un-checked job would be recorded as "done" and /goal's circuit breaker would
-            # never stop re-sending prompts into an already-limited account.
+            # un-checked job would be recorded as "done" and the failure would be invisible to
+            # whoever reads the job history.
             turn_err_code = detect_turn_error_code("".join(job.answer_chunks))
             if turn_err_code:
                 self._finish_job(

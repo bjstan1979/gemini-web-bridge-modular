@@ -7,7 +7,6 @@ and custom commands (.gemini-bridge/commands/*.md) to FeatureRouter.
 
 from __future__ import annotations
 
-import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -24,15 +23,6 @@ from .checkpoint import (
 )
 from .context_inject import expand_prompt_mentions
 from .custom_commands import CustomCommand, discover_custom_commands
-from .goal_runner import (
-    GoalState,
-    latest_resumable_goal,
-    list_goals,
-    load_goal,
-    parse_goal_args,
-    run_goal_loop,
-    save_goal_state,
-)
 from .memory import (
     find_project_memory,
     init_project_memory,
@@ -58,7 +48,8 @@ class UnexpandedPrompt(str):
 class FeatureRouter:
     """Stateful facade bridging v1.1 modular features into the interactive TUI."""
 
-    # Distinct from 0 (done) and 130 (Ctrl+C) so goal loops can pause on detach.
+    #: Distinct from 0 (done) and 130 (Ctrl+C) so callers can tell "task moved to the
+    #: background" apart from a real failure.
     DETACHED_RC = 3
 
     def __init__(
@@ -69,7 +60,6 @@ class FeatureRouter:
     ) -> None:
         self.project_root = project_root.resolve()
         self.cwd = (cwd or Path.cwd()).resolve()
-        self.goals_dir = self.project_root / "goals"
         self.reserved_commands = reserved_commands
 
         self.plan_state = PlanState()
@@ -100,7 +90,7 @@ class FeatureRouter:
         """Expand @file:/@git mentions and inject GEMINI.md on the first session turn.
 
         ``expand_mentions=False`` is for prompts built from untrusted text such as
-        git diffs, model-generated plans, piped stdin or goal feedback.
+        git diffs, model-generated plans or piped stdin.
         """
         low = user_in.strip().lower()
         # Keep built-in server slash commands untouched (e.g. /new, /handoff, /usage, /history)
@@ -210,8 +200,16 @@ class FeatureRouter:
         if cmd == "/plan":
             return self._handle_plan(arg, console, client, base_url, send_turn, fetch_state)
 
+        # /goal was removed on purpose (unattended multi-turn loops are the main risk-control
+        # trigger). Without an explicit tombstone it would fall through and be sent to Gemini as
+        # an ordinary prompt, which looks like the command silently did nothing.
         if cmd == "/goal":
-            self._handle_goal(arg, console, client, base_url, send_turn, fetch_state)
+            console.print(
+                "[bold #eab308]/goal 已移除。[/] 无人值守的多轮自动循环是触发 Google 风控"
+                "（验证码/限流/账号封禁）最主要的原因，所以该模式已被删除。\n"
+                "[#94a3b8]替代方案: 直接对话或使用 Task 模式逐轮推进；如需批量处理，请自行控制节奏，"
+                "每轮之间留出间隔并留意验证码与限流提示。[/]"
+            )
             return True, None
 
         if cmd == "/reload":
@@ -357,7 +355,7 @@ class FeatureRouter:
                     Panel(
                         f"目标: {self.plan_state.objective}\n"
                         f"方案已生成: {'是' if self.plan_state.last_plan else '否'}\n"
-                        f"可用操作: `/plan run`（按方案执行） · `/plan goal [--verify \"命令\"]`（转长任务闭环） · `/plan off`（退出）",
+                        f"可用操作: `/plan run`（按方案执行） · `/plan off`（退出）",
                         title="[bold #60a5fa]/plan 规划模式[/]",
                         border_style="#334155",
                     )
@@ -378,23 +376,6 @@ class FeatureRouter:
             console.print("[#22c55e]已确认方案，正在按计划执行...[/]")
             return True, UnexpandedPrompt(exec_prompt)
 
-        if low == "goal" or low.startswith("goal "):
-            if not self.plan_state.last_plan:
-                console.print("[#eab308]还没有已生成的方案，请先运行 `/plan <任务描述>`。[/]")
-                return True, None
-            extra_flags = arg[4:].strip()
-            combined_obj = f"{self.plan_state.objective}\n\nApproved Plan:\n{self.plan_state.last_plan}"
-            _, cfg = parse_goal_args(extra_flags)
-            self.plan_state.clear()
-            state = GoalState(
-                goal_id=f"goal_{time.strftime('%Y%m%d_%H%M%S')}",
-                objective=combined_obj,
-                cwd=str(self.cwd),
-                config=cfg,
-            )
-            self._run_goal_loop(state, console, send_turn, fetch_state)
-            return True, None
-
         # Start new read-only planning turn
         self.plan_state.start(arg)
         plan_prompt = build_plan_prompt(arg)
@@ -403,128 +384,6 @@ class FeatureRouter:
         if rc == 0 and answer.strip():
             self.plan_state.record_plan(answer)
             console.print(
-                "[#22c55e]方案已记录。[/] 输入 `/plan run` 立即执行，或 `/plan goal --verify \"pytest\"` 转入自主长任务闭环，或 `/plan off` 取消。"
+                "[#22c55e]方案已记录。[/] 输入 `/plan run` 立即执行，或 `/plan off` 取消。"
             )
         return True, None
-
-    def _handle_goal(
-        self,
-        arg: str,
-        console: Console,
-        client: httpx.Client,
-        base_url: str,
-        send_turn: SendTurnCallback,
-        fetch_state: FetchStateCallback,
-    ) -> None:
-        if not arg or arg.lower() == "help":
-            console.print(
-                Panel(
-                    "用法:\n"
-                    "  [bold #60a5fa]/goal <目标描述>[/] [--verify \"pytest\"] [--max 12] [--cooldown 3] [--min-quota 10] [--no-checkpoint]\n"
-                    "  [bold #60a5fa]/goal list[/]             查看历史长任务记录\n"
-                    "  [bold #60a5fa]/goal status [id][/]      查看最近或指定长任务状态\n"
-                    "  [bold #60a5fa]/goal resume [id][/]      从断点续跑已暂停/中断的长任务\n"
-                    "\n中途纠偏: 在当前项目新建/修改 `STEERING.md`，下一轮自动注入。\n"
-                    "安全提示: 默认内置 3 秒轮间冷却、12 轮上限、官方配额 ≤10% 自动暂停，避免高频触发网页风控。",
-                    title="[bold #c084fc]/goal 自主长任务闭环[/]",
-                    border_style="#334155",
-                )
-            )
-            return
-
-        parts = arg.split(" ", 1)
-        sub = parts[0].lower()
-        rest = parts[1].strip() if len(parts) > 1 else ""
-
-        if sub == "list":
-            goals = list_goals(self.goals_dir)
-            if not goals:
-                console.print("[#94a3b8]暂无长任务记录。[/]")
-                return
-            tbl = Table(title="长任务记录 (goals/)", border_style="#334155", header_style="bold #93c5fd")
-            tbl.add_column("ID", style="bold #60a5fa", no_wrap=True)
-            tbl.add_column("Status", style="#c084fc", no_wrap=True)
-            tbl.add_column("Turns", style="#94a3b8", no_wrap=True)
-            tbl.add_column("Objective", style="#e2e8f0")
-            for g in goals[:15]:
-                obj_lines = (g.objective or "").splitlines()
-                obj_short = (obj_lines[0] if obj_lines else "")[:55]
-                tbl.add_row(g.goal_id, g.status, f"{g.current_turn}/{g.config.max_turns}", obj_short)
-            console.print(tbl)
-            return
-
-        if sub == "status":
-            g = load_goal(self.goals_dir, rest) if rest else (list_goals(self.goals_dir)[0] if list_goals(self.goals_dir) else None)
-            if g is None:
-                console.print("[#94a3b8]未找到对应的长任务记录。[/]")
-                return
-            console.print(
-                Panel(
-                    f"ID: {g.goal_id}\n"
-                    f"状态: {g.status}  ·  轮数: {g.current_turn}/{g.config.max_turns}\n"
-                    f"验收命令: {g.config.verify_cmd or '(无)'}  ·  快照: {g.checkpoint_id or '(无)'}\n"
-                    f"目标: {g.objective[:200]}\n"
-                    f"停止原因: {g.stop_reason or '(无)'}",
-                    title=f"[bold #c084fc]Goal 状态: {g.goal_id}[/]",
-                    border_style="#334155",
-                )
-            )
-            return
-
-        if sub == "resume":
-            g = load_goal(self.goals_dir, rest) if rest else latest_resumable_goal(self.goals_dir)
-            if g is None:
-                console.print("[#eab308]没有可续跑的长任务（可用 `/goal list` 查看）。[/]")
-                return
-            if g.current_turn >= g.config.max_turns:
-                g.config.max_turns += 6
-                console.print(f"[#60a5fa]原轮数上限已满，本次续跑自动扩展上限至 {g.config.max_turns} 轮。[/]")
-            console.print(f"[#22c55e]正在续跑长任务 {g.goal_id}（当前第 {g.current_turn} 轮）...[/]")
-            self._run_goal_loop(g, console, send_turn, fetch_state)
-            return
-
-        # Launch a brand-new goal
-        objective, cfg = parse_goal_args(arg)
-        if not objective:
-            console.print("[#eab308]请提供明确的目标描述，例如: `/goal 修复登录单测 --verify \"pytest\"`[/]")
-            return
-        for warning in getattr(cfg, "warnings", None) or []:
-            console.print(f"[bold #eab308]⚠ 风控提示:[/] [#eab308]{warning}[/]")
-        state = GoalState(
-            goal_id=f"goal_{time.strftime('%Y%m%d_%H%M%S')}",
-            objective=objective,
-            cwd=str(self.cwd),
-            config=cfg,
-        )
-        self._run_goal_loop(state, console, send_turn, fetch_state)
-
-    def _run_goal_loop(
-        self,
-        state: GoalState,
-        console: Console,
-        send_turn: SendTurnCallback,
-        fetch_state: FetchStateCallback,
-    ) -> GoalState:
-        """Run a goal loop, pausing (not advancing) if the user detaches a turn."""
-        detached = {"value": False}
-
-        def _send_without_expansion(prompt: str) -> Tuple[int, str]:
-            rc, answer = send_turn(UnexpandedPrompt(prompt))
-            if rc == self.DETACHED_RC:
-                detached["value"] = True
-                # 130 is the goal runner's existing "user paused" code.
-                return 130, answer
-            return rc, answer
-
-        result = run_goal_loop(
-            state=state,
-            goals_dir=self.goals_dir,
-            send_turn=_send_without_expansion,
-            fetch_state=fetch_state,
-            log=lambda m: console.print(m),
-        )
-        if detached["value"]:
-            result.status = "paused"
-            result.stop_reason = "用户通过 Ctrl+B 将任务切至后台，长任务已暂停，可稍后续跑。"
-            save_goal_state(self.goals_dir, result)
-        return result

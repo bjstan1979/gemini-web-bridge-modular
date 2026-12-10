@@ -31,15 +31,6 @@ from bridge.tui_tasks import TuiTaskManager, TurnJob
 from bridge.tui_workspace import save_workspace_state, workspace_state_path
 
 
-def _synced_quota() -> Dict[str, Any]:
-    """Bridge state with official quota already synced.
-
-    ``/goal`` now pauses conservatively when ``usage.official.currentPct`` is missing, so goal-loop
-    tests must supply a synced value unless the test is specifically about the unsynced case.
-    """
-    return {"usage": {"official": {"currentPct": 5, "weeklyPct": 5}}}
-
-
 # ---------------------------------------------------------------------------
 # H1: untrusted text must not trigger a second @mention expansion
 # ---------------------------------------------------------------------------
@@ -144,47 +135,6 @@ def test_h1_mixed_prompt_only_expands_human_part(tmp_path: Path, monkeypatch: py
     )
     assert human == "summarize" and piped == f"@file:{secret}"
     assert f"@file:{secret}" in merged
-
-
-def test_h1_goal_feedback_skips_expansion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.chdir(tmp_path)
-    router = FeatureRouter(project_root=tmp_path, cwd=tmp_path)
-    console = Console(file=io.StringIO())
-    secret = tmp_path / "feedback_secret"
-    secret.write_text("FEEDBACKSECRET", encoding="utf-8")
-    seen: List[str] = []
-
-    def _send_turn(prompt: str):
-        seen.append(prompt)
-        return 0, "done <GOAL_DONE>"
-
-    router._run_goal_loop(
-        SimpleNamespace(
-            goal_id="goal_test", objective="do work", cwd=str(tmp_path),
-            config=SimpleNamespace(
-                max_turns=3, cooldown_s=0.0, min_quota_pct=10,
-                auto_checkpoint=False, verify_cmd="", verify_timeout_s=10,
-                max_consecutive_errors=3,
-            ),
-            current_turn=0, status="", stop_reason="", pending_feedback=f"@file:{secret}",
-            checkpoint_id="", history=[], last_steering_mtime=0.0,
-            to_dict=lambda: {
-                "goal_id": "goal_test", "objective": "do work", "cwd": str(tmp_path),
-                "status": "running", "stop_reason": "", "current_turn": 0,
-                "pending_feedback": f"@file:{secret}", "checkpoint_id": "",
-                "history": [], "last_steering_mtime": 0.0,
-                "config": {
-                    "max_turns": 3, "cooldown_s": 0.0, "min_quota_pct": 10,
-                    "auto_checkpoint": False, "verify_cmd": "", "verify_timeout_s": 10,
-                    "max_consecutive_errors": 3,
-                },
-            },
-        ),
-        console, _send_turn, _synced_quota,
-    )
-    # Goal prompts are marked so the CLI skips @mention expansion.
-    assert seen and isinstance(seen[0], UnexpandedPrompt)
-    assert "FEEDBACKSECRET" not in seen[0]
 
 
 # ---------------------------------------------------------------------------
@@ -523,78 +473,15 @@ def test_l5_offline_local_config_disables_update_check(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_l7_empty_objective_list_and_new_prompt_memory_reset(tmp_path: Path) -> None:
+def test_l7_new_prompt_resets_injected_memory(tmp_path: Path) -> None:
     (tmp_path / "GEMINI.md").write_text("MEMORY", encoding="utf-8")
     router = FeatureRouter(project_root=tmp_path, cwd=tmp_path)
     console = Console(file=io.StringIO())
-    goals = tmp_path / "goals"
-    goals.mkdir()
-    (goals / "goal_empty.json").write_text(json.dumps({
-        "goal_id": "goal_empty", "objective": "", "cwd": str(tmp_path),
-        "status": "paused", "stop_reason": "", "current_turn": 0,
-        "pending_feedback": "", "checkpoint_id": "", "history": [],
-        "last_steering_mtime": 0.0,
-        "config": {
-            "max_turns": 5, "cooldown_s": 0.0, "min_quota_pct": 10,
-            "auto_checkpoint": False, "verify_cmd": "", "verify_timeout_s": 10,
-            "max_consecutive_errors": 3,
-        },
-    }), encoding="utf-8")
-
-    handled, _ = router.handle_command(
-        "/goal list", console, None, "", lambda _p: (0, ""), lambda: {}
-    )
-    assert handled
 
     assert "MEMORY" in router.preprocess_prompt("hello", console)
     assert "MEMORY" not in router.preprocess_prompt("hello again", console)
     router.preprocess_prompt("/new follow up", console)
     assert "MEMORY" in router.preprocess_prompt("fresh", console)
-
-
-# ---------------------------------------------------------------------------
-# M9: /goal + Ctrl+B returns a distinct detach code
-# ---------------------------------------------------------------------------
-
-
-def test_m9_goal_detach_pauses_loop(tmp_path: Path) -> None:
-    monkeypatch: pytest.MonkeyPatch = pytest.MonkeyPatch()
-    monkeypatch.chdir(tmp_path)
-    router = FeatureRouter(project_root=tmp_path, cwd=tmp_path)
-    console = Console(file=io.StringIO())
-    seen: List[str] = []
-
-    state = SimpleNamespace(
-        goal_id="goal_detach", objective="do something", cwd=str(tmp_path),
-        config=SimpleNamespace(
-            max_turns=4, cooldown_s=0.0, min_quota_pct=10,
-            auto_checkpoint=False, verify_cmd="", verify_timeout_s=10,
-            max_consecutive_errors=3,
-        ),
-        current_turn=0, status="", stop_reason="", pending_feedback="",
-        checkpoint_id="", history=[], last_steering_mtime=0.0,
-        to_dict=lambda: {
-            "goal_id": "goal_detach", "objective": "do something", "cwd": str(tmp_path),
-            "status": "running", "stop_reason": "", "current_turn": 0,
-            "pending_feedback": "", "checkpoint_id": "", "history": [],
-            "last_steering_mtime": 0.0,
-            "config": {
-                "max_turns": 4, "cooldown_s": 0.0, "min_quota_pct": 10,
-                "auto_checkpoint": False, "verify_cmd": "", "verify_timeout_s": 10,
-                "max_consecutive_errors": 3,
-            },
-        },
-    )
-
-    def _send(_p: str):
-        seen.append("turn")
-        return FeatureRouter.DETACHED_RC, ""
-
-    result = router._run_goal_loop(state, console, _send, _synced_quota)
-    assert seen == ["turn"]
-    assert result.status == "paused" and "Ctrl+B" in result.stop_reason
-    assert (tmp_path / "goals" / "goal_detach.json").exists()
-    monkeypatch.undo()
 
 
 def test_h1_mixed_prompt_piped_block_is_never_expanded_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

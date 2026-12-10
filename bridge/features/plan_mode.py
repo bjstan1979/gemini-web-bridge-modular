@@ -1,8 +1,7 @@
 """Read-only /plan mode state machine.
 
 Allows users to ask Gemini to inspect and produce a numbered implementation plan
-before making any edits, then either execute it directly (/plan run) or promote
-it into an autonomous /goal loop (/plan goal).
+before making any edits, then execute it directly (/plan run).
 """
 
 from __future__ import annotations

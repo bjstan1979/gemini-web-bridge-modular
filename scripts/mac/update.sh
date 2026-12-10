@@ -2,7 +2,7 @@
 # One-click safe upgrader for Gemini Web Bridge CLI (macOS).
 # Stops running bridge/dedicated browser safely, pulls latest main via fast-forward only,
 # updates venv dependencies when requirements.txt changed (or --force-pip),
-# and preserves 100% of profiles/, config.json, secrets.json, goals/, and handoffs/.
+# and preserves 100% of profiles/, config.json, secrets.json, and handoffs/.
 
 set -euo pipefail
 
@@ -100,7 +100,7 @@ if [[ "$FORCE_PIP" -eq 1 ]] || printf '%s\n' "$CHANGED_FILES" | grep -qx "requir
   fi
 fi
 
-echo "[Update] Preserved profiles/, config.json, secrets.json, goals/, and handoffs/."
+echo "[Update] Preserved profiles/, config.json, secrets.json, and handoffs/."
 if printf '%s\n' "$CHANGED_FILES" | grep -q "^extension/"; then
   echo ""
   echo "[Update] NOTE: extension/ files were updated!"

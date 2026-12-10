@@ -2,8 +2,7 @@
 
 Covers real Git repo operations (@git, /checkpoint save/list/restore, /review),
 @file mention expansion, GEMINI.md/AGENTS.md memory + /init, custom slash commands,
-/plan workflows, and /goal end-to-end state machine (evidence-gated --verify,
-auto /handoff, low-quota pause + resume, circuit breaker, Ctrl+C pause, STEERING.md).
+and /plan workflows.
 """
 
 from __future__ import annotations
@@ -18,22 +17,15 @@ import pytest
 from rich.console import Console
 
 from bridge.features import (
-    DONE_MARKER,
     FeatureRouter,
-    GoalConfig,
-    GoalState,
     build_review_prompt,
     create_checkpoint,
     discover_custom_commands,
     expand_prompt_mentions,
     init_project_memory,
-    latest_resumable_goal,
     list_checkpoints,
-    load_goal,
     load_project_memory,
-    parse_goal_args,
     restore_checkpoint,
-    run_goal_loop,
 )
 
 
@@ -185,159 +177,7 @@ def test_checkpoint_save_list_restore_and_review(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. /goal runner: arg parsing, evidence-gated --verify, handoff, quota, resume
-# ---------------------------------------------------------------------------
-
-
-def test_parse_goal_args_preserves_windows_paths() -> None:
-    obj, cfg = parse_goal_args(
-        r'Fix parser --verify ".\venv\Scripts\pytest.exe -q" --max 8 --cooldown 1.5 --min-quota 15 --no-checkpoint'
-    )
-    assert obj == "Fix parser"
-    assert cfg.verify_cmd == r".\venv\Scripts\pytest.exe -q"
-    assert cfg.max_turns == 8
-    assert cfg.cooldown_s == 1.5
-    assert cfg.min_quota_pct == 15
-    assert cfg.auto_checkpoint is False
-
-
-def test_goal_runner_evidence_gated_verify_and_handoff(tmp_path: Path) -> None:
-    goals_dir = tmp_path / "goals"
-    flag_file = tmp_path / "passed.flag"
-    verify_cmd = f'"{sys.executable}" -c "import pathlib, sys; sys.exit(0 if pathlib.Path(\'passed.flag\').exists() else 1)"'
-
-    state = GoalState(
-        goal_id="goal_test_verify",
-        objective="Create passed.flag and verify",
-        cwd=str(tmp_path),
-        config=GoalConfig(
-            max_turns=5,
-            cooldown_s=0.0,
-            verify_cmd=verify_cmd,
-            auto_checkpoint=False,
-        ),
-    )
-
-    prompts_seen = []
-
-    def fake_send_turn(prompt: str):
-        prompts_seen.append(prompt)
-        if len(prompts_seen) == 1:
-            # Model prematurely claims done before flag_file exists
-            return 0, f"I think I'm done.\n{DONE_MARKER}"
-        # On turn 2, after rejection feedback, model creates the flag file
-        flag_file.write_text("ok", encoding="utf-8")
-        return 0, f"Fixed now.\n{DONE_MARKER}"
-
-    def fake_fetch_state():
-        # A huge estimated context used to trigger an automatic /handoff.
-        # That path is gone: the loop must just continue.
-        return {
-            "usage": {"official": {"currentPct": 20}},
-            "session": {"turn_count": 99},
-        }
-
-    final = run_goal_loop(
-        state=state,
-        goals_dir=goals_dir,
-        send_turn=fake_send_turn,
-        fetch_state=fake_fetch_state,
-        log=lambda _: None,
-        sleep_fn=lambda _: None,
-    )
-
-    assert final.status == "completed"
-    assert final.current_turn == 2
-    assert "Completion REJECTED" in prompts_seen[1]
-    assert load_goal(goals_dir, "goal_test_verify").status == "completed"
-
-
-def test_goal_runner_quota_pause_and_resume_with_steering(tmp_path: Path) -> None:
-    goals_dir = tmp_path / "goals"
-    state = GoalState(
-        goal_id="goal_test_quota",
-        objective="Finish task safely",
-        cwd=str(tmp_path),
-        config=GoalConfig(max_turns=4, cooldown_s=0.0, min_quota_pct=10, auto_checkpoint=False),
-    )
-
-    # Phase 1: remaining quota is 8% (currentPct=92) -> immediate auto-pause
-    paused = run_goal_loop(
-        state=state,
-        goals_dir=goals_dir,
-        send_turn=lambda _: (0, "should not run"),
-        fetch_state=lambda: {"usage": {"official": {"currentPct": 92}}, "session": {}},
-        log=lambda _: None,
-        sleep_fn=lambda _: None,
-    )
-    assert paused.status == "paused"
-    assert paused.current_turn == 0
-
-    # User writes STEERING.md before resuming
-    (tmp_path / "STEERING.md").write_text("Focus on module B first.", encoding="utf-8")
-    resumable = latest_resumable_goal(goals_dir)
-    assert resumable is not None and resumable.goal_id == "goal_test_quota"
-
-    seen = []
-
-    def resume_send(prompt: str):
-        seen.append(prompt)
-        return 0, f"Done!\n{DONE_MARKER}"
-
-    completed = run_goal_loop(
-        state=resumable,
-        goals_dir=goals_dir,
-        send_turn=resume_send,
-        fetch_state=lambda: {"usage": {"official": {"currentPct": 30}}, "session": {}},
-        log=lambda _: None,
-        sleep_fn=lambda _: None,
-    )
-    assert completed.status == "completed"
-    assert "Focus on module B first." in seen[0]
-
-
-def test_goal_runner_circuit_breaker_and_ctrl_c(tmp_path: Path) -> None:
-    goals_dir = tmp_path / "goals"
-    # Consecutive error circuit breaker
-    s_err = GoalState(
-        goal_id="goal_err",
-        objective="Test breaker",
-        cwd=str(tmp_path),
-        config=GoalConfig(max_turns=10, cooldown_s=0.0, max_consecutive_errors=3, auto_checkpoint=False),
-    )
-    res_err = run_goal_loop(
-        state=s_err,
-        goals_dir=goals_dir,
-        send_turn=lambda _: (1, ""),
-        # Quota must be synced: an unsynced value now pauses conservatively before turn 1.
-        fetch_state=lambda: {"usage": {"official": {"currentPct": 30}}},
-        log=lambda _: None,
-        sleep_fn=lambda _: None,
-    )
-    assert res_err.status == "failed"
-    assert res_err.current_turn == 3
-
-    # Ctrl+C interrupt (rc=130)
-    s_int = GoalState(
-        goal_id="goal_int",
-        objective="Test ctrl+c",
-        cwd=str(tmp_path),
-        config=GoalConfig(max_turns=5, cooldown_s=0.0, auto_checkpoint=False),
-    )
-    res_int = run_goal_loop(
-        state=s_int,
-        goals_dir=goals_dir,
-        send_turn=lambda _: (130, ""),
-        fetch_state=lambda: {"usage": {"official": {"currentPct": 30}}},
-        log=lambda _: None,
-        sleep_fn=lambda _: None,
-    )
-    assert res_int.status == "paused"
-    assert "Ctrl+C" in res_int.stop_reason
-
-
-# ---------------------------------------------------------------------------
-# 6. FeatureRouter integration (/plan -> /plan run, /memory first-turn only)
+# 5. FeatureRouter integration (/plan -> /plan run, /memory first-turn only)
 # ---------------------------------------------------------------------------
 
 

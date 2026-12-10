@@ -2,10 +2,8 @@
 
 These cover the behaviour introduced by the risk-control audit remediation:
 
-* turn-level Gemini failures must not look like successes (``rc=0``), otherwise ``/goal``'s
-  circuit breaker silently retries into an account Google is already limiting;
-* an unsynced quota reading must pause rather than skip the quota guard;
-* guard rails that were silently disabled must produce a warning;
+* turn-level Gemini failures must not look like successes (``rc=0``), so no caller silently
+  keeps re-sending prompts into an account Google is already limiting;
 * the content script must recognise a CAPTCHA / "unusual traffic" page instead of typing into it;
 * prompt insertion must be chunked (human-paced) and must not emit a duplicated InputEvent;
 * keep-awake must stop forging ``document.hidden`` / ``hasFocus``;
@@ -23,8 +21,6 @@ from typing import Any, Dict, List, Tuple
 import pytest
 
 from bridge import turn_errors
-from bridge.features import goal_runner
-from bridge.features.goal_runner import GoalConfig, GoalState, parse_goal_args, run_goal_loop
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -72,7 +68,7 @@ def test_risk_control_codes_are_not_treated_as_transient() -> None:
 def test_cli_exposes_the_shared_classifier() -> None:
     from bridge import cli
 
-    # /goal's breaker only sees the process exit code, so cli must map the marker to rc != 0.
+    # Scripted/headless callers only see the process exit code, so cli must map the marker to rc != 0.
     assert cli._TRANSIENT_TURN_ERROR_CODES is turn_errors.TRANSIENT_TURN_ERROR_CODES
 
 
@@ -85,152 +81,6 @@ def test_tui_reports_turn_error_as_error_not_done() -> None:
     assert "detect_turn_error_code" in src, "TUI must classify turn errors"
     # The error must be attached to the job so the UI can stop showing "done".
     assert '_finish_job(' in src
-
-
-# --------------------------------------------------------------------------------------------------
-# goal_runner: risk-control stop, quota sync, guard warnings
-# --------------------------------------------------------------------------------------------------
-
-
-def _synced(state: Dict[str, Any] | None = None) -> Dict[str, Any]:
-    return state if state is not None else {"usage": {"official": {"currentPct": 30, "weeklyPct": 30}}}
-
-
-def _run(
-    tmp_path: Path,
-    send_turn,
-    fetch_state=_synced,
-    **cfg_kwargs,
-) -> Tuple[GoalState, List[str], List[str]]:
-    seen: List[str] = []
-    logs: List[str] = []
-
-    def _send(prompt: str) -> Tuple[int, str]:
-        seen.append(prompt)
-        return send_turn(prompt)
-
-    state = GoalState(
-        goal_id="goal_risk",
-        objective="Ship the feature",
-        cwd=str(tmp_path),
-        config=GoalConfig(max_turns=cfg_kwargs.pop("max_turns", 12), cooldown_s=0.0,
-                          auto_checkpoint=False, **cfg_kwargs),
-    )
-    result = run_goal_loop(
-        state=state,
-        goals_dir=tmp_path / "goals",
-        send_turn=_send,
-        fetch_state=fetch_state,
-        log=logs.append,
-        sleep_fn=lambda _: None,
-    )
-    return result, seen, logs
-
-
-@pytest.mark.parametrize("code", sorted(turn_errors.RISK_CONTROL_TURN_ERROR_CODES))
-def test_goal_pauses_immediately_on_risk_control_turn_error(tmp_path: Path, code: str) -> None:
-    # Before the fix this was rc=0 (HTTP 200 + finishReason=STOP), so the loop kept going:
-    # measured 12 turns sent against a quota-limited account.
-    err = turn_errors.format_turn_error(code, "blocked by Google")
-
-    def send(_prompt: str) -> Tuple[int, str]:
-        return 1, err  # the CLI now translates the marker into rc=1
-
-    result, seen, logs = _run(tmp_path, send)
-
-    assert result.status == "paused"
-    assert len(seen) == 1, f"must stop after the first risk-control signal, sent {len(seen)} turns"
-    assert code in result.stop_reason
-    assert "人工" in result.stop_reason
-    assert any("风控" in line for line in logs)
-    # The loop must not be marked completed/failed: it is resumable after human review.
-    assert result.status != "completed"
-    assert result.status != "failed"
-
-
-def test_goal_pauses_when_quota_is_unsynced_instead_of_disabling_the_guard(tmp_path: Path) -> None:
-    # `currentPct` missing used to be read as "no limit", making --min-quota silently inert.
-    result, seen, logs = _run(tmp_path, lambda _p: (0, "ok"), fetch_state=lambda: {"usage": {}})
-
-    assert seen == [], "must not send a turn without a verified quota reading"
-    assert result.status == "paused"
-    assert "同步" in result.stop_reason
-    assert result.current_turn == 0
-
-
-def test_goal_pauses_when_quota_payload_is_empty(tmp_path: Path) -> None:
-    result, seen, _ = _run(tmp_path, lambda _p: (0, "ok"), fetch_state=lambda: {})
-    assert seen == []
-    assert result.status == "paused"
-
-
-def test_goal_still_runs_normally_when_quota_is_synced(tmp_path: Path) -> None:
-    done = "All good.\n[GOAL_DONE]"
-    result, seen, _ = _run(tmp_path, lambda _p: (0, done))
-    assert result.status == "completed"
-    assert len(seen) == 1
-
-
-def test_goal_stops_at_min_quota_threshold(tmp_path: Path) -> None:
-    cfg = GoalConfig(max_turns=10, cooldown_s=0.0, min_quota_pct=40, auto_checkpoint=False)
-    state = GoalState(goal_id="g", objective="o", cwd=str(tmp_path), config=cfg)
-    result = run_goal_loop(
-        state=state,
-        goals_dir=tmp_path / "goals",
-        send_turn=lambda _p: (0, "more"),
-        fetch_state=lambda: {"usage": {"official": {"currentPct": 70}}},  # 30% left <= 40% guard
-        log=lambda _l: None,
-        sleep_fn=lambda _: None,
-    )
-    assert result.status == "paused"
-    assert result.current_turn == 0
-    assert "保护阈值" in result.stop_reason
-
-
-def test_transient_error_still_uses_the_circuit_breaker(tmp_path: Path) -> None:
-    # upstream_error is explicitly *not* a risk signal, so normal retry-until-breaker applies.
-    result, seen, _ = _run(tmp_path, lambda _p: (1, "boom"), max_consecutive_errors=3)
-    assert result.status == "failed"
-    assert len(seen) == 3
-
-
-def test_non_risk_turn_error_does_not_pause_as_risk_control(tmp_path: Path) -> None:
-    err = turn_errors.format_turn_error("upstream_error", "hiccup")
-    result, seen, _ = _run(tmp_path, lambda _p: (1, err), max_consecutive_errors=2)
-    assert result.status == "failed", "upstream_error should exhaust the breaker, not be a risk stop"
-    assert "风控信号" not in result.stop_reason
-
-
-# --------------------------------------------------------------------------------------------------
-# guard warnings: silently disabled guard rails must be visible
-# --------------------------------------------------------------------------------------------------
-
-
-def test_collect_guard_warnings_flags_each_dangerous_setting() -> None:
-    def warn(**kwargs) -> List[str]:
-        return goal_runner.collect_guard_warnings(GoalConfig(**kwargs))
-
-    assert any("冷却" in w for w in warn(cooldown_s=0.0))
-    assert any("配额" in w or "min-quota" in w for w in warn(min_quota_pct=0))
-    assert any("上限" in w for w in warn(max_turns=100))
-
-
-def test_collect_guard_warnings_is_silent_for_safe_settings() -> None:
-    assert goal_runner.collect_guard_warnings(GoalConfig()) == []
-
-
-def test_parse_goal_args_populates_warnings() -> None:
-    objective, cfg = parse_goal_args("--cooldown 0 --min-quota 0 --max 100 do it")
-    assert "do it" in objective
-    assert len(cfg.warnings) >= 3
-    _, cfg_safe = parse_goal_args("do it")
-    assert cfg_safe.warnings == []
-
-
-def test_guard_constants_keep_headroom() -> None:
-    assert goal_runner.MIN_SAFE_COOLDOWN_S >= 1.0
-    assert goal_runner.MIN_SAFE_QUOTA_PCT >= 1
-    assert goal_runner.MAX_UNATTENDED_TURNS <= 30
 
 
 # --------------------------------------------------------------------------------------------------

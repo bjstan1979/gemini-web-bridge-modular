@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/No%20Cookie%20Scraping-Not%20a%20Reverse%20Proxy-14b8a6" alt="Not a Reverse Proxy" />
 </p>
 
-> Turn your **Gemini Web subscription** (`https://gemini.google.com/app`) into a fast, modern, zero-API-cost local terminal CLI — complete with **`/goal` autonomous loops**, **Task mode**, **Thinking trajectory viewer**, **One-Dark syntax-highlighted streaming**, **invisible background browser execution**, **local OpenAI Chat adapter**, and **pluggable MCP Connectors**.
+> Turn your **Gemini Web subscription** (`https://gemini.google.com/app`) into a fast, modern, zero-API-cost local terminal CLI — complete with **Task mode**, **Thinking trajectory viewer**, **One-Dark syntax-highlighted streaming**, **invisible background browser execution**, **local OpenAI Chat adapter**, and **pluggable MCP Connectors**.
 
 ---
 
@@ -167,10 +167,9 @@ Want Gemini Web to read/edit files and run commands on your PC like a full codin
 
 | Command / Key | Category | Action |
 | --- | --- | --- |
-| **`/goal <objective>`** | Autonomy | Run a multi-turn autonomous goal loop (`--verify "<cmd>"` evidence gate, `--max N`, auto `/handoff`, low-quota pause, `STEERING.md` steering, `/goal resume`) |
-| **`/plan <task>`** | Planning | Read-only planning mode; review the numbered plan, then `/plan run` or `/plan goal` to execute |
+| **`/plan <task>`** | Planning | Read-only planning mode; review the numbered plan, then `/plan run` to execute |
 | **`/review [focus]`** | Review | Send current uncommitted Git diff to Gemini for a structured code review |
-| **`/checkpoint`** | Safety | Non-destructive Git snapshots (`/checkpoint save [note]`, `list`, `restore <id>`); auto-created before `/goal` runs |
+| **`/checkpoint`** | Safety | Non-destructive Git snapshots (`/checkpoint save [note]`, `list`, `restore <id>`) |
 | **`/init`** / **`/memory`** | Memory | `/init` scaffolds `GEMINI.md`; first turn auto-loads `GEMINI.md`/`AGENTS.md` (`/memory on\|off`) |
 | **`/commands`** | Custom | Auto-loads custom slash commands from `<cwd>/.gemini-bridge/commands/*.md` with `$ARGUMENTS` expansion |
 | **`/reload`** | Updates | Hot-reload the browser extension from disk (`chrome.runtime.reload`) without opening `edge://extensions` |
@@ -299,8 +298,8 @@ Each Google account uses an isolated profile folder (`profiles/<id>/`) with inde
 
 > **⚠️ Account & Automation Risk Notice (Please Read)**
 > - This bridge is **not a reverse proxy**, does **not** scrape cookies, and never routes traffic through third-party servers — it runs locally on `127.0.0.1` against your own signed-in browser session.
-> - However, **browser automation sits in a gray area under Google's Terms of Service**. Unattended 24/7 high-frequency hammering via `/goal` can still trigger CAPTCHAs, temporary throttling, or account risk controls.
-> - Built-in pacing guardrails are enabled by default in `/goal`: **3s inter-turn cooldown** (`--cooldown`), **12-turn cap** (`--max`), and **auto-pause when official remaining quota ≤10%** (`--min-quota`). Use responsibly and at your own discretion.
+> - However, **browser automation sits in a gray area under Google's Terms of Service**. High-frequency unattended automation can still trigger CAPTCHAs, temporary throttling, or account risk controls.
+> - The autonomous `/goal` loop was **removed**; the bridge no longer drives unattended multi-turn chains on its own. If you script repeated turns yourself, pace them and watch for CAPTCHA/throttle signals.
 
 - **Native Tool Call Support**:
   - **Gemini Web side (Supported)**: Any MCP Connector registered in Gemini Web (e.g., `local-shell-mcp`, GitHub MCP) runs native tool-call cards with automatic approval via the bundled extension.
@@ -314,7 +313,7 @@ All private/runtime artifacts are blocked by `.gitignore` by default — verify 
 - `profiles/` *(Google login cookies & browser data — **NEVER commit**)*
 - `secrets.json` & `extension/src/shared/bridge-bootstrap.js` *(local random bearer token)*
 - `config.json` *(your personal MCP names, custom prefixes, account labels — commit `config.example.json` only)*
-- `logs/`, `media/`, `handoffs/`, `goals/`, `venv/`, `*.lnk`
+- `logs/`, `media/`, `handoffs/`, `venv/`, `*.lnk`
 
 ---
 

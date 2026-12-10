@@ -92,8 +92,8 @@ CLI_VERSION = APP_VERSION
 
 # Turn-level failure codes the bridge embeds in the answer text as
 # ``**Gemini Web Error (`<code>`):** ...``. These are real failures, not answers: treat them as
-# non-zero exits so callers (/goal's circuit breaker, headless scripts) can stop instead of
-# re-sending prompts into an account Google is already limiting.
+# non-zero exits so headless/scripted callers can stop instead of re-sending prompts into an
+# account Google is already limiting.
 _detect_turn_error_code = _turn_errors.detect_turn_error_code
 _TRANSIENT_TURN_ERROR_CODES = _turn_errors.TRANSIENT_TURN_ERROR_CODES
 
@@ -766,8 +766,8 @@ def stream_plain(
             return 124
         # A turn-level failure (quota_limit / captcha / throttle / upstream_error) is delivered by
         # the bridge as a normal text chunk, so without this check it looked like a successful
-        # answer with rc=0. That silently defeated /goal's circuit breaker and kept re-sending
-        # prompts straight into an account that was already being limited.
+        # answer with rc=0, so any caller looping turns kept re-sending prompts straight into an
+        # account that was already being limited.
         turn_err_code = _detect_turn_error_code(full_answer)
         if turn_err_code:
             if json_output:

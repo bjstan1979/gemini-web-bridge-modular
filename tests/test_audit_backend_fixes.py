@@ -486,35 +486,6 @@ def test_cached_update_status_still_reports_update_without_opt_out(tmp_path: Pat
     assert res is not None and res.has_update is True and res.disabled is False
 
 
-# ------------------------------------------------- L4 goal list with empty objective
-
-
-def test_goal_list_renders_empty_objective_without_indexerror(tmp_path: Path) -> None:
-    """/goal list sliced objective.splitlines()[0], raising IndexError for an empty objective."""
-    from rich.console import Console
-
-    from bridge.features.goal_runner import GoalConfig, GoalState, save_goal_state
-    from bridge.features.router import FeatureRouter
-
-    goals_dir = tmp_path / "goals"
-    state = GoalState(goal_id="goal_empty", objective="", cwd=str(tmp_path), config=GoalConfig())
-    save_goal_state(goals_dir, state)
-
-    router = FeatureRouter(project_root=tmp_path, cwd=tmp_path)
-    router.goals_dir = goals_dir
-    console = Console(record=True)
-    handled, prompt = router.handle_command(
-        "/goal list",
-        console,
-        None,  # type: ignore[arg-type]
-        "http://127.0.0.1:18765",
-        lambda _p: (0, ""),
-        lambda: {},
-    )
-    assert handled is True and prompt is None
-    assert "goal_empty" in console.export_text()
-
-
 # ------------------------------------------------- L5 /new <prompt> resets memory
 
 

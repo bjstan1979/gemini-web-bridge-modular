@@ -1,7 +1,7 @@
 ﻿# One-click safe upgrader for Gemini Web Bridge CLI (Windows).
 # Stops running bridge/dedicated browser safely, pulls latest main via fast-forward only,
 # updates venv dependencies only when requirements.txt changed (or -ForcePip),
-# and preserves 100% of profiles/, config.json, secrets.json, goals/, and handoffs/.
+# and preserves 100% of profiles/, config.json, secrets.json, and handoffs/.
 
 param(
     [string]$Branch = "main",
@@ -80,7 +80,7 @@ try {
     }
 
     $extChanged = $changedFiles | Where-Object { $_ -like "extension/*" }
-    Write-Host "[Update] Preserved profiles/, config.json, secrets.json, goals/, and handoffs/." -ForegroundColor Green
+    Write-Host "[Update] Preserved profiles/, config.json, secrets.json, and handoffs/." -ForegroundColor Green
     if ($extChanged) {
         Write-Host ""
         Write-Host "[Update] NOTE: extension/ files were updated!" -ForegroundColor Yellow

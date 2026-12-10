@@ -131,10 +131,46 @@ def test_companion_ui_has_no_context_meter() -> None:
     assert "btnNewChat" in html
 
 
-def test_goal_runner_does_not_auto_handoff() -> None:
-    src = _read(REPO_ROOT / "bridge" / "features" / "goal_runner.py")
-    assert "auto_handoff_pct" not in src
-    assert "trigger_handoff" not in src
+def test_autonomous_goal_mode_is_removed() -> None:
+    """`/goal` was removed because unattended multi-turn loops are the main risk-control trigger.
+
+    Guard against it reappearing by accident: no runner module, no slash command, no export.
+    """
+    assert not (REPO_ROOT / "bridge" / "features" / "goal_runner.py").exists()
+    init_src = _read(REPO_ROOT / "bridge" / "features" / "__init__.py")
+    assert '"/goal"' not in init_src
+    assert "run_goal_loop" not in init_src
+    router_src = _read(REPO_ROOT / "bridge" / "features" / "router.py")
+    assert "run_goal_loop" not in router_src
+    assert "goals_dir" not in router_src
+    # The only surviving mentions must be the tombstone that explains the removal.
+    assert 'cmd == "/goal"' in router_src
+    assert "run_goal_loop(" not in router_src
+
+
+def test_goal_command_reports_its_removal_instead_of_sending_to_gemini() -> None:
+    """A removed command must not silently become an ordinary prompt."""
+    import io
+    import tempfile
+    from pathlib import Path
+
+    from rich.console import Console
+
+    from bridge.features.router import FeatureRouter
+
+    tmp = Path(tempfile.mkdtemp())
+    router = FeatureRouter(project_root=tmp, cwd=tmp)
+    for cmd in ("/goal", "/goal do something", "/goal list", "/goal resume"):
+        console = Console(file=io.StringIO(), record=True)
+        sent: list = []
+        handled, prompt = router.handle_command(
+            cmd, console, None, "", lambda p: (sent.append(p) or (0, "")), lambda: {},
+        )
+        text = console.export_text()
+        assert handled is True, f"{cmd} must be handled locally"
+        assert prompt is None, f"{cmd} must not become a prompt"
+        assert sent == [], f"{cmd} must not send a turn"
+        assert "已移除" in text, f"{cmd} must explain that the mode is gone"
 
 
 def test_manual_handoff_endpoint_still_exists() -> None:

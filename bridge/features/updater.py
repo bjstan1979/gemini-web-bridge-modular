@@ -8,8 +8,8 @@ Design principles:
   - Zero startup latency: cached for 24h in `logs/update_check.json` and refreshed
     in a background daemon thread when expired.
   - Safe upgrades: `/update` only performs `git pull --ff-only origin main` on a clean
-    tracked working tree, preserves `profiles/`, `config.json`, `secrets.json`, `goals/`,
-    and `handoffs/`, conditionally updates `requirements.txt`, and reminds the user
+    tracked working tree, preserves `profiles/`, `config.json`, `secrets.json` and
+    `handoffs/`, conditionally updates `requirements.txt`, and reminds the user
     to reload `extension/` only when extension files actually changed.
 """
 
@@ -466,7 +466,7 @@ def run_safe_update(
 
     lines = [
         f"升级完成！{old_head[:8]} -> {new_head[:8]}（共更新 {len(changed_files)} 个文件）",
-        "已完整保留你的 profiles/、config.json、secrets.json、goals/ 与 handoffs/。",
+        "已完整保留你的 profiles/、config.json、secrets.json 与 handoffs/。",
     ]
     if req_updated:
         lines.append("已自动同步更新 Python 依赖 (requirements.txt)。")

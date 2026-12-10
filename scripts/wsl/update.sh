@@ -2,7 +2,7 @@
 # One-click safe upgrader for Gemini Web Bridge CLI (WSL).
 # Stops running WSL bridge & dedicated Windows browser safely, pulls latest main via fast-forward only,
 # updates venv dependencies when requirements.txt changed (or --force-pip),
-# syncs the NTFS extension mirror if needed, and preserves 100% of profiles/, config.json, secrets.json, goals/, and handoffs/.
+# syncs the NTFS extension mirror if needed, and preserves 100% of profiles/, config.json, secrets.json, and handoffs/.
 
 set -euo pipefail
 
@@ -104,5 +104,5 @@ if printf '%s\n' "$CHANGED_FILES" | grep -q "^extension/"; then
   echo "  After starting CLI, type '/reload' to hot-reload the extension (or click Reload in edge://extensions)."
 fi
 
-echo "[Update] Preserved profiles/, config.json, secrets.json, goals/, and handoffs/."
+echo "[Update] Preserved profiles/, config.json, secrets.json, and handoffs/."
 echo "[Update] Done! Launch via ./scripts/wsl/launch-all.sh."
