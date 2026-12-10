@@ -92,13 +92,18 @@ def test_api_profiles_switch_macos_dispatches_shell_script(tmp_path: Path, monke
         },
     )
 
-    popen_calls: List[Dict[str, Any]] = []
+    run_calls: List[Dict[str, Any]] = []
 
-    def fake_popen(cmd, **kwargs):
-        popen_calls.append({"cmd": cmd, "kwargs": kwargs})
-        return object()
+    class _Done:
+        returncode = 0
+        stdout = ""
+        stderr = ""
 
-    monkeypatch.setattr(srv.subprocess, "Popen", fake_popen)
+    def fake_run(cmd, **kwargs):
+        run_calls.append({"cmd": cmd, "kwargs": kwargs})
+        return _Done()
+
+    monkeypatch.setattr(srv.subprocess, "run", fake_run)
 
     with TestClient(srv.app) as client:
         resp = client.post("/api/profiles/switch", json={"id": "work", "launch": True})
@@ -107,10 +112,10 @@ def test_api_profiles_switch_macos_dispatches_shell_script(tmp_path: Path, monke
         assert data["ok"] is True
         assert data["launched"] is True
 
-    assert len(popen_calls) == 1
-    assert popen_calls[0]["cmd"] == ["bash", str(script), "--profile", "work", "--skip-config-write"]
-    assert popen_calls[0]["kwargs"].get("start_new_session") is True
-    assert "creationflags" not in popen_calls[0]["kwargs"]
+    assert len(run_calls) == 1
+    assert run_calls[0]["cmd"] == ["bash", str(script), "--profile", "work", "--skip-config-write"]
+    assert run_calls[0]["kwargs"].get("timeout") == 45
+    assert "creationflags" not in run_calls[0]["kwargs"]
 
 
 # ---------------------------------------------------------------------------

@@ -177,6 +177,9 @@ class BridgeState:
         self.media_store = MediaStore(MEDIA_DIR, base_http_url=f"http://{media_host}:{media_port}")
         self.turn_lock = asyncio.Lock()
         self.download_lock = asyncio.Lock()
+        # Serializes extension accept/evict so two handshakes cannot both register while one
+        # is awaiting WebSocket.close().
+        self.extension_connect_lock = asyncio.Lock()
         self.extensions: Dict[str, ExtensionConnection] = {}
         self.companions: List[WebSocket] = []
         self.session = SessionMetrics()
@@ -2583,58 +2586,58 @@ async def extension_websocket(ws: WebSocket) -> None:
         return
 
     await ws.accept()
-    profile_id = ws.query_params.get("profileId") or state.active_profile_id()
+    profile_id = (ws.query_params.get("profileId") or "").strip()
+    active_profile = state.active_profile_id()
 
     # --- Single-account enforcement ------------------------------------------------------------
-    # Only one Gemini account may be authenticated at a time, so only one extension may speak for
-    # the bridge. Two ways this used to be violated:
-    #   1. Two browsers opened from different --user-data-dir values, both holding a valid token.
-    #   2. One browser whose shared bridge-bootstrap.js was rewritten by a newer launch, so the
-    #      older window reconnected *claiming* the newer profileId while still driving the older
-    #      account's cookies.
-    # The profileId also has to be a configured profile: accepting any string let a client assert
-    # an identity the bridge had never created (and silently become "the" account).
-    known_profiles = set((state.config.get("profiles") or {}).get("items") or {})
-    known_profiles.add(state.active_profile_id())
-    if profile_id not in known_profiles:
+    # Only the active account may speak. A missing id used to fall back to the active profile,
+    # and any *configured* id used to be accepted and then evict the real connection. Both let a
+    # stale window (shared bootstrap, or a second profile that still has the token) take over.
+    # Reject those with 4003 and leave the current socket alone.
+    if not profile_id or profile_id != active_profile:
         logger.warning(
-            "Rejecting extension with unknown profile_id=%r (configured: %s)",
-            profile_id,
-            ",".join(sorted(known_profiles)) or "none",
+            "Rejecting extension profile_id=%r (active: %s)",
+            profile_id or "<missing>",
+            active_profile,
         )
-        await ws.close(code=4003, reason=f"Unknown profileId '{profile_id}'.")
+        await ws.close(
+            code=4003,
+            reason=f"Profile '{profile_id or ''}' is not the active account.",
+        )
         return
 
-    # Evict any older connection before registering this one. Keeping both would let a stale
-    # window receive and answer bridge requests after the operator switched accounts.
-    evicted = list(state.extensions)
-    for old_id in evicted:
-        old_conn = state.extensions.pop(old_id, None)
-        if old_conn is None:
-            continue
+    # Pop and register under the lock, before any await. Awaiting close() here used to yield
+    # and let a second handshake register alongside the first.
+    async with state.extension_connect_lock:
+        evicted_conns = []
+        for old_id in list(state.extensions):
+            old_conn = state.extensions.pop(old_id, None)
+            if old_conn is None:
+                continue
+            evicted_conns.append(old_conn)
+            for req_id, owner_id in list(state.pending_request_owners.items()):
+                if owner_id == old_id:
+                    fut = state.pending_requests.get(req_id)
+                    if fut is not None and not fut.done():
+                        fut.set_exception(ConnectionError("Extension evicted: another account connected"))
+        conn = ExtensionConnection(
+            ws=ws,
+            client_id="ext_" + uuid.uuid4().hex[:8],
+            profile_id=profile_id,
+        )
+        state.extensions[conn.client_id] = conn
+        evicted = [c.client_id for c in evicted_conns]
+    for old_conn in evicted_conns:
         logger.warning(
             "Evicting previous extension connection client_id=%s profile_id=%s "
             "(single-account policy: new client_id will be registered)",
             old_conn.client_id,
             old_conn.profile_id,
         )
-        # Fail any RPC this connection still owns so callers do not wait out their timeout.
-        for req_id, owner_id in list(state.pending_request_owners.items()):
-            if owner_id == old_id:
-                fut = state.pending_requests.get(req_id)
-                if fut is not None and not fut.done():
-                    fut.set_exception(ConnectionError("Extension evicted: another account connected"))
         try:
             await old_conn.ws.close(code=4004, reason="Another account connected; only one account is allowed.")
         except Exception as exc:
             logger.debug("Failed to close evicted extension ws: %s", exc)
-
-    conn = ExtensionConnection(
-        ws=ws,
-        client_id="ext_" + uuid.uuid4().hex[:8],
-        profile_id=profile_id,
-    )
-    state.extensions[conn.client_id] = conn
     if evicted:
         logger.warning(
             "Extension connected as profile_id=%s client_id=%s; %d previous connection(s) evicted",
@@ -2718,8 +2721,8 @@ async def extension_websocket(ws: WebSocket) -> None:
                 if msg.get("clientId"):
                     # Keep key stable in dict while updating metadata
                     conn.version = str(msg.get("version") or conn.version)
-                if msg.get("profileId"):
-                    conn.profile_id = str(msg["profileId"])
+                # profile_id is fixed at accept time. A later HELLO must not retarget this
+                # socket onto another account.
                 if msg.get("tabId") is not None:
                     conn.tab_id = msg.get("tabId")
                 if (
@@ -3100,16 +3103,62 @@ async def api_switch_profile(request: Request) -> JSONResponse:
     if profile_id not in items:
         raise HTTPException(status_code=404, detail=f"Unknown profile '{profile_id}'.")
 
-    if profile_id != state.active_profile_id():
-        # Reset session metrics & pending handoff brief so context never leaks across accounts,
-        # and drop every secondary slot: their windows/tabs belong to the previous account.
+    from bridge import wsl_proc
+
+    def _switch_argv() -> Optional[List[str]]:
+        if sys.platform == "darwin":
+            script = PROJECT_ROOT / "scripts" / "mac" / "switch-profile.sh"
+            if script.exists():
+                return ["bash", str(script), "--profile", profile_id, "--skip-config-write"]
+        elif wsl_proc.is_wsl():
+            script = PROJECT_ROOT / "scripts" / "wsl" / "switch-profile.sh"
+            if script.exists():
+                return ["bash", str(script), "--profile", profile_id, "--skip-config-write"]
+        elif os.name == "nt":
+            script = PROJECT_ROOT / "scripts" / "Switch-Profile.ps1"
+            if script.exists():
+                return [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", str(script), "-Profile", profile_id, "-SkipConfigWrite",
+                ]
+        return None
+
+    launched = False
+    switching = profile_id != state.active_profile_id()
+    # A launch is not successful just because Popen returned. Wait for the script. If it fails,
+    # leave the active profile and the current extension exactly as they were.
+    if launch_browser and switching:
+        argv = _switch_argv()
+        if argv:
+            try:
+                proc = await asyncio.to_thread(
+                    subprocess.run,
+                    argv,
+                    cwd=str(PROJECT_ROOT),
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                )
+            except subprocess.TimeoutExpired:
+                raise HTTPException(
+                    status_code=504,
+                    detail="Account switch did not finish within 45s. The active account was not changed.",
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=500, detail=f"Failed to run account switch: {exc}")
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or "switch script failed").strip()[:500]
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Account switch refused: {detail}",
+                )
+            launched = True
+
+    if switching:
         state.session = SessionMetrics()
         dropped = state.slot_pool.purge_secondary_slots()
         if dropped:
             logger.info("Dropped %d secondary slot(s) on profile switch: %s", len(dropped), ",".join(dropped))
-        # Disconnect the previous account's extension right now. Otherwise it keeps its WebSocket
-        # and can answer bridge requests with the OLD account's cookies while config already says
-        # the new profile is active -- a silent two-account window during the switch.
         evicted_ids = list(state.extensions)
         for old_id in evicted_ids:
             old_conn = state.extensions.pop(old_id, None)
@@ -3132,74 +3181,6 @@ async def api_switch_profile(request: Request) -> JSONResponse:
     state.config["profiles"] = profiles
     (PROFILES_DIR / profile_id).mkdir(parents=True, exist_ok=True)
     save_config(state.config)
-
-    from bridge import wsl_proc
-
-    launched = False
-    if launch_browser and sys.platform == "darwin":
-        switch_script = PROJECT_ROOT / "scripts" / "mac" / "switch-profile.sh"
-        if switch_script.exists():
-            try:
-                subprocess.Popen(
-                    [
-                        "bash",
-                        str(switch_script),
-                        "--profile",
-                        profile_id,
-                        "--skip-config-write",
-                    ],
-                    cwd=str(PROJECT_ROOT),
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-                launched = True
-            except Exception as exc:
-                logger.warning("Failed to launch switch-profile.sh: %s", exc)
-    elif launch_browser and wsl_proc.is_wsl():
-        switch_script = PROJECT_ROOT / "scripts" / "wsl" / "switch-profile.sh"
-        if switch_script.exists():
-            try:
-                subprocess.Popen(
-                    [
-                        "bash",
-                        str(switch_script),
-                        "--profile",
-                        profile_id,
-                        "--skip-config-write",
-                    ],
-                    cwd=str(PROJECT_ROOT),
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-                launched = True
-            except Exception as exc:
-                logger.warning("Failed to launch WSL switch-profile.sh: %s", exc)
-    elif launch_browser and os.name == "nt":
-        switch_script = PROJECT_ROOT / "scripts" / "Switch-Profile.ps1"
-        if switch_script.exists():
-            try:
-                subprocess.Popen(
-                    [
-                        "powershell",
-                        "-NoProfile",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-File",
-                        str(switch_script),
-                        "-Profile",
-                        profile_id,
-                        "-SkipConfigWrite",
-                    ],
-                    cwd=str(PROJECT_ROOT),
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                launched = True
-            except Exception as exc:
-                logger.warning("Failed to launch Switch-Profile.ps1: %s", exc)
 
     snap = state.snapshot()
     await state.broadcast_companion({"type": "STATE", "state": snap})

@@ -14,6 +14,8 @@ import mimetypes
 import os
 import sys
 from pathlib import Path
+
+from bridge.turn_errors import detect_turn_error_code
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 import httpx
@@ -523,6 +525,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if not prompt:
                     raise BridgeError("Prompt is empty.", exit_code=EXIT_AUTH_OR_CONFIG)
                 if args.stream or args.jsonl:
+                    chunks: List[str] = []
                     for ev in client.ask_stream(prompt, model=args.model):
                         if args.jsonl:
                             print(
@@ -536,16 +539,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 ),
                                 flush=True,
                             )
-                        else:
-                            if ev["text"]:
-                                sys.stdout.write(ev["text"])
-                                sys.stdout.flush()
+                        elif ev["text"]:
+                            sys.stdout.write(ev["text"])
+                            sys.stdout.flush()
+                        if ev.get("text"):
+                            chunks.append(str(ev["text"]))
                     if not args.jsonl:
                         sys.stdout.write("\n")
                         sys.stdout.flush()
+                    if detect_turn_error_code("".join(chunks)):
+                        return EXIT_REMOTE_ERROR
                 else:
                     text = client.ask(prompt, model=args.model, stream=False)
                     print(text)
+                    if detect_turn_error_code(text):
+                        return EXIT_REMOTE_ERROR
                 return EXIT_OK
 
     except BridgeError as e:

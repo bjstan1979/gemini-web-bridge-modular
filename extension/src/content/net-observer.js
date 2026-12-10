@@ -235,7 +235,10 @@
                     if (utf8) {
                       try { acc.feedText(utf8.decode(), true); } catch (e) { /* ignore */ }
                     }
-                    markDone('net_end', acc.summary());
+                    // A finished body is not a successful answer. 429/401 still carry a partial
+                    // payload; reporting net_end made the turn runner treat that partial as done.
+                    const failed = !!(resp && typeof resp.status === 'number' && resp.status >= 400);
+                    markDone(failed ? 'net_error' : 'net_end', acc.summary());
                   }
                 }).catch(function () {
                   markDone('net_error', acc.summary());
@@ -246,7 +249,8 @@
             }
           }
         } catch (e) { /* fall back to immediate end */ }
-        markDone('net_end');
+        const failed = !!(resp && typeof resp.status === 'number' && resp.status >= 400);
+        markDone(failed ? 'net_error' : 'net_end');
         return resp;
       }, function (err) {
         markDone('net_error');

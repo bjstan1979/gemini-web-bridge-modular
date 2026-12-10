@@ -605,6 +605,13 @@ def _download_files_to_dest(
     return True, "\n".join(lines), files
 
 
+def _is_removed_goal_command(text: str) -> bool:
+    """True when the text is the removed /goal command, not a prompt that merely mentions it."""
+    first = (text or "").strip().splitlines()[0].strip() if text else ""
+    head = first.split(None, 1)[0].lower() if first else ""
+    return head == "/goal"
+
+
 def stream_plain(
     client: httpx.Client,
     base_url: str,
@@ -802,6 +809,10 @@ def stream_plain(
             print()
         return 0
     except KeyboardInterrupt:
+        try:
+            client.post(f"{base_url}/api/turn/stop", timeout=3.0)
+        except Exception:
+            pass
         return 130
     except Exception as exc:
         if json_output:
@@ -2457,6 +2468,9 @@ def _handle_multitask_command(
         if sub == "new":
             prev_idx = task_manager.active_index
             new_sess = task_manager.create_session(switch=True)
+            if new_sess is None:
+                console.print("[#eab308]已达到并发会话上限，请先关闭一个空闲会话。[/]")
+                return True
             _sync_client_session_header(client, new_sess.session_key)
             note = f"（原会话 #{prev_idx} 保留，输入 /task {prev_idx} 可随时切回）"
             console.print(f"[#38bdf8]已新开并发会话 #{new_sess.index}[/] [#94a3b8]{note}[/]")
@@ -2503,6 +2517,9 @@ def _handle_multitask_command(
         outgoing = _consume_queued_attachments(prompt_body, queued_attachments, console)
         prepared = prepare_prompt(outgoing)
         new_sess = task_manager.create_session(switch=False)
+        if new_sess is None:
+            console.print("[#eab308]已达到并发会话上限，请先关闭一个空闲会话。[/]")
+            return True
         task_manager.start_turn(new_sess, prepared, attached=False)
         console.print(
             f"[#22c55e]已在后台启动会话 #{new_sess.index}[/] [#94a3b8]（{new_sess.session_key}）。"
@@ -2516,6 +2533,9 @@ def _handle_multitask_command(
         if active.is_running:
             prev_idx = active.index
             new_sess = task_manager.create_session(switch=True)
+            if new_sess is None:
+                console.print("[#eab308]已达到并发会话上限，请先关闭一个空闲会话。[/]")
+                return True
             _sync_client_session_header(client, new_sess.session_key)
             console.print(
                 f"[#38bdf8]已新开并发会话 #{new_sess.index}[/] "
@@ -3730,6 +3750,16 @@ def main() -> int:
             prompt_to_send, expand_mentions = _prepare_non_interactive_prompt(
                 non_interactive_prompt, human_typed, piped, Path.cwd()
             )
+            command_text = human_typed if human_typed else (piped or "")
+            if _is_removed_goal_command(command_text):
+                print(
+                    "/goal 已移除。无人值守的多轮自动循环是触发 Google 风控"
+                    "（验证码/限流/账号封禁）最主要的原因，所以该模式已被删除。\n"
+                    "替代方案: 直接对话或使用 Task 模式逐轮推进；如需批量处理，请自行控制节奏，"
+                    "每轮之间留出间隔并留意验证码与限流提示。",
+                    file=sys.stderr,
+                )
+                return 0
             return stream_plain(
                 client,
                 base_url,

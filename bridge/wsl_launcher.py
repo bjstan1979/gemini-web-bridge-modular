@@ -620,12 +620,26 @@ def cmd_start_engine(
     _require_bridge_health(ensure_bridge_running(root, cfg, quiet=quiet))
 
     if skip_browser:
-        # No browser will be started, so the extension identity must match whatever is already live.
-        live = _find_running_account_windows(
-            host, port, root, _win_profiles_root(root, configured_root),
-            wsl_proc.resolve_wsl_windows_profile_dir(root, COMPANION_PROFILE_ID, configured_root),
+        # No browser will be started, so the extension identity must match whatever is already
+        # live. Rewriting the shared bootstrap while a *different* account is still up is how the
+        # old window later reconnects claiming this profile.
+        profiles_root = _win_profiles_root(root, configured_root)
+        companion_dir = wsl_proc.resolve_wsl_windows_profile_dir(
+            root, COMPANION_PROFILE_ID, configured_root
         )
-        if live:
+        own_dir = wsl_proc.resolve_wsl_windows_profile_dir(root, active_profile, configured_root)
+        live = _find_running_account_windows(host, port, root, profiles_root, companion_dir)
+        own = set(_profile_pids(host, port, root, own_dir))
+        other = [pid for pid in live if pid not in own]
+        if other:
+            print(
+                "[Engine] Error: another account's browser is already running "
+                f"(PID(s): {' '.join(str(p) for p in other)}). "
+                "Refusing to rewrite the shared extension identity.",
+                file=sys.stderr,
+            )
+            return 1
+        if own:
             _ensure_bootstrap_js(root, host, port, active_profile)
         return 0
 
@@ -665,55 +679,94 @@ def cmd_start_engine(
         own_pids = [int(p) for p in (wsl_proc.find_wsl_windows_browser_pids(profile_dir=win_profile_dir) or [])]
     running_pids = sorted(set(root_pids) | set(own_pids))
 
+    own_set = set(own_pids)
+    other_pids = [pid for pid in running_pids if pid not in own_set]
     already_running = False
-    if running_pids:
-        if own_pids:
-            _ensure_bootstrap_js(root, host, port, active_profile)
-            already_running = True
-            if not quiet:
-                print(f"[Engine] Windows browser profile '{active_profile}' is already running (skipping duplicate launch).")
-        elif switch_accounts:
-            if not quiet:
-                print(f"[Engine] Closing the current account's browser before switching to '{active_profile}'...")
-            closed = _close_running_account_windows(
-                host, port, root, win_profiles_root, companion_dir, account_dirs
+    if other_pids and not switch_accounts:
+        # Own window being up does not excuse leaving another account authenticated.
+        print(
+            "[Engine] Error: another account's browser is already running "
+            f"(PID(s): {' '.join(str(p) for p in other_pids)}).\n"
+            "Only one Gemini account may be logged in at a time. Close it first "
+            f"(or run `switch-profile.sh --profile {active_profile}` to switch accounts safely).",
+            file=sys.stderr,
+        )
+        return 1
+    if other_pids and switch_accounts and not own_pids:
+        if not quiet:
+            print(f"[Engine] Closing the current account's browser before switching to '{active_profile}'...")
+        closed = _close_running_account_windows(
+            host, port, root, win_profiles_root, companion_dir, account_dirs
+        )
+        if not quiet and closed:
+            print(f"[Engine] Closed PID(s): {' '.join(str(p) for p in closed)}")
+        deadline = time.monotonic() + 10.0
+        remaining: List[int] = []
+        while time.monotonic() < deadline:
+            remaining = sorted(
+                set(_find_running_account_windows(host, port, root, win_profiles_root, companion_dir))
+                | set(wsl_proc.find_wsl_windows_browser_pids(profile_dir=win_profile_dir) or [])
             )
-            if not quiet and closed:
-                print(f"[Engine] Closed PID(s): {' '.join(str(p) for p in closed)}")
-            # Wait for the old window to actually go away before opening the new one; otherwise
-            # both are briefly authenticated at the same time, which is what we are preventing.
-            deadline = time.monotonic() + 10.0
-            remaining: List[int] = []
-            while time.monotonic() < deadline:
-                remaining = sorted(
-                    set(_find_running_account_windows(host, port, root, win_profiles_root, companion_dir))
-                    | set(wsl_proc.find_wsl_windows_browser_pids(profile_dir=win_profile_dir) or [])
-                )
-                if not remaining:
-                    break
-                time.sleep(0.2)
             if not remaining:
-                remaining = sorted(
-                    set(_find_running_account_windows(host, port, root, win_profiles_root, companion_dir))
-                    | set(wsl_proc.find_wsl_windows_browser_pids(profile_dir=win_profile_dir) or [])
-                )
-            if remaining:
-                print(
-                    "[Engine] Error: the previous account's browser did not close "
-                    f"(PID(s): {' '.join(str(p) for p in remaining)}). Refusing to open a second account.",
-                    file=sys.stderr,
-                )
-                return 1
-            _ensure_bootstrap_js(root, host, port, active_profile)
-        else:
+                break
+            time.sleep(0.2)
+        if not remaining:
+            remaining = sorted(
+                set(_find_running_account_windows(host, port, root, win_profiles_root, companion_dir))
+                | set(wsl_proc.find_wsl_windows_browser_pids(profile_dir=win_profile_dir) or [])
+            )
+        if remaining:
             print(
-                "[Engine] Error: another account's browser is already running "
-                f"(PID(s): {' '.join(str(p) for p in running_pids)}).\n"
-                "Only one Gemini account may be logged in at a time. Close it first "
-                f"(or run `switch-profile.sh --profile {active_profile}` to switch accounts safely).",
+                "[Engine] Error: the previous account's browser did not close "
+                f"(PID(s): {' '.join(str(p) for p in remaining)}). Refusing to open a second account.",
                 file=sys.stderr,
             )
             return 1
+        running_pids = []
+        own_pids = []
+    elif other_pids and switch_accounts and own_pids:
+        # This profile is already up. Close every *other* account, but do not root-sweep:
+        # that would also kill the window we intend to keep.
+        if not quiet:
+            print(f"[Engine] Closing the other account's browser; '{active_profile}' is already running...")
+        other_dirs = [
+            d for d in account_dirs
+            if d and d != win_profile_dir and d != companion_dir
+        ]
+        for pdir in other_dirs:
+            resp = _win_op(
+                host, port, {"op": "stop_browsers", "profile_dir": pdir}, timeout=15.0, root=root
+            )
+            if not (resp and resp.get("ok")):
+                wsl_proc.stop_wsl_windows_browsers_by_dir(pdir)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            still_root = _find_running_account_windows(
+                host, port, root, win_profiles_root, companion_dir
+            )
+            still_own = set(_profile_pids(host, port, root, win_profile_dir))
+            if not [pid for pid in still_root if pid not in still_own]:
+                break
+            time.sleep(0.2)
+        still_root = _find_running_account_windows(host, port, root, win_profiles_root, companion_dir)
+        still_own = set(_profile_pids(host, port, root, win_profile_dir))
+        still_other = [pid for pid in still_root if pid not in still_own]
+        if still_other:
+            print(
+                "[Engine] Error: the other account's browser did not close "
+                f"(PID(s): {' '.join(str(p) for p in still_other)}). Refusing to leave two accounts up.",
+                file=sys.stderr,
+            )
+            return 1
+        own_pids = sorted(still_own)
+    if own_pids:
+        _ensure_bootstrap_js(root, host, port, active_profile)
+        already_running = True
+        if not quiet:
+            print(
+                f"[Engine] Windows browser profile '{active_profile}' is already running "
+                "(skipping duplicate launch)."
+            )
         if wait_extension_s and wait_extension_s > 0:
             ext_deadline = time.monotonic() + float(wait_extension_s)
             while time.monotonic() < ext_deadline:
@@ -728,9 +781,7 @@ def cmd_start_engine(
                 file=sys.stderr,
             )
             return 1
-        if already_running:
-            return 0
-        # Switch mode already verified that no account window is left, so fall through to launch.
+        return 0
 
     # No account window is left: the shared bootstrap may now safely describe this account.
     _ensure_bootstrap_js(root, host, port, active_profile)

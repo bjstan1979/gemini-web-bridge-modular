@@ -187,19 +187,28 @@ class TuiTaskManager:
     def list_sessions(self) -> List[TuiTaskSession]:
         return [self.sessions[i] for i in sorted(self.sessions.keys())]
 
-    def create_session(self, *, title: str = "", switch: bool = True) -> TuiTaskSession:
+    def create_session(self, *, title: str = "", switch: bool = True) -> Optional[TuiTaskSession]:
         with self._lock:
+            if len(self.sessions) >= self.max_sessions:
+                return None
+            used = {s.session_key for s in self.sessions.values() if s.session_key}
+            if self.primary_session_key:
+                used.add(self.primary_session_key)
             idx = self._next_session_index
-            self._next_session_index += 1
-            skey = f"tui-{idx}"
+            while True:
+                skey = f"tui-{idx}"
+                idx += 1
+                if skey not in used:
+                    break
+            self._next_session_index = idx
             sess = TuiTaskSession(
-                index=idx,
+                index=idx - 1,
                 session_key=skey,
-                title=(title.strip()[:40] if title.strip() else f"会话 #{idx}"),
+                title=(title.strip()[:40] if title.strip() else f"会话 #{idx - 1}"),
             )
-            self.sessions[idx] = sess
+            self.sessions[sess.index] = sess
             if switch:
-                self.active_index = idx
+                self.active_index = sess.index
             return sess
 
     def switch_session(self, index: int) -> Optional[TuiTaskSession]:

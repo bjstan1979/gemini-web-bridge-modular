@@ -40,6 +40,7 @@
     streamConvId: '',
     streamHasPayload: false,
     streamEndedCleanly: false,
+    streamFailed: false,
     streamSeq: 0,
     turnStreamCount: 0,
     sessionMeta: { at: '', bl: '', fSid: '' },
@@ -50,6 +51,7 @@
     netState.streamThought = '';
     netState.streamHasPayload = false;
     netState.streamEndedCleanly = false;
+    netState.streamFailed = false;
     netState.turnStreamCount = 0;
   }
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -84,6 +86,16 @@
           }
           return;
         }
+        if (d.event === 'net_error' && d.isGenStream) {
+          netState.streamFailed = true;
+          netState.streamEndedCleanly = false;
+          if (typeof d.finalText === 'string' && d.finalText) netState.streamText = d.finalText;
+          else if (typeof d.text === 'string' && d.text) netState.streamText = d.text;
+          if (typeof netState.onPayloadCallback === 'function') {
+            try { netState.onPayloadCallback(); } catch (e2) { /* ignore */ }
+          }
+          return;
+        }
         if (d.event === 'net_end' && d.isGenStream) {
           if (d.hasParsedPayload) {
             if (typeof d.finalText === 'string' && d.finalText) netState.streamText = d.finalText;
@@ -110,6 +122,17 @@
 
   function normText(s) {
     return String(s || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function isPlaceholderAnswer(text) {
+    return /^gemini\s*(?:说|said)\s*[:：]?$/i.test(normText(text));
+  }
+
+  function substantiveAnswerText(container) {
+    if (!container) return '';
+    const md = extractResponseMarkdown(container);
+    if (md && !isPlaceholderAnswer(md)) return md;
+    return '';
   }
 
   function isVisible(el) {
@@ -1546,7 +1569,7 @@
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
     const tag = el.tagName.toLowerCase();
     if (tag === 'script' || tag === 'style' || tag === 'svg' || tag === 'mat-icon' || tag === 'button') return true;
-    if (tag === 'remy-confirmation-card-v2' || tag === 'model-thoughts' || tag === 'thought-chip' || tag === 'generated-file') return true;
+    if (tag === 'remy-confirmation-card-v2' || tag === 'remy-confirmation-card' || tag === 'tool-call-card' || tag === 'model-thoughts' || tag === 'thought-chip' || tag === 'generated-file') return true;
     if (el.getAttribute('aria-hidden') === 'true') return true;
     const cls = String(el.className || '');
     if (/(copy-button|feedback|action-bar|response-footer|tts-button|visually-hidden|cdk-visually-hidden|sr-only|thoughts-header|code-block-decoration)/i.test(cls)) {
@@ -2438,6 +2461,7 @@
       const existingResponses = getResponseContainers();
       const beforeRespCount = existingResponses.length;
       const lastBeforeResp = beforeRespCount ? existingResponses[beforeRespCount - 1] : null;
+      const beforeAnswerText = substantiveAnswerText(lastBeforeResp);
       const existingUserTurns = countExistingUserTurns();
 
       // Auto-select preferred Chat/Task mode on a fresh chat landing page (default: task)
@@ -2701,22 +2725,33 @@
           }
 
           // Locate newly appended response container (and re-bind if Angular/Task-mode replaced or detached it!)
+          if (netState.streamFailed && netState.activeStreams === 0 && !finished) {
+            finish(Object.assign(new Error('Generation stream failed'), { code: 'upstream_error' }));
+            return;
+          }
+
           const currentResps = getResponseContainers();
+          function bindIfNewAnswer(candidate) {
+            if (!candidate || candidate === lastBeforeResp) return false;
+            const text = substantiveAnswerText(candidate);
+            if (!text || text === beforeAnswerText || isPlaceholderAnswer(text)) return false;
+            targetResp = candidate;
+            turnFsm.markActivity();
+            return true;
+          }
           if (!targetResp || !targetResp.isConnected) {
             if (currentResps.length > beforeRespCount) {
-              targetResp = currentResps[currentResps.length - 1];
-              turnFsm.markActivity();
-            } else if (currentResps.length && currentResps[currentResps.length - 1] !== lastBeforeResp) {
-              targetResp = currentResps[currentResps.length - 1];
-              turnFsm.markActivity();
+              const newest = currentResps[currentResps.length - 1];
+              if (!bindIfNewAnswer(newest) && newest && newest !== lastBeforeResp) {
+                // Count increased but the markdown is not ready yet. Bind without calling the
+                // previous answer "activity", so idle settle cannot finish on the old text.
+                targetResp = newest;
+              }
+            } else if (currentResps.length) {
+              bindIfNewAnswer(currentResps[currentResps.length - 1]);
             }
           } else if (currentResps.length > 0 && currentResps[currentResps.length - 1] !== targetResp) {
-            // Task mode can append a newer response container after an initial plan/status block
-            const newest = currentResps[currentResps.length - 1];
-            if (newest !== lastBeforeResp) {
-              targetResp = newest;
-              turnFsm.markActivity();
-            }
+            bindIfNewAnswer(currentResps[currentResps.length - 1]);
           }
 
           // Count confirmation / tool cards observed during this turn
@@ -2855,7 +2890,9 @@
           // Check Turn-Done condition via explicit Turn FSM (network stream + DOM signals)
           const idleMs = Date.now() - lastChangeAt;
           const elapsed = Date.now() - startedAt;
-          const hasResponseContent = !!(lastText || (targetResp && targetResp.querySelector(SEL.responseMedia)));
+          const mediaEl = targetResp && targetResp.querySelector(SEL.responseMedia);
+          const mediaInToolCard = !!(mediaEl && mediaEl.closest && mediaEl.closest('tool-call-card, remy-confirmation-card-v2, remy-confirmation-card'));
+          const hasResponseContent = !!(lastText && !isPlaceholderAnswer(lastText)) || !!(mediaEl && !mediaInToolCard);
           const doneStep = turnFsm.step({
             now: Date.now(),
             stopVisible: stopVisible,
@@ -2889,7 +2926,7 @@
             const fallbackTxt = targetResp ? normText(targetResp.innerText || '') : '';
             // The UI can render only the speaker label before the answer arrives.
             // Keep waiting instead of treating that placeholder as a completed response.
-            if (fallbackTxt && !/^gemini\s*(?:说|said)\s*[:：]?$/i.test(fallbackTxt)) {
+            if (fallbackTxt && !isPlaceholderAnswer(fallbackTxt) && !targetResp.querySelector('tool-call-card, remy-confirmation-card-v2')) {
               finish(null, fallbackTxt);
             }
           }
@@ -2955,8 +2992,8 @@
             });
           }
           lastText = freshMd;
-        } else if (!lastText) {
-          lastText = freshMd || (targetResp ? normText(targetResp.innerText || '') : '');
+        } else if (!lastText && freshMd && !isPlaceholderAnswer(freshMd)) {
+          lastText = freshMd;
         }
       }
       if (turnState.cancelled) return;

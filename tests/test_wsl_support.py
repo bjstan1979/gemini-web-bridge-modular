@@ -413,8 +413,18 @@ def test_api_profiles_switch_wsl_dispatches_shell_script(tmp_path: Path, monkeyp
         },
     )
 
-    popen_calls: List[Dict[str, Any]] = []
-    monkeypatch.setattr(srv.subprocess, "Popen", lambda cmd, **kw: popen_calls.append({"cmd": cmd, "kwargs": kw}) or object())
+    run_calls: List[Dict[str, Any]] = []
+
+    class _Done:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    monkeypatch.setattr(
+        srv.subprocess,
+        "run",
+        lambda cmd, **kw: run_calls.append({"cmd": cmd, "kwargs": kw}) or _Done(),
+    )
 
     with TestClient(srv.app) as client:
         resp = client.post("/api/profiles/switch", json={"id": "work", "launch": True})
@@ -422,9 +432,9 @@ def test_api_profiles_switch_wsl_dispatches_shell_script(tmp_path: Path, monkeyp
         assert resp.json()["ok"] is True
         assert resp.json()["launched"] is True
 
-    assert len(popen_calls) == 1
-    assert popen_calls[0]["cmd"] == ["bash", str(script), "--profile", "work", "--skip-config-write"]
-    assert popen_calls[0]["kwargs"].get("start_new_session") is True
+    assert len(run_calls) == 1
+    assert run_calls[0]["cmd"] == ["bash", str(script), "--profile", "work", "--skip-config-write"]
+    assert run_calls[0]["kwargs"].get("timeout") == 45
 
 
 def test_api_browser_visibility_and_wsl_win_op(monkeypatch: pytest.MonkeyPatch) -> None:

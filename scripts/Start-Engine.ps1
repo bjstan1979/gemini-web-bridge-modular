@@ -75,7 +75,11 @@ $bootstrapJs = @"
   };
 })(typeof globalThis !== 'undefined' ? globalThis : self);
 "@
-[System.IO.File]::WriteAllText($BootstrapPath, $bootstrapJs, (New-Object System.Text.UTF8Encoding($false)))
+function Write-EngineBootstrap {
+    # Called only after this profile is the one that will be live. Writing earlier lets a
+    # refusal leave the old window's extension claiming the new account.
+    [System.IO.File]::WriteAllText($BootstrapPath, $bootstrapJs, (New-Object System.Text.UTF8Encoding($false)))
+}
 
 function Test-BridgeHealthy {
     param([string]$Url)
@@ -191,23 +195,20 @@ function Get-DedicatedBrowsers {
 
 $companionDir = Join-Path $profilesRoot "_companion"
 $runningAll = @(Get-DedicatedBrowsers -RootPrefix $profilesRoot -ExactDir $profileDir -ExcludeDir $companionDir)
-if ($runningAll.Count -gt 0) {
-    $ownOnly = @(Get-DedicatedBrowsers -RootPrefix "" -ExactDir $profileDir)
-    if ($ownOnly.Count -gt 0) {
-        Write-Info "[Engine] Browser profile '$Profile' is already running (skipping duplicate launch)." "Green"
-        exit 0
-    }
-    if (-not $SwitchAccounts) {
-        $pids = ($runningAll | ForEach-Object { $_.ProcessId }) -join ', '
-        Write-Error "[Engine] Error: another account's browser is already running (PID(s): $pids). Only one Gemini account may be logged in at a time. Close it first, or run Switch-Profile.ps1 to switch accounts safely."
-        exit 1
-    }
+$ownOnly = @(Get-DedicatedBrowsers -RootPrefix "" -ExactDir $profileDir)
+$ownIds = @($ownOnly | ForEach-Object { $_.ProcessId })
+$otherRunning = @($runningAll | Where-Object { $ownIds -notcontains $_.ProcessId })
+if ($otherRunning.Count -gt 0 -and -not $SwitchAccounts) {
+    $pids = ($otherRunning | ForEach-Object { $_.ProcessId }) -join ', '
+    Write-Error "[Engine] Error: another account's browser is already running (PID(s): $pids). Only one Gemini account may be logged in at a time. Close it first, or run Switch-Profile.ps1 to switch accounts safely."
+    exit 1
+}
+if ($otherRunning.Count -gt 0 -and $SwitchAccounts -and $ownOnly.Count -eq 0) {
     Write-Info "[Engine] Closing the current account's browser before switching to '$Profile'..." "Cyan"
     $runningAll | ForEach-Object {
         $proc = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
         if ($proc) { $proc.CloseMainWindow() | Out-Null }
     }
-    # Wait for them to really disappear; otherwise both accounts are briefly authenticated at once.
     $deadline = (Get-Date).AddSeconds(10)
     while ((Get-Date) -lt $deadline) {
         if (@(Get-DedicatedBrowsers -RootPrefix $profilesRoot -ExactDir $profileDir -ExcludeDir $companionDir).Count -eq 0) { break }
@@ -219,8 +220,32 @@ if ($runningAll.Count -gt 0) {
         Write-Error "[Engine] Error: the previous account's browser did not close (PID(s): $pids). Refusing to open a second account."
         exit 1
     }
+} elseif ($otherRunning.Count -gt 0 -and $SwitchAccounts -and $ownOnly.Count -gt 0) {
+    Write-Info "[Engine] Closing the other account's browser; '$Profile' is already running..." "Cyan"
+    $otherRunning | ForEach-Object {
+        $proc = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
+        if ($proc) { $proc.CloseMainWindow() | Out-Null }
+    }
+    $deadline = (Get-Date).AddSeconds(10)
+    while ((Get-Date) -lt $deadline) {
+        $still = @(Get-DedicatedBrowsers -RootPrefix $profilesRoot -ExactDir $profileDir -ExcludeDir $companionDir | Where-Object { $ownIds -notcontains $_.ProcessId })
+        if ($still.Count -eq 0) { break }
+        Start-Sleep -Milliseconds 200
+    }
+    $still = @(Get-DedicatedBrowsers -RootPrefix $profilesRoot -ExactDir $profileDir -ExcludeDir $companionDir | Where-Object { $ownIds -notcontains $_.ProcessId })
+    if ($still.Count -gt 0) {
+        $pids = ($still | ForEach-Object { $_.ProcessId }) -join ', '
+        Write-Error "[Engine] Error: the other account's browser did not close (PID(s): $pids). Refusing to leave two accounts up."
+        exit 1
+    }
+}
+if ($ownOnly.Count -gt 0) {
+    Write-EngineBootstrap
+    Write-Info "[Engine] Browser profile '$Profile' is already running (skipping duplicate launch)." "Green"
+    exit 0
 }
 
+Write-EngineBootstrap
 Write-Info "[Engine] Launching browser with profile '$Profile' ($profileDir)..." "Cyan"
 $browserArgs = @(
     "--user-data-dir=$profileDir",

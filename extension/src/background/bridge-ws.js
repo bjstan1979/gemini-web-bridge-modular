@@ -55,6 +55,7 @@
   let reconnectTimer = 0;
   // Set when the bridge told us this window is not the active account (see sock.onclose below).
   let singleAccountBlocked = '';
+  const SINGLE_ACCOUNT_BLOCK_KEY = 'gwbSingleAccountBlocked';
   let heartbeatTimer = 0;
   let connectWatchdog = 0;
   let lastPongAt = 0;
@@ -322,10 +323,8 @@
     const httpUrl = boot.httpUrl || stored.httpUrl || 'http://127.0.0.1:18765';
     const token = boot.token || stored.token || '';
     const profileId = boot.profileId || stored.profileId || 'default';
-    // A rewritten bootstrap means this window was relaunched for an account; clear any block.
-    if (singleAccountBlocked && boot.profileId && stored.profileId !== boot.profileId) {
-      singleAccountBlocked = '';
-    }
+    // Do not clear the block because the shared bootstrap file changed. A stale window's
+    // service worker restarts and would otherwise adopt the new account's identity.
 
     if (boot.token && (stored.token !== boot.token || stored.profileId !== profileId || stored.wsUrl !== wsUrl)) {
       try {
@@ -1378,6 +1377,11 @@
             body: body
           }
         );
+        const finalUrl = String((resp && resp.url) || '');
+        if (/\/sorry(?:\/|\?|$)|captcha|signin\/challenge/i.test(finalUrl)) {
+          enterRiskControlHold('batchexecute redirected to a challenge page');
+          return null;
+        }
         if (!resp || !resp.ok) {
           // Google batchexecute returns 400 (as well as 401/403) when SNlM0e is stale or account switched.
           if (resp && (resp.status === 400 || resp.status === 401 || resp.status === 403)) {
@@ -2433,8 +2437,32 @@
     }, HEARTBEAT_MS);
   }
 
-  function setSingleAccountBlocked(reason) {
+  function persistSingleAccountBlock(reason) {
     singleAccountBlocked = reason || 'blocked';
+    try {
+      if (chrome.storage && chrome.storage.session && chrome.storage.session.set) {
+        chrome.storage.session.set({ [SINGLE_ACCOUNT_BLOCK_KEY]: singleAccountBlocked });
+      }
+    } catch (e) { /* session storage is optional; the in-memory flag still covers this lifetime */ }
+  }
+
+  function loadSingleAccountBlock() {
+    try {
+      if (!(chrome.storage && chrome.storage.session && chrome.storage.session.get)) {
+        return Promise.resolve(singleAccountBlocked);
+      }
+      return chrome.storage.session.get([SINGLE_ACCOUNT_BLOCK_KEY]).then(function (res) {
+        const saved = res && res[SINGLE_ACCOUNT_BLOCK_KEY];
+        if (saved) singleAccountBlocked = String(saved);
+        return singleAccountBlocked;
+      }).catch(function () { return singleAccountBlocked; });
+    } catch (e) {
+      return Promise.resolve(singleAccountBlocked);
+    }
+  }
+
+  function setSingleAccountBlocked(reason) {
+    persistSingleAccountBlock(reason);
     stopHeartbeat();
     const sock = ws;
     ws = null;
@@ -2455,6 +2483,7 @@
   }
 
   async function connect() {
+    await loadSingleAccountBlock();
     if (singleAccountBlocked) return;
     if (connecting) return;
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;

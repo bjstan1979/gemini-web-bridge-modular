@@ -153,6 +153,42 @@ def test_start_engine_closes_the_old_window_when_explicitly_switching(tmp_path, 
     assert set(calls["bootstrap"]) == {"pro2"}
 
 
+def test_start_engine_refuses_when_the_requested_account_and_another_are_both_up(tmp_path, launcher) -> None:
+    """Own window already running must not excuse leaving a second account authenticated."""
+    wsl_launcher, _wsl_proc, calls, _mp = launcher
+    root = _make_root(
+        tmp_path, active="pro2", items={"default": {"label": "A"}, "pro2": {"label": "B"}}
+    )
+    _fake_pids(
+        calls,
+        {
+            PROFILES_ROOT_WIN: [111, 222],
+            PROFILES_ROOT_WIN + "\\pro2": [222],
+            PROFILES_ROOT_WIN + "\\default": [111],
+        },
+    )
+
+    rc = wsl_launcher.cmd_start_engine(root, quiet=True)
+
+    assert rc != 0
+    assert calls["launched"] == []
+    assert calls["bootstrap"] == [], "must not rewrite identity while the other account is still up"
+    assert calls["closed"] == []
+
+
+def test_skip_browser_does_not_rewrite_bootstrap_for_a_different_live_account(tmp_path, launcher) -> None:
+    wsl_launcher, _wsl_proc, calls, _mp = launcher
+    root = _make_root(
+        tmp_path, active="pro2", items={"default": {"label": "A"}, "pro2": {"label": "B"}}
+    )
+    _fake_pids(calls, {PROFILES_ROOT_WIN: [111], PROFILES_ROOT_WIN + "\\default": [111]})
+
+    rc = wsl_launcher.cmd_start_engine(root, quiet=True, skip_browser=True)
+
+    assert rc != 0
+    assert calls["bootstrap"] == []
+
+
 def test_start_engine_does_nothing_extra_when_the_same_account_is_running(tmp_path, launcher, monkeypatch) -> None:
     wsl_launcher, wsl_proc, calls, mp = launcher
     root = _make_root(
