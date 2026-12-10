@@ -393,6 +393,12 @@
   }
 
   function detectComposerOrPageError(container) {
+    // Risk-control interstitial check runs FIRST and ignores the composer/response container:
+    // when Google serves a CAPTCHA / "unusual traffic" / /sorry/ page the conversation UI is
+    // gone, so any in-composer lookup would miss it and the turn would look like an empty answer.
+    const risk = detectRiskControlPage();
+    if (risk) return risk;
+
     // Check snackbars / alert banners / error messages
     const errorNodes = document.querySelectorAll(
       '.mat-mdc-snack-bar-label, [role="alert"], .error-message, .rate-limit-banner, .quota-banner, message-error'
@@ -421,6 +427,46 @@
       }
     }
     return null;
+  }
+
+  // --- Google risk-control / anti-abuse interstitials -------------------------
+  // These are NOT ordinary errors: they mean Google has decided this session looks automated.
+  // Continuing to send prompts turns a soft challenge into an enforcement action, so every
+  // caller must stop instead of retrying. Detected by URL first (cheapest and most reliable),
+  // then by page text, because the interstitial replaces the whole conversation UI.
+  const RISK_URL_RE = /(?:\/sorry\/|\/v2\/sorry|recaptcha|\/challenge|consent\.google\.com)/i;
+  const RISK_TEXT_RE = new RegExp(
+    'unusual traffic' +
+    '|not a robot' +
+    '|automated queries' +
+    '|verify (?:that )?you(?:\'re| are) (?:a )?(?:human|not a robot)' +
+    '|our systems have detected' +
+    '|this request looks like it might be' +
+    '|检测到.{0,6}(?:异常|可疑)' +
+    '|(?:请|需要)(?:完成|进行).{0,8}验证' +
+    '|验证码',
+    'i'
+  );
+
+  function riskControlMessage() {
+    const href = String((window.location && window.location.href) || '');
+    if (RISK_URL_RE.test(href)) {
+      return 'Google 将本次会话重定向到人机验证页面: ' + href;
+    }
+    const body = document.body;
+    if (!body) return '';
+    const txt = normText(body.innerText || body.textContent || '').slice(0, 4000);
+    if (!txt) return '';
+    const m = txt.match(RISK_TEXT_RE);
+    if (!m) return '';
+    const idx = Math.max(0, txt.toLowerCase().indexOf(String(m[0]).toLowerCase()));
+    return txt.slice(idx, idx + 200).trim();
+  }
+
+  function detectRiskControlPage() {
+    const msg = riskControlMessage();
+    if (!msg) return null;
+    return { code: 'captcha_required', error: msg };
   }
 
   function emitQuotaNoticeIfNew(text) {
@@ -1230,7 +1276,52 @@
     editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
   }
 
-  function insertTextAtCursor(editor, text) {
+  // --- Human-paced typing -----------------------------------------------------
+  // A single execCommand('insertText') of a 4000-character prompt is a timing signature no
+  // human can produce, and it is one of the cheapest signals a page-side anti-automation
+  // check can look at. Chunk the text into a few pieces with randomised pauses so the
+  // composer's input events arrive spread over time. The total added latency is bounded
+  // (a few hundred ms) so throughput is unaffected in practice.
+  const TYPE_CHUNK_MIN = 40;
+  const TYPE_CHUNK_MAX = 160;
+  const TYPE_PAUSE_MIN_MS = 8;
+  const TYPE_PAUSE_MAX_MS = 32;
+
+  function randomInt(min, max) {
+    return Math.floor(Math.random() * (max - min + 1)) + min;
+  }
+
+  function splitIntoChunks(str) {
+    // Split on whitespace boundaries when possible so we do not cut a word in half, but never
+    // produce more than ~40 chunks (a 50k-character prompt must not take a minute).
+    //
+    // Invariant: the chunks must concatenate back to exactly `str`. Every branch therefore has to
+    // clear `rest` once it has been pushed, otherwise the tail is emitted twice.
+    const hardCap = 40;
+    const chunks = [];
+    let rest = str;
+    while (rest && chunks.length < hardCap) {
+      const size = randomInt(TYPE_CHUNK_MIN, TYPE_CHUNK_MAX);
+      if (rest.length <= size) {
+        chunks.push(rest);
+        rest = '';
+        break;
+      }
+      let cut = rest.lastIndexOf(' ', size);
+      if (cut < TYPE_CHUNK_MIN) cut = size;
+      chunks.push(rest.slice(0, cut));
+      rest = rest.slice(cut);
+    }
+    // Only reachable when the hard cap was hit; the remainder is typed as one final chunk.
+    if (rest) chunks.push(rest);
+    return chunks;
+  }
+
+  function pause(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  async function insertTextAtCursor(editor, text) {
     const str = String(text || '');
     if (!str) return;
     editor.focus();
@@ -1244,16 +1335,26 @@
     sel.removeAllRanges();
     sel.addRange(range);
 
-    const lines = str.split('\n');
-    for (let i = 0; i < lines.length; i++) {
-      if (lines[i]) {
-        document.execCommand('insertText', false, lines[i]);
-      }
-      if (i < lines.length - 1) {
-        const brOk = document.execCommand('insertLineBreak', false, null);
-        if (!brOk) {
-          editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', shiftKey: true, bubbles: true }));
+    const insertChunk = async function (piece) {
+      const parts = piece.split('\n');
+      for (let i = 0; i < parts.length; i++) {
+        if (parts[i]) {
+          document.execCommand('insertText', false, parts[i]);
         }
+        if (i < parts.length - 1) {
+          const brOk = document.execCommand('insertLineBreak', false, null);
+          if (!brOk) {
+            editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', shiftKey: true, bubbles: true }));
+          }
+        }
+      }
+    };
+
+    const chunks = splitIntoChunks(str);
+    for (let c = 0; c < chunks.length; c++) {
+      await insertChunk(chunks[c]);
+      if (c < chunks.length - 1) {
+        await pause(randomInt(TYPE_PAUSE_MIN_MS, TYPE_PAUSE_MAX_MS));
       }
     }
 
@@ -1273,6 +1374,7 @@
       editor.classList.remove('ql-blank');
       const existingEmpty = editor.children.length === 1 && editor.children[0].tagName === 'P' && !editor.children[0].textContent.trim();
       if (existingEmpty) editor.innerHTML = '';
+      const lines = str.split('\n');
       for (let i = 0; i < lines.length; i++) {
         const p = document.createElement('p');
         if (lines[i]) p.textContent = lines[i];
@@ -1282,7 +1384,9 @@
       editor.dispatchEvent(new Event('input', { bubbles: true }));
     }
 
-    editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: str }));
+    // NOTE: no extra synthetic InputEvent here. execCommand('insertText') already dispatches
+    // one per chunk; adding another duplicate made the composer observably receive two input
+    // events for the same text, which is itself an automation artefact.
   }
 
   function findMentionPopoverOption(appName) {
@@ -2301,6 +2405,15 @@
     };
     activeTurn = turnState;
 
+    // Hard stop on a risk-control page. Every prompt sent from an already-challenged session
+    // is what escalates a soft CAPTCHA into an account action, so refuse locally instead of
+    // typing into a page whose composer no longer exists.
+    const riskAtStart = detectRiskControlPage();
+    if (riskAtStart) {
+      turnState.emitError(riskAtStart.code, riskAtStart.error);
+      return;
+    }
+
     try {
       if (payload.newChat) {
         await openNewChat();
@@ -2356,7 +2469,8 @@
       if (prefixConfig && prefixConfig.apply && prefixConfig.extra_prefix) {
         const applyExtra = prefixConfig.extra_prefix_scope === 'always' || existingUserTurns === 0;
         if (applyExtra) {
-          insertTextAtCursor(editor, prefixConfig.extra_prefix + '\n');
+          await insertTextAtCursor(editor, prefixConfig.extra_prefix + '\n');
+          if (turnState.cancelled) return;
         }
       }
 
@@ -2366,7 +2480,7 @@
         return;
       }
       if (text) {
-        insertTextAtCursor(editor, text);
+        await insertTextAtCursor(editor, text);
       }
       if (turnState.cancelled) {
         try { clearEditor(editor); } catch (e) {}

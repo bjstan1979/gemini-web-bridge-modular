@@ -21,7 +21,9 @@
       const rootEl = document.documentElement;
       if (!rootEl) return;
       const s = (config && config.safety) || {};
-      const active = !!(config && config.enabled && !s.onlyWhenVisible && s.keepPageAwake !== false);
+      // Opt-in only. This used to default on, which silently made every tab fake being visible
+      // and focused; the payoff (one fewer repaint delay) never justified the fingerprint.
+      const active = !!(config && config.enabled && s.keepPageAwake === true);
       rootEl.dataset.aaKeepAwake = active ? '1' : '0';
     } catch (e) { /* ignore */ }
   }

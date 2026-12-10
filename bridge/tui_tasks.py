@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import httpx
 
+from bridge.turn_errors import detect_turn_error_code
 from bridge.tui_workspace import MAX_TRANSCRIPT_PER_SESSION, normalize_transcript_entry
 
 
@@ -345,6 +346,19 @@ class TuiTaskManager:
                         return
             if job.cancel_event.is_set():
                 self._finish_job(session, job, "cancelled")
+                return
+            # The bridge reports turn-level failures (quota_limit / captcha / throttle /
+            # upstream_error) as ordinary answer text with finishReason=STOP, so an
+            # un-checked job would be recorded as "done" and /goal's circuit breaker would
+            # never stop re-sending prompts into an already-limited account.
+            turn_err_code = detect_turn_error_code("".join(job.answer_chunks))
+            if turn_err_code:
+                self._finish_job(
+                    session,
+                    job,
+                    "error",
+                    error=f"Gemini Web Error ({turn_err_code})",
+                )
                 return
             with self._lock:
                 session.turn_count += 1

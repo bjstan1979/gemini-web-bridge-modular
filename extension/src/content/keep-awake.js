@@ -1,12 +1,24 @@
 /*
  * Always Allow 自动确认 —— 前台保活层（MAIN world, document_start）
  * -------------------------------------------------------------
- * 当用户开启「后台标签页也点击 + 保持页面前台状态」时，
- * 让目标页面始终认为自己处于前台可见且聚焦状态，避免 SPA 在切走标签页后
- * 挂起渲染或延迟弹出工具授权确认卡片。
+ * 目的很窄：避免 SPA 在标签页被切走后挂起渲染，从而延迟弹出工具授权确认卡片。
+ * 做法只是 **阻止页面被冻结（freeze）**，不再对页面说谎。
+ *
+ * 为什么不再改写 document.hidden / visibilityState / hasFocus：
+ * 早期版本用 Object.defineProperty 覆盖这几个 API 并返回固定值，意图是让页面“以为”
+ * 自己在前台。这有两点问题：
+ *   1. 这是可被页面毫秒级自证的伪造 —— `Document.prototype.hidden` 的 getter
+ *      `toString()` 不再是 `[native code]`，且 `document.hidden === false` 与
+ *      `document.hasFocus() === true` 同时成立却处于离屏窗口，本身就是矛盾信号。
+ *   2. 它属于“主动说谎”，是从「可疑」升级为「风控」最快的一条路，而收益只是
+ *      节省一次切标签页的重绘延迟。
+ * 因此保活被收窄为**只拦 freeze 事件的传播，不去改任何 API 返回值**。
+ * 页面仍然如实知道自己是否可见；只是不会被浏览器的冻结机制挂起。
+ * visibilitychange 与 blur 一律放行：页面需要知道它被切到后台，否则它自己的节流逻辑
+ * 会与真实浏览器状态不一致，反而制造出新的异常信号。
  *
  * 开关由 ISOLATED world 的 boot.js 通过 documentElement.dataset.aaKeepAwake 同步：
- *   '0' = 关闭（恢复原生行为）；其他值 / 未设置 = 启用。
+ *   '1' = 启用；'0' / 未设置 = 关闭（恢复原生行为）。
  */
 (function () {
   'use strict';
@@ -16,74 +28,16 @@
 
   function isActive() {
     const root = document.documentElement;
-    return !root || root.dataset.aaKeepAwake !== '0';
+    return !!root && root.dataset.aaKeepAwake === '1';
   }
 
-  const docProto = Document.prototype;
-  const origHidden = Object.getOwnPropertyDescriptor(docProto, 'hidden');
-  const origVis = Object.getOwnPropertyDescriptor(docProto, 'visibilityState');
-  const origWebkitHidden = Object.getOwnPropertyDescriptor(docProto, 'webkitHidden');
-  const origWebkitVis = Object.getOwnPropertyDescriptor(docProto, 'webkitVisibilityState');
-  const origHasFocus = docProto.hasFocus;
-
-  try {
-    if (origHidden && origHidden.configurable) {
-      Object.defineProperty(docProto, 'hidden', {
-        configurable: true,
-        enumerable: true,
-        get: function () {
-          return isActive() ? false : origHidden.get.call(this);
-        }
-      });
-    }
-    if (origVis && origVis.configurable) {
-      Object.defineProperty(docProto, 'visibilityState', {
-        configurable: true,
-        enumerable: true,
-        get: function () {
-          return isActive() ? 'visible' : origVis.get.call(this);
-        }
-      });
-    }
-    if (origWebkitHidden && origWebkitHidden.configurable) {
-      Object.defineProperty(docProto, 'webkitHidden', {
-        configurable: true,
-        enumerable: true,
-        get: function () {
-          return isActive() ? false : origWebkitHidden.get.call(this);
-        }
-      });
-    }
-    if (origWebkitVis && origWebkitVis.configurable) {
-      Object.defineProperty(docProto, 'webkitVisibilityState', {
-        configurable: true,
-        enumerable: true,
-        get: function () {
-          return isActive() ? 'visible' : origWebkitVis.get.call(this);
-        }
-      });
-    }
-    if (typeof origHasFocus === 'function') {
-      docProto.hasFocus = function () {
-        return isActive() ? true : origHasFocus.call(this);
-      };
-    }
-  } catch (e) { /* ignore */ }
-
-  function blockEvent(e) {
+  // Only freeze is blocked. visibilitychange must keep propagating: the page needs to know it
+  // was backgrounded so its own throttling logic stays consistent with the real browser state.
+  function blockFreeze(e) {
     if (!isActive()) return;
     e.stopImmediatePropagation();
   }
 
-  ['visibilitychange', 'webkitvisibilitychange', 'freeze'].forEach(function (evt) {
-    document.addEventListener(evt, blockEvent, true);
-    window.addEventListener(evt, blockEvent, true);
-  });
-
-  window.addEventListener('blur', function (e) {
-    if (!isActive()) return;
-    if (e.target === window || e.target === document) {
-      e.stopImmediatePropagation();
-    }
-  }, true);
+  document.addEventListener('freeze', blockFreeze, true);
+  window.addEventListener('freeze', blockFreeze, true);
 })();

@@ -488,6 +488,8 @@ class FeatureRouter:
         if not objective:
             console.print("[#eab308]请提供明确的目标描述，例如: `/goal 修复登录单测 --verify \"pytest\"`[/]")
             return
+        for warning in getattr(cfg, "warnings", None) or []:
+            console.print(f"[bold #eab308]⚠ 风控提示:[/] [#eab308]{warning}[/]")
         state = GoalState(
             goal_id=f"goal_{time.strftime('%Y%m%d_%H%M%S')}",
             objective=objective,

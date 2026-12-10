@@ -73,6 +73,7 @@ from bridge.features.updater import (
     is_extension_outdated,
     read_cached_update_status,
 )
+from bridge.turn_errors import format_turn_error
 from bridge.protocols.openai_chat import (
     build_openai_chat_completion,
     build_openai_models_response,
@@ -2283,8 +2284,14 @@ async def stream_turn_chunks(
                 hint = ""
                 if code == "context_limit":
                     hint = "\n\n> Your last prompt was cached. Run `/handoff` or `/new` to open a fresh chat and continue cleanly."
+                elif code in {"captcha_required", "throttled"}:
+                    hint = (
+                        "\n\n> Google is challenging this session. Stop automating, open the Gemini Web tab "
+                        "and complete the check by hand before sending anything else — retrying "
+                        "automatically here is what turns a soft limit into a real block."
+                    )
                 yield build_gemini_chunk(
-                    f"\n\n**Gemini Web Error (`{code}`):** {ev.get('error')}{hint}",
+                    format_turn_error(code, str(ev.get('error') or "Unknown Gemini Web error"), hint),
                     finish_reason="STOP",
                     usage_metadata=usage_meta,
                     model_version=model_alias,

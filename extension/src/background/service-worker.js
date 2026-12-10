@@ -122,7 +122,9 @@ async function _reconcileDynamicScriptsImpl(config) {
         persistAcrossSessions: true
       }];
       const s = (cfg && cfg.safety) || {};
-      if (cfg && cfg.enabled && !s.onlyWhenVisible && s.keepPageAwake !== false) {
+      // Opt-in only, matching boot.js: keepPageAwake is disabled by default, and the MAIN-world
+      // script is only registered when the user actually turned it on.
+      if (cfg && cfg.enabled && s.keepPageAwake === true) {
         scripts.push({
           id: DYNAMIC_AWAKE_ID,
           matches: granted,

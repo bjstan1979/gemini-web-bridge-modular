@@ -31,6 +31,15 @@ from bridge.tui_tasks import TuiTaskManager, TurnJob
 from bridge.tui_workspace import save_workspace_state, workspace_state_path
 
 
+def _synced_quota() -> Dict[str, Any]:
+    """Bridge state with official quota already synced.
+
+    ``/goal`` now pauses conservatively when ``usage.official.currentPct`` is missing, so goal-loop
+    tests must supply a synced value unless the test is specifically about the unsynced case.
+    """
+    return {"usage": {"official": {"currentPct": 5, "weeklyPct": 5}}}
+
+
 # ---------------------------------------------------------------------------
 # H1: untrusted text must not trigger a second @mention expansion
 # ---------------------------------------------------------------------------
@@ -171,7 +180,7 @@ def test_h1_goal_feedback_skips_expansion(tmp_path: Path, monkeypatch: pytest.Mo
                 },
             },
         ),
-        console, _send_turn, lambda: {},
+        console, _send_turn, _synced_quota,
     )
     # Goal prompts are marked so the CLI skips @mention expansion.
     assert seen and isinstance(seen[0], UnexpandedPrompt)
@@ -581,7 +590,7 @@ def test_m9_goal_detach_pauses_loop(tmp_path: Path) -> None:
         seen.append("turn")
         return FeatureRouter.DETACHED_RC, ""
 
-    result = router._run_goal_loop(state, console, _send, lambda: {})
+    result = router._run_goal_loop(state, console, _send, _synced_quota)
     assert seen == ["turn"]
     assert result.status == "paused" and "Ctrl+B" in result.stop_reason
     assert (tmp_path / "goals" / "goal_detach.json").exists()

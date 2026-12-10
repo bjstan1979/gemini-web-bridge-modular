@@ -61,6 +61,7 @@ PROJECT_ROOT = Path(os.environ.get("GEMINI_BRIDGE_ROOT", Path(__file__).resolve(
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from bridge import turn_errors as _turn_errors
 from bridge.features import (
     APP_VERSION,
     FeatureRouter,
@@ -88,6 +89,14 @@ if os.name == "nt":
     os.system("")
 
 CLI_VERSION = APP_VERSION
+
+# Turn-level failure codes the bridge embeds in the answer text as
+# ``**Gemini Web Error (`<code>`):** ...``. These are real failures, not answers: treat them as
+# non-zero exits so callers (/goal's circuit breaker, headless scripts) can stop instead of
+# re-sending prompts into an account Google is already limiting.
+_detect_turn_error_code = _turn_errors.detect_turn_error_code
+_TRANSIENT_TURN_ERROR_CODES = _turn_errors.TRANSIENT_TURN_ERROR_CODES
+
 
 SLASH_COMMANDS: list[Tuple[str, str]] = [
     *V11_SLASH_COMMANDS,
@@ -755,6 +764,29 @@ def stream_plain(
             else:
                 print()
             return 124
+        # A turn-level failure (quota_limit / captcha / throttle / upstream_error) is delivered by
+        # the bridge as a normal text chunk, so without this check it looked like a successful
+        # answer with rc=0. That silently defeated /goal's circuit breaker and kept re-sending
+        # prompts straight into an account that was already being limited.
+        turn_err_code = _detect_turn_error_code(full_answer)
+        if turn_err_code:
+            if json_output:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "error": f"Gemini Web Error ({turn_err_code})",
+                            "code": turn_err_code,
+                            "retryable": turn_err_code in _TRANSIENT_TURN_ERROR_CODES,
+                            "answer": full_answer,
+                            "thoughts": full_thoughts,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                print()
+            return 1
         if json_output:
             print(
                 json.dumps(

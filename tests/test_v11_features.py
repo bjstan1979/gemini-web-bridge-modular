@@ -309,7 +309,8 @@ def test_goal_runner_circuit_breaker_and_ctrl_c(tmp_path: Path) -> None:
         state=s_err,
         goals_dir=goals_dir,
         send_turn=lambda _: (1, ""),
-        fetch_state=lambda: {},
+        # Quota must be synced: an unsynced value now pauses conservatively before turn 1.
+        fetch_state=lambda: {"usage": {"official": {"currentPct": 30}}},
         log=lambda _: None,
         sleep_fn=lambda _: None,
     )
@@ -327,7 +328,7 @@ def test_goal_runner_circuit_breaker_and_ctrl_c(tmp_path: Path) -> None:
         state=s_int,
         goals_dir=goals_dir,
         send_turn=lambda _: (130, ""),
-        fetch_state=lambda: {},
+        fetch_state=lambda: {"usage": {"official": {"currentPct": 30}}},
         log=lambda _: None,
         sleep_fn=lambda _: None,
     )

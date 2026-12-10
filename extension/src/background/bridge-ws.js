@@ -20,6 +20,26 @@
   const MAX_PENDING_EVENTS = 150;
   const MIN_BACKOFF_MS = 1000;
   const MAX_BACKOFF_MS = 10000;
+  // Short backoff before the single stale-token retry. 401/403/429 are risk-control signals and
+  // no longer retry at all (see enterRiskControlHold), so this delay only covers the 400 case,
+  // where the RPC token was stale and re-reading it once is legitimate.
+  const RPC_RETRY_BACKOFF_MS = 600;
+  // How long to stop issuing page-level RPCs after Google signals risk control (401/403/429).
+  // Kept in memory only: a service-worker restart clearing it is acceptable, and it means the
+  // hold cannot silently persist forever after the user has resolved the challenge by hand.
+  const RISK_CONTROL_HOLD_MS = 10 * 60 * 1000;
+  let riskControlHoldUntil = 0;
+
+  function enterRiskControlHold(reason) {
+    riskControlHoldUntil = Date.now() + RISK_CONTROL_HOLD_MS;
+    console.warn('[GeminiBridgeWS] Risk-control hold for ' + Math.round(RISK_CONTROL_HOLD_MS / 1000) + 's: ' + reason);
+    try {
+      wsSend({
+        type: 'QUOTA_NOTICE',
+        message: 'Google 风控/限流信号（' + reason + '），已暂停网页端 RPC 请求 10 分钟。请人工确认账号状态。'
+      });
+    } catch (e) { /* ignore */ }
+  }
   const MANIFEST_VERSION = (
     typeof chrome !== 'undefined' &&
     chrome.runtime &&
@@ -1315,9 +1335,19 @@
   async function callGeminiBatchExecute(rpcId, payloadArray, tab) {
     const parser = root.GWB_RPC_PARSER;
     if (!parser || typeof fetch !== 'function') return null;
+    // Risk-control gate: when Google is challenging this session or has started throttling,
+    // re-issuing batchexecute calls is what turns a soft limit into a real block. Refuse here
+    // and let the caller fall back to a plain DOM read (or report "not available").
+    if (riskControlHoldUntil > Date.now()) return null;
     const accountPrefix = resolveTabAccountPrefix(tab);
 
+    // Two attempts total, but the retry is *delayed*: a 401/403 is Google telling us to back
+    // off, so hammering it again immediately (the old behaviour) is the worst possible reply.
     for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0) {
+        const waitMs = RPC_RETRY_BACKOFF_MS;
+        await new Promise(function (r) { setTimeout(r, waitMs); });
+      }
       const meta = await getGeminiRpcMeta(tab, attempt > 0);
       if (!meta || !meta.at) return null;
 
@@ -1346,7 +1376,16 @@
           // Google batchexecute returns 400 (as well as 401/403) when SNlM0e is stale or account switched.
           if (resp && (resp.status === 400 || resp.status === 401 || resp.status === 403)) {
             cachedRpcMeta = { at: '', bl: '', fSid: '', accountPrefix: '', fetchedAt: 0 };
+            // 401/403 is the risk-control signal (stale 400 is usually just a session rotate).
+            // Either way, do not retry a second time: one delayed attempt already happened.
+            if (resp.status === 401 || resp.status === 403) {
+              enterRiskControlHold('batchexecute HTTP ' + resp.status);
+              return null;
+            }
             if (attempt === 0) continue;
+          }
+          if (resp && resp.status === 429) {
+            enterRiskControlHold('batchexecute HTTP 429');
           }
           return null;
         }

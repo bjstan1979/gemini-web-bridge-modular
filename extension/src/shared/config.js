@@ -238,8 +238,8 @@
       hoverWindowMs: 700,
       /* 标签页在后台时是否也点 */
       onlyWhenVisible: false,
-      /* 后台保活：让页面始终认为自己处于前台可见，避免切走标签页后停止渲染确认卡片 */
-      keepPageAwake: true,
+      /* 后台保活：现已收窄为仅阻止页面 freeze，且默认关闭（此前会伪造 hidden/hasFocus，属可被自证的指纹） */
+      keepPageAwake: false,
       /* 卡片折叠时先展开（aria-expanded=false 的 disclosure 行） */
       autoExpand: true,
       /* 点击前短暂描边，便于观察（不影响点击） */

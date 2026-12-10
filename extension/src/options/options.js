@@ -341,8 +341,8 @@
       function () { return s.skipIfUserHovering; }, function (v) { s.skipIfUserHovering = v; }));
     list.appendChild(settingToggleRow('后台标签页也点击', '开启后切走标签页仍会自动确认，且长输出把折叠卡片顶出视口时也会尝试展开。',
       function () { return !s.onlyWhenVisible; }, function (v) { s.onlyWhenVisible = !v; }));
-    list.appendChild(settingToggleRow('保持页面前台状态（防后台休眠）', '向页面屏蔽切走标签页与失焦事件，让 Gemini 等页面始终认为自己在前台，避免后台挂起不弹出确认卡片。',
-      function () { return s.keepPageAwake !== false; }, function (v) { s.keepPageAwake = v; }));
+    list.appendChild(settingToggleRow('页面保活（仅防冻结，默认关闭）', '仅阻止浏览器对后台标签页发送 freeze 事件。不再伪造 document.hidden / hasFocus，因此不会留下“页面在说谎”的指纹；默认关闭。',
+      function () { return s.keepPageAwake === true; }, function (v) { s.keepPageAwake = v; }));
     list.appendChild(settingToggleRow('点击前高亮描边', '点击前给目标按钮叠加 500ms 蓝色轮廓，便于肉眼确认命中位置。',
       function () { return s.debugHighlight !== false; }, function (v) { s.debugHighlight = v; }));
     togglesPanel.appendChild(list);

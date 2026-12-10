@@ -20,6 +20,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from bridge.turn_errors import RISK_CONTROL_TURN_ERROR_CODES, detect_turn_error_code
+
 from .checkpoint import create_checkpoint
 
 DONE_MARKER = "[GOAL_DONE]"
@@ -43,6 +45,8 @@ class GoalConfig:
     verify_cmd: str = ""
     verify_timeout_s: int = 180
     auto_checkpoint: bool = True
+    #: Populated by ``parse_goal_args`` when a flag value effectively disables its own guard.
+    warnings: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -164,8 +168,36 @@ def parse_goal_args(raw: str) -> Tuple[str, GoalConfig]:
     cfg.max_turns = max(1, min(100, cfg.max_turns))
     cfg.cooldown_s = max(0.0, min(60.0, cfg.cooldown_s))
     cfg.min_quota_pct = max(0, min(90, cfg.min_quota_pct))
+    cfg.warnings = collect_guard_warnings(cfg)
     objective = re.sub(r"\s+", " ", text).strip()
     return objective, cfg
+
+
+#: Below these values a "guard" no longer guards anything and the loop starts looking like
+#: unattended hammering, which is precisely what triggers Google's risk control.
+MIN_SAFE_COOLDOWN_S = 1.0
+MIN_SAFE_QUOTA_PCT = 1
+MAX_UNATTENDED_TURNS = 30
+
+
+def collect_guard_warnings(cfg: "GoalConfig") -> List[str]:
+    """Return human-readable warnings for guard-rail settings that effectively disable a guard."""
+    warnings: List[str] = []
+    if cfg.cooldown_s < MIN_SAFE_COOLDOWN_S:
+        warnings.append(
+            f"轮间冷却 {cfg.cooldown_s:.1f}s 接近无冷却（建议 >= {MIN_SAFE_COOLDOWN_S:.0f}s）。"
+            "高频连打是触发验证码/限流的主要诱因。"
+        )
+    if cfg.min_quota_pct < MIN_SAFE_QUOTA_PCT:
+        warnings.append(
+            "min-quota = 0 已关闭配额保护，将一直跑到配额耗尽为止（建议 >= 1，默认 10）。"
+        )
+    if cfg.max_turns > MAX_UNATTENDED_TURNS:
+        warnings.append(
+            f"{cfg.max_turns} 轮无人值守上限偏高（建议 <= {MAX_UNATTENDED_TURNS}），"
+            "单次无人值守时长过长会显著提升风控概率。"
+        )
+    return warnings
 
 
 def save_goal_state(goals_dir: Path, state: GoalState) -> Path:
@@ -325,20 +357,33 @@ def run_goal_loop(
     save_goal_state(goals_dir, state)
 
     while state.current_turn < state.config.max_turns:
-        # 1. Inspect bridge state for quota guard & context auto-handoff
+        # 1. Quota guard.
+        #
+        # `currentPct is None` means the official usage numbers have not been synced yet
+        # (fresh start, extension just connected, or the /usage scrape failed). Treating that
+        # as "no limit" made --min-quota silently inert exactly when it mattered, so an
+        # unsynced quota is now a reason to pause instead of a reason to keep going.
         st = fetch_state() or {}
         off = (st.get("usage") or {}).get("official") or {}
         cur_pct = off.get("currentPct")
-        if isinstance(cur_pct, (int, float)):
-            rem_pct = max(0.0, 100.0 - float(cur_pct))
-            if rem_pct <= state.config.min_quota_pct:
-                state.status = "paused"
-                state.stop_reason = (
-                    f"官方网页剩余配额 ({rem_pct:.0f}%) <= 保护阈值 ({state.config.min_quota_pct}%)，已自动暂停。"
-                )
-                save_goal_state(goals_dir, state)
-                log(f"[bold #eab308]{state.stop_reason}[/] 可稍后使用 `/goal resume {state.goal_id}` 续跑。")
-                return state
+        if not isinstance(cur_pct, (int, float)):
+            state.status = "paused"
+            state.stop_reason = (
+                "官方配额数据尚未同步，无法验证剩余额度，已保守暂停以避免超额连打。"
+                "请先在 Companion 面板点“刷新额度”或等待自动同步，再用 `/goal resume` 续跑。"
+            )
+            save_goal_state(goals_dir, state)
+            log(f"[bold #eab308]{state.stop_reason}[/]")
+            return state
+        rem_pct = max(0.0, 100.0 - float(cur_pct))
+        if rem_pct <= state.config.min_quota_pct:
+            state.status = "paused"
+            state.stop_reason = (
+                f"官方网页剩余配额 ({rem_pct:.0f}%) <= 保护阈值 ({state.config.min_quota_pct}%)，已自动暂停。"
+            )
+            save_goal_state(goals_dir, state)
+            log(f"[bold #eab308]{state.stop_reason}[/] 可稍后使用 `/goal resume {state.goal_id}` 续跑。")
+            return state
 
         # 2. Check mid-flight STEERING.md
         steering_note, new_mtime = _read_steering_update(cwd, state.last_steering_mtime)
@@ -374,6 +419,19 @@ def run_goal_loop(
             state.consecutive_errors += 1
             rec.marker = "ERROR"
             state.history.append(rec)
+            # A risk-control stop (quota / captcha / throttle) must end the loop immediately.
+            # Counting it as an ordinary transient error and retrying is exactly the behaviour
+            # that escalates a soft limit into an enforcement action.
+            turn_err_code = detect_turn_error_code(answer or "")
+            if turn_err_code in RISK_CONTROL_TURN_ERROR_CODES:
+                state.status = "paused"
+                state.stop_reason = (
+                    f"检测到风控信号 ({turn_err_code})，已立即停止连打。"
+                    "请人工打开 Gemini 网页确认账号状态，处理完再用 `/goal resume` 续跑。"
+                )
+                save_goal_state(goals_dir, state)
+                log(f"[bold #ef4444]{state.stop_reason}[/]")
+                return state
             state.pending_feedback = f"Previous turn failed with return code {rc}. Please retry cleanly."
             save_goal_state(goals_dir, state)
             if state.consecutive_errors >= state.config.max_consecutive_errors:

@@ -562,7 +562,16 @@ async function testConfirmationAndToolHandoffWaitsForCompletion() {
   await new Promise((r) => setTimeout(r, 90));
   cardVisible = true;
   stopVisible = false;
-  await new Promise((r) => setTimeout(r, 150));
+  // Poll for the stage instead of sleeping a fixed 150ms: prompt insertion is now chunked with
+  // randomised pauses (human-paced typing), so the stage transition no longer lands at a fixed
+  // wall-clock offset. Asserting the *condition* keeps this test about the FSM, not the typing speed.
+  const approvalDeadline = Date.now() + 3000;
+  while (
+    Date.now() < approvalDeadline &&
+    !events.some((e) => e.type === 'TURN_STAGE' && e.stage === 'waiting_approval')
+  ) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
   assert.equal(events.some((e) => e.type === 'TURN_DONE'), false, 'must NOT finish while confirmation card is active');
   const stagesBeforeClick = events.filter((e) => e.type === 'TURN_STAGE').map((e) => e.stage);
   assert.ok(stagesBeforeClick.includes('tool_call'), 'must report tool_call stage initially');
