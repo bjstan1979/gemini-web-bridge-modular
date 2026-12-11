@@ -140,7 +140,7 @@ def test_launcher_fallback_quotes_powershell_start_process_args(
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     monkeypatch.setattr(wsl_proc, "find_powershell_exe", lambda: "/mnt/c/powershell.exe")
-    monkeypatch.setattr(wsl_launcher, "_win_op", lambda *_a, **_kw: None)
+    monkeypatch.setattr(wsl_launcher, "_post_json", lambda *_a, **_kw: (None, None))
     monkeypatch.setattr(wsl_launcher.subprocess, "run", fake_run)
 
     args = [

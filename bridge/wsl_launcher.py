@@ -61,7 +61,16 @@ def _load_bridge_token(root: Path = PROJECT_ROOT) -> str:
         return ""
 
 
-def _http_json(
+class LaunchRefused(RuntimeError):
+    """The server refused to open a browser. Do not start it another way."""
+
+
+# A live HTTP answer that the browser must not be started. Connection failure is
+# different: that still falls back to a one-shot PowerShell launch.
+_LAUNCH_REFUSAL_STATUSES = {400, 403, 409, 503}
+
+
+def _post_json(
     host: str,
     port: int,
     method: str,
@@ -69,7 +78,8 @@ def _http_json(
     body: Optional[Dict[str, Any]] = None,
     timeout: float = 2.0,
     extra_headers: Optional[Dict[str, str]] = None,
-) -> Optional[Dict[str, Any]]:
+) -> Tuple[Optional[int], Any]:
+    """Return ``(status, parsed_body)``. Status is ``None`` when the connection fails."""
     conn: Optional[http.client.HTTPConnection] = None
     try:
         conn = http.client.HTTPConnection(host, port, timeout=timeout)
@@ -81,17 +91,38 @@ def _http_json(
         conn.request(method, path, body=payload, headers=headers)
         resp = conn.getresponse()
         raw = resp.read()
-        if resp.status != 200:
-            return None
-        return json.loads(raw.decode("utf-8", errors="replace"))
+        parsed: Any = None
+        if raw:
+            try:
+                parsed = json.loads(raw.decode("utf-8", errors="replace"))
+            except Exception:
+                parsed = None
+        return resp.status, parsed
     except Exception:
-        return None
+        return None, None
     finally:
         if conn is not None:
             try:
                 conn.close()
             except Exception:
                 pass
+
+
+def _http_json(
+    host: str,
+    port: int,
+    method: str,
+    path: str,
+    body: Optional[Dict[str, Any]] = None,
+    timeout: float = 2.0,
+    extra_headers: Optional[Dict[str, str]] = None,
+) -> Optional[Dict[str, Any]]:
+    status, parsed = _post_json(
+        host, port, method, path, body=body, timeout=timeout, extra_headers=extra_headers
+    )
+    if status != 200 or not isinstance(parsed, dict):
+        return None
+    return parsed
 
 
 def _ensure_bootstrap_js(root: Path, host: str, port: int, profile: str) -> None:
@@ -190,10 +221,15 @@ def _launch_windows_browser(
     root: Path = PROJECT_ROOT,
 ) -> None:
     # Fast path: reuse bridge.server's resident PowerShell worker (~10ms, zero cold start!)
-    resp = _win_op(
+    # A 409/503 is a decision, not a dead worker. Falling through to Start-Process
+    # would discard that refusal and open the window anyway.
+    tok = _load_bridge_token(root)
+    status, parsed = _post_json(
         host,
         port,
-        {
+        "POST",
+        "/api/wsl/win-op",
+        body={
             "op": "launch_browser",
             "exe": browser_exe,
             "profile_dir": profile_dir,
@@ -201,10 +237,15 @@ def _launch_windows_browser(
             "window_style": window_style,
         },
         timeout=12.0,
-        root=root,
+        extra_headers={"x-goog-api-key": tok} if tok else None,
     )
-    if resp is not None:
+    if status == 200 and isinstance(parsed, dict) and parsed.get("ok"):
         return
+    if status in _LAUNCH_REFUSAL_STATUSES:
+        detail = ""
+        if isinstance(parsed, dict):
+            detail = str(parsed.get("detail") or parsed.get("error") or "").strip()
+        raise LaunchRefused(detail or f"server refused to launch the browser (HTTP {status})")
 
     # Fallback: direct one-shot powershell.exe
     ps_exe = wsl_proc.find_powershell_exe()
@@ -746,15 +787,19 @@ def cmd_start_engine(
         browser_args.append("--window-position=-2400,-2400")
     browser_args.append("https://gemini.google.com/app")
 
-    _launch_windows_browser(
-        host,
-        port,
-        browser_win_exe,
-        win_profile_dir,
-        browser_args,
-        window_style="Minimized" if minimized else "Normal",
-        root=root,
-    )
+    try:
+        _launch_windows_browser(
+            host,
+            port,
+            browser_win_exe,
+            win_profile_dir,
+            browser_args,
+            window_style="Minimized" if minimized else "Normal",
+            root=root,
+        )
+    except LaunchRefused as exc:
+        print(f"[Engine] Error: {exc}", file=sys.stderr)
+        return 1
 
     if not quiet:
         print(f"[Engine] Ready. Companion UI: http://{host}:{port}")
@@ -813,21 +858,25 @@ def cmd_open_companion(root: Path, *, browser: str = "chrome") -> int:
     # must NOT be treated as one by the single-account guards (which key off the profiles root scan
     # finding a *Gemini* window). Keep it that way: never add the extension to this profile.
     comp_profile = wsl_proc.resolve_wsl_windows_profile_dir(root, "_companion", configured_root)
-    _launch_windows_browser(
-        host,
-        port,
-        browser_win_exe,
-        comp_profile,
-        [
-            f"--user-data-dir={comp_profile}",
-            f"--app={base_url}",
-            "--window-size=460,760",
-            "--no-first-run",
-            "--no-default-browser-check",
-        ],
-        window_style="Normal",
-        root=root,
-    )
+    try:
+        _launch_windows_browser(
+            host,
+            port,
+            browser_win_exe,
+            comp_profile,
+            [
+                f"--user-data-dir={comp_profile}",
+                f"--app={base_url}",
+                "--window-size=460,760",
+                "--no-first-run",
+                "--no-default-browser-check",
+            ],
+            window_style="Normal",
+            root=root,
+        )
+    except LaunchRefused as exc:
+        print(f"[Companion] Error: {exc}", file=sys.stderr)
+        return 1
     print(f"[Companion] Opened mini-window for {base_url}")
     return 0
 

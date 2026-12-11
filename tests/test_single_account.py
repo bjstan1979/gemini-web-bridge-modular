@@ -176,6 +176,50 @@ def test_launch_all_refuses_when_the_browser_probe_fails(tmp_path, launcher, mon
     assert calls["launched"] == []
 
 
+def test_launch_fallback_does_not_start_when_the_server_refuses(monkeypatch) -> None:
+    """A 409 or 503 is a decision. It must not be treated as a dead worker."""
+    from bridge import wsl_launcher
+
+    started: list[list[str]] = []
+    monkeypatch.setattr(
+        wsl_launcher.subprocess,
+        "run",
+        lambda cmd, **_kw: started.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0),
+    )
+
+    def refuse(status: int):
+        monkeypatch.setattr(
+            wsl_launcher,
+            "_post_json",
+            lambda *_a, **_kw: (status, {"detail": "refused"}),
+        )
+        with pytest.raises(wsl_launcher.LaunchRefused):
+            wsl_launcher._launch_windows_browser(
+                "127.0.0.1",
+                18765,
+                r"C:\chrome.exe",
+                r"C:\profiles\pro2",
+                [r"--user-data-dir=C:\profiles\pro2"],
+            )
+
+    refuse(409)
+    refuse(503)
+    assert started == []
+
+
+def test_start_engine_returns_nonzero_when_server_refuses_launch(tmp_path, launcher, monkeypatch) -> None:
+    wsl_launcher, _wsl_proc, calls, mp = launcher
+    root = _make_root(tmp_path, active="pro2", items={"pro2": {"label": "B"}})
+
+    def refused(*_a, **_kw):
+        raise wsl_launcher.LaunchRefused("another account is already running")
+
+    mp.setattr(wsl_launcher, "_launch_windows_browser", refused)
+    rc = wsl_launcher.cmd_start_engine(root, quiet=True)
+    assert rc != 0
+    assert calls["launched"] == []
+
+
 def test_start_engine_still_launches_when_the_probe_succeeds_empty(tmp_path, launcher) -> None:
     """A completed query that finds nothing is not a failure."""
     wsl_launcher, _wsl_proc, calls, _mp = launcher
