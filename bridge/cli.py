@@ -1804,7 +1804,17 @@ def stream_rich(
 ) -> int:
     """True zero-flicker streaming with Gemini ✦ rolling single-line thinking (agy style), pinned bottom bar, and One-Dark code highlighting."""
     url = f"{base_url}/v1beta/models/gemini-web:streamGenerateContent?alt=sse"
-    headers = {"x-goog-api-key": token, "Content-Type": "application/json"}
+    # Start from the client headers: they carry X-Bridge-Session and the "render it myself"
+    # flag. Building a fresh dict here silently dropped both, so the server kept printing a
+    # summary of the turn the TUI then rendered again.
+    client_headers = getattr(client, "headers", None)
+    headers = (
+        {k: v for k, v in client_headers.items() if k.lower() not in {"content-length", "host"}}
+        if hasattr(client_headers, "items")
+        else {}
+    )
+    headers["x-goog-api-key"] = token
+    headers["Content-Type"] = "application/json"
     payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
 
     expand_thoughts = trace_mode == "expanded"

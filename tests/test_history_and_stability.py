@@ -405,3 +405,44 @@ def test_history_switch_omits_duplicate_summary_when_client_renders(tmp_path: Pa
     assert "最后一条回复" not in _text(terse)
     assert "上一条提问" not in _text(terse)
     assert "最后一条回复" in _text(verbose)
+
+
+def test_stream_rich_forwards_client_render_flag_and_session_header() -> None:
+    """The stream request must inherit client headers, or the duplicate-summary flag is lost."""
+    seen: Dict[str, Any] = {}
+
+    class Resp:
+        status_code = 200
+
+        def iter_bytes(self, chunk_size: int = 128):
+            frame = json.dumps({"candidates": [{"content": {"parts": [{"text": "ok"}]}}]})
+            yield f"data: {frame}\n".encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class Client:
+        def __init__(self) -> None:
+            self.headers = {"X-Bridge-Session": "tui-2", "X-Bridge-Full-Prompt": "0"}
+
+        def stream(self, method: str, url: str, **kwargs: Any):
+            seen.update(kwargs.get("headers") or {})
+            return Resp()
+
+        def post(self, *a, **k):
+            return object()
+
+    bridge_cli.stream_rich(
+        Console(record=True),
+        Client(),  # type: ignore[arg-type]
+        "http://127.0.0.1:18765",
+        "tok",
+        "hi",
+        trace_mode="hidden",
+    )
+    assert seen.get("X-Bridge-Full-Prompt") == "0"
+    assert seen.get("X-Bridge-Session") == "tui-2"
+    assert seen.get("x-goog-api-key") == "tok"
