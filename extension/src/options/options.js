@@ -806,8 +806,7 @@
       const [out] = await chrome.scripting.executeScript({
         target: { tabId: tab.id },
         func: pickElementInPage,
-        args: [20000],
-        awaitPromise: true
+        args: [20000]
       });
       const picked = out && out.result;
 

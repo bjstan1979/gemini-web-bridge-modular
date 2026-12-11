@@ -3,6 +3,10 @@
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $ConfigPath = Join-Path $Root "config.json"
+$ExampleConfigPath = Join-Path $Root "config.example.json"
+if (-not (Test-Path $ConfigPath) -and (Test-Path $ExampleConfigPath)) {
+    Copy-Item -Path $ExampleConfigPath -Destination $ConfigPath
+}
 $VenvPython = Join-Path $Root "venv\Scripts\python.exe"
 
 $cfg = Get-Content -Raw -Encoding UTF8 $ConfigPath | ConvertFrom-Json

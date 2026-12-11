@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 )
@@ -193,10 +194,14 @@ func readProcessCommandLine(pid uint32) string {
 		uintptr(readLen),
 		uintptr(unsafe.Pointer(&readBytes)),
 	)
-	if r3 == 0 {
+	if r3 == 0 || readBytes < 2 {
 		return ""
 	}
-	return string(utf16.Decode(buf))
+	nUnits := int(readBytes / 2)
+	if nUnits > len(buf) {
+		nUnits = len(buf)
+	}
+	return string(utf16.Decode(buf[:nUnits]))
 }
 
 // extractUserDataDir pulls the --user-data-dir value out of a Chrome/Edge command line.
@@ -214,13 +219,18 @@ func extractUserDataDir(cmd string) string {
 	if i < 0 {
 		return ""
 	}
+	wholeQuoted := i > 0 && cmd[i-1] == '"'
 	rest := cmd[i+len(marker):]
-	if strings.HasPrefix(rest, "\"") {
+	if wholeQuoted {
+		if j := strings.Index(rest, "\""); j >= 0 {
+			rest = rest[:j]
+		}
+	} else if strings.HasPrefix(rest, "\"") {
 		rest = rest[1:]
 		if j := strings.Index(rest, "\""); j >= 0 {
 			rest = rest[:j]
 		}
-	} else if j := strings.Index(rest, " "); j >= 0 {
+	} else if j := strings.IndexAny(rest, " \t"); j >= 0 {
 		rest = rest[:j]
 	}
 	return strings.TrimRight(strings.TrimSpace(rest), `\/`)
@@ -537,18 +547,20 @@ func handleStopBrowsers(profileDir string, profilesRoot string) map[string]any {
 		}
 	}()
 
-	// Give WM_CLOSE up to ~3s to close the windows/processes gracefully.
-	for i := 0; i < 30; i++ {
+	// Give WM_CLOSE up to ~3s total across all handles to close gracefully.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
 		remaining := false
 		for _, p := range handles {
-			wait, _, _ := procWaitForSingleObject.Call(p.handle, uintptr(uint32(100)))
-			if code := uint32(wait); code == waitTimeout || code == waitFailed {
+			wait, _, _ := procWaitForSingleObject.Call(p.handle, 0)
+			if code := uint32(wait); code == waitTimeout {
 				remaining = true
 			}
 		}
 		if !remaining {
 			return map[string]any{"ok": true, "closed_windows": len(hwnds), "pids": pids, "force_killed": []uint32{}}
 		}
+		time.Sleep(100 * time.Millisecond)
 	}
 
 	forceKilled := []uint32{}
@@ -692,5 +704,9 @@ func main() {
 		default:
 			writeJSON(map[string]any{"ok": false, "error": "unsupported op: " + req.Op})
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		fmt.Fprintln(os.Stderr, "stdin scanner error:", err)
+		os.Exit(1)
 	}
 }

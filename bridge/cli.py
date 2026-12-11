@@ -21,6 +21,7 @@ import ctypes
 import html
 import io
 import json
+import math
 import os
 import re
 import select
@@ -157,7 +158,7 @@ def load_connection() -> Tuple[str, str]:
     host, port = "127.0.0.1", 18765
     if CONFIG_PATH.exists():
         try:
-            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
             host = str(cfg.get("host") or host)
             port = int(cfg.get("port") or port)
         except Exception:
@@ -165,7 +166,7 @@ def load_connection() -> Tuple[str, str]:
     token = ""
     if SECRETS_PATH.exists():
         try:
-            sec = json.loads(SECRETS_PATH.read_text(encoding="utf-8"))
+            sec = json.loads(SECRETS_PATH.read_text(encoding="utf-8-sig"))
             token = str(sec.get("bridge_token") or "")
         except Exception:
             pass
@@ -553,7 +554,10 @@ def _download_files_to_dest(
         json={"target": target or "latest"},
         timeout=95.0,
     )
-    data = r.json() if r.content else {}
+    try:
+        data = r.json() if r.content else {}
+    except ValueError:
+        data = {}
     if r.status_code != 200 or not data.get("ok"):
         err = str(data.get("detail") or data.get("error") or f"HTTP {r.status_code}")
         return False, err, []
@@ -585,7 +589,17 @@ def _download_files_to_dest(
         raw_fname = str(rec.get("filename") or "gemini_file")
         out_path = dest.resolve() if single_file_target else safe_local_target(dest, raw_fname)
         if http_url:
-            fr = client.get(f"{base_url}{http_url}", timeout=60.0)
+            from bridge.sdk import _same_origin
+            if http_url.startswith(("http://", "https://")):
+                target_url = http_url
+                if not _same_origin(target_url, base_url):
+                    with httpx.Client(trust_env=False, timeout=60.0) as anon:
+                        fr = anon.get(target_url)
+                else:
+                    fr = client.get(target_url, timeout=60.0)
+            else:
+                rel = http_url if http_url.startswith("/") else f"/{http_url}"
+                fr = client.get(f"{base_url}{rel}", timeout=60.0)
             fr.raise_for_status()
             out_path.write_bytes(fr.content)
         else:
@@ -719,10 +733,10 @@ def stream_plain(
                     for line in resp.iter_lines():
                         if wall_deadline is not None and time.monotonic() >= wall_deadline:
                             raise TimeoutError(f"Request timed out after {eff_timeout:g}s")
-                        if not line or not line.startswith("data: "):
+                        if not line or not line.startswith("data:"):
                             continue
                         try:
-                            frame = json.loads(line[6:])
+                            frame = json.loads(line[5:].lstrip())
                         except Exception:
                             continue
                         for cand in frame.get("candidates") or []:
@@ -2834,6 +2848,12 @@ def launch_companion_ui(console: Console, base_url: Optional[str] = None) -> Non
                     start_new_session=True,
                 )
             else:
+                from urllib.parse import urlsplit
+                parsed_u = urlsplit(resolved_url)
+                if parsed_u.scheme not in {"http", "https"} or not parsed_u.hostname or any(
+                    ch in resolved_url for ch in '&|<>^%!"\r\n\t '
+                ):
+                    raise ValueError(f"Refusing to open unsafe URL: {resolved_url!r}")
                 cmd_exe = wsl_proc.find_cmd_exe()
                 if not cmd_exe:
                     raise FileNotFoundError("cmd.exe not found")
@@ -3502,7 +3522,8 @@ def run_tui(
                 if len(parts) == 2 and parts[0].lower() in {"close", "rm", "del"}:
                     sid = parts[1]
                     try:
-                        r = client.post(f"{base_url}/api/slots/{sid}/close", timeout=15.0)
+                        from urllib.parse import quote
+                        r = client.post(f"{base_url}/api/slots/{quote(sid, safe='')}/close", timeout=15.0)
                         data = r.json() if r.content else {}
                         if r.status_code == 200 and data.get("ok"):
                             console.print(f"[#22c55e]已关闭后台槽位:[/] {sid}")
@@ -3715,7 +3736,7 @@ def main() -> int:
             except ValueError:
                 print(f"Invalid GWB_TIMEOUT value: {env_timeout!r}", file=sys.stderr)
                 return 2
-    if timeout_s is not None and (timeout_s <= 0 or timeout_s != timeout_s):
+    if timeout_s is not None and (not math.isfinite(timeout_s) or timeout_s <= 0):
         print(f"--timeout must be a positive number of seconds (got {timeout_s!r})", file=sys.stderr)
         return 2
 

@@ -38,7 +38,7 @@ stop_pid_gracefully() {
   local pid="$1"
   if kill -0 "$pid" 2>/dev/null; then
     kill -TERM "$pid" 2>/dev/null || return 1
-    for _ in 1 2 3 4 5 6 7 8; do
+    for _ in $(seq 1 20); do
       sleep 0.15
       if ! kill -0 "$pid" 2>/dev/null; then
         return 0

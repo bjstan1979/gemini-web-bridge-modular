@@ -314,7 +314,8 @@
       }
       function onLoadEnd() {
         feedXhrText(true);
-        finish('net_end');
+        const failed = typeof xhr.status === 'number' && (xhr.status === 0 || xhr.status >= 400);
+        finish(failed ? 'net_error' : 'net_end');
       }
       function onErr() {
         feedXhrText(true);

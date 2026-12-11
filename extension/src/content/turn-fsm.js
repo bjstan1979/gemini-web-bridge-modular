@@ -79,6 +79,17 @@
           toolOrApprovalSeen = true;
         }
 
+        if (state === STATES.COMPLETED || state === STATES.ERROR || state === STATES.CANCELLED) {
+          return {
+            state: state,
+            stage: '',
+            stageDetail: '',
+            resetIdle: false,
+            effectiveIdleMs: idleMs,
+            canSettleComplete: false
+          };
+        }
+
         let stage = '';
         let stageDetail = '';
 
@@ -108,6 +119,8 @@
             stage = 'generating';
           } else if (hasResponseContent) {
             state = STATES.SETTLING;
+          } else {
+            state = seenActivity ? STATES.SETTLING : STATES.SUBMITTING;
           }
         }
 

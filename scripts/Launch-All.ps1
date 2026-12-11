@@ -127,6 +127,7 @@ if ($desiredMode -eq "task") {
         try {
             $req = [System.Net.WebRequest]::Create("${baseUrl}/api/state")
             $req.Proxy = [System.Net.GlobalProxySelection]::GetEmptyWebProxy()
+            if ($bridgeToken) { $req.Headers.Add("x-goog-api-key", $bridgeToken) }
             $req.Timeout = 1000
             $resp = $req.GetResponse()
             $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())

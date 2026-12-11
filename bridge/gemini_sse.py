@@ -27,6 +27,9 @@ SUPPORTED_ATTACH_EXTS = SUPPORTED_IMAGE_EXTS | {
 # Cap a single @attach: file before base64 (50MB per file; base64 inflates ~33%,
 # so the server raises uvicorn's ws_max_size accordingly - see bridge/server.py).
 MAX_ATTACH_BYTES = 50 * 1024 * 1024
+MAX_TOTAL_TURN_ATTACH_BYTES = 64 * 1024 * 1024
+MAX_TOTAL_INLINE_B64_CHARS = int(MAX_TOTAL_TURN_ATTACH_BYTES * 4 // 3) + 1024
+_SENSITIVE_ATTACH_NAMES = {"secrets.json", ".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"}
 
 _ATTACH_DIRECTIVE_RE = re.compile(r'@attach:(?:"([^"]+)"|\'([^\']+)\'|((?:\\.|[^\s\\])+))')
 
@@ -184,6 +187,14 @@ def parse_img_directives(
             if p is None:
                 errors.append(f"{label} not found: `{raw_path}`")
                 return ""
+            try:
+                resolved_p = p.resolve()
+            except OSError:
+                resolved_p = p
+            if resolved_p.name.lower() in _SENSITIVE_ATTACH_NAMES or resolved_p.name.lower().startswith(".env."):
+                errors.append(f"Refused sensitive file `{raw_path}`")
+                return ""
+            p = resolved_p
             ext = p.suffix.lower()
             kind = "image" if ext in SUPPORTED_IMAGE_EXTS else "attachment"
             if ext not in allowed:
@@ -371,13 +382,17 @@ def extract_latest_user_turn(body: Dict[str, Any]) -> ParsedUserTurn:
                         if resp_s:
                             text_parts.append(f"[Tool Result `{fname}`]: {resp_s[:6000]}")
                 inline = part.get("inlineData") or part.get("inline_data")
-                if isinstance(inline, dict) and inline.get("data"):
-                    mime = inline.get("mimeType") or inline.get("mime_type") or "image/png"
+                if isinstance(inline, dict) and isinstance(inline.get("data"), str) and inline["data"]:
+                    inline_b64 = inline["data"]
+                    existing_b64 = sum(len(str(im.get("dataBase64") or "")) for im in images)
+                    if existing_b64 + len(inline_b64) > MAX_TOTAL_INLINE_B64_CHARS:
+                        continue
+                    mime = str(inline.get("mimeType") or inline.get("mime_type") or "image/png")
                     ext = mime.split("/")[-1].split(";")[0] or "png"
                     images.append(
                         {
                             "mimeType": mime,
-                            "dataBase64": inline["data"],
+                            "dataBase64": inline_b64,
                             "filename": f"inline_{idx + 1}.{ext}",
                         }
                     )

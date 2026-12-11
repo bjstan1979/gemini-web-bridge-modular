@@ -96,12 +96,12 @@ if [[ "$IS_MACOS" -eq 1 ]]; then
     DESKTOP_DIR="$HOME/Desktop"
     mkdir -p "$DESKTOP_DIR"
     SHORTCUT_PATH="$DESKTOP_DIR/Gemini-Web-CLI.command"
-    cat >"$SHORTCUT_PATH" <<EOF
-#!/usr/bin/env bash
-export PATH="/opt/homebrew/bin:/usr/local/bin:\${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}"
-cd "$ROOT"
-exec bash "./scripts/mac/launch-all.sh" "\$@"
-EOF
+    {
+      printf '#!/usr/bin/env bash\n'
+      printf 'export PATH="/opt/homebrew/bin:/usr/local/bin:${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}"\n'
+      printf 'cd %q\n' "$ROOT"
+      printf 'exec bash "./scripts/mac/launch-all.sh" "$@"\n'
+    } >"$SHORTCUT_PATH"
     chmod +x "$SHORTCUT_PATH"
     if command -v xattr >/dev/null 2>&1; then
       xattr -d com.apple.quarantine "$SHORTCUT_PATH" 2>/dev/null || true
@@ -157,10 +157,12 @@ PY
       # NOTE: cmd.exe must NOT quote the -d value. `wsl.exe -d "Ubuntu-24.04-compact"` from a
       # .cmd file fails with WSL_E_DISTRO_NOT_FOUND even though the same quoted form works from
       # PowerShell; unquoted (or via a set variable) it resolves correctly.
-      if [[ -n "$DISTRO_NAME" ]]; then
-        printf '@echo off\r\nset "GWBDISTRO=%s"\r\nwsl.exe -d %%GWBDISTRO%% --cd "%s" -- bash ./scripts/wsl/launch-all.sh %%*\r\n' "$DISTRO_NAME" "$ROOT" >"$SHORTCUT_PATH"
+      SAFE_ROOT_CMD="${ROOT//%/%%}"
+      SAFE_ROOT_CMD="${SAFE_ROOT_CMD//\"/}"
+      if [[ -n "$DISTRO_NAME" && "$DISTRO_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        printf '@echo off\r\nset "GWBDISTRO=%s"\r\nwsl.exe -d %%GWBDISTRO%% --cd "%s" -- bash ./scripts/wsl/launch-all.sh %%*\r\n' "$DISTRO_NAME" "$SAFE_ROOT_CMD" >"$SHORTCUT_PATH"
       else
-        printf '@echo off\r\nwsl.exe --cd "%s" -- bash ./scripts/wsl/launch-all.sh %%*\r\n' "$ROOT" >"$SHORTCUT_PATH"
+        printf '@echo off\r\nwsl.exe --cd "%s" -- bash ./scripts/wsl/launch-all.sh %%*\r\n' "$SAFE_ROOT_CMD" >"$SHORTCUT_PATH"
       fi
       echo "[Install] Created Windows Desktop shortcut: $SHORTCUT_PATH"
     else

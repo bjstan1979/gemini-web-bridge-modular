@@ -264,13 +264,17 @@
   /**
    * 用 patch 覆盖 base：数组整体替换，对象递归合并，保证新版本新增的默认字段自动补齐。
    */
+  const FORBIDDEN_MERGE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
   function merge(base, patch) {
     if (!isPlainObject(patch)) return base;
     for (const k of Object.keys(patch)) {
+      if (FORBIDDEN_MERGE_KEYS.has(k)) continue;
       const pv = patch[k];
       if (Array.isArray(pv)) base[k] = clone(pv);
       else if (isPlainObject(pv)) {
-        base[k] = isPlainObject(base[k]) ? merge(base[k], pv) : clone(pv);
+        const existing = Object.prototype.hasOwnProperty.call(base, k) ? base[k] : undefined;
+        base[k] = isPlainObject(existing) ? merge(existing, pv) : clone(pv);
       } else if (pv !== undefined) base[k] = pv;
     }
     return base;

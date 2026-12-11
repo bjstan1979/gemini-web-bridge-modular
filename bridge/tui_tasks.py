@@ -170,7 +170,7 @@ class TuiTaskManager:
         self._on_job_finished = on_job_finished
         self._next_job_id = 1
         self._next_session_index = 2
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         first_title = primary_session_key or "主会话"
         self.sessions: Dict[int, TuiTaskSession] = {
             1: TuiTaskSession(index=1, session_key=primary_session_key, title=first_title)
@@ -179,13 +179,16 @@ class TuiTaskManager:
 
     @property
     def active_session(self) -> TuiTaskSession:
-        return self.sessions[self.active_index]
+        with self._lock:
+            return self.sessions[self.active_index]
 
     def get_session(self, index: int) -> Optional[TuiTaskSession]:
-        return self.sessions.get(index)
+        with self._lock:
+            return self.sessions.get(index)
 
     def list_sessions(self) -> List[TuiTaskSession]:
-        return [self.sessions[i] for i in sorted(self.sessions.keys())]
+        with self._lock:
+            return [self.sessions[i] for i in sorted(self.sessions.keys())]
 
     def create_session(self, *, title: str = "", switch: bool = True) -> Optional[TuiTaskSession]:
         with self._lock:
@@ -240,26 +243,26 @@ class TuiTaskManager:
         *,
         attached: bool = True,
     ) -> TurnJob:
-        if session.is_running:
-            raise RuntimeError(f"会话 #{session.index} 正在后台运行中")
         with self._lock:
+            if session.is_running:
+                raise RuntimeError(f"会话 #{session.index} 正在后台运行中")
             job_id = self._next_job_id
             self._next_job_id += 1
-        if session.title in {"主会话", f"会话 #{session.index}", session.session_key}:
-            raw_for_title = prompt or ""
-            if raw_for_title.lower().startswith("/new "):
-                raw_for_title = raw_for_title[5:]
-            snippet = " ".join(raw_for_title.split())[:36]
-            if snippet and not snippet.startswith("/"):
-                session.title = snippet
-        job = TurnJob(
-            job_id=job_id,
-            session_index=session.index,
-            session_key=session.session_key,
-            prompt=prompt,
-            attached=attached,
-        )
-        session.current_job = job
+            if session.title in {"主会话", f"会话 #{session.index}", session.session_key}:
+                raw_for_title = prompt or ""
+                if raw_for_title.lower().startswith("/new "):
+                    raw_for_title = raw_for_title[5:]
+                snippet = " ".join(raw_for_title.split())[:36]
+                if snippet and not snippet.startswith("/"):
+                    session.title = snippet
+            job = TurnJob(
+                job_id=job_id,
+                session_index=session.index,
+                session_key=session.session_key,
+                prompt=prompt,
+                attached=attached,
+            )
+            session.current_job = job
 
         t = threading.Thread(
             target=self._run_sse_job,
@@ -303,10 +306,10 @@ class TuiTaskManager:
 
         def _process_line(raw_line: str) -> None:
             line = raw_line.strip()
-            if not line or not line.startswith("data: "):
+            if not line or not line.startswith("data:"):
                 return
             try:
-                frame = json.loads(line[6:])
+                frame = json.loads(line[5:].lstrip())
             except Exception:
                 return
             for cand in frame.get("candidates") or []:
@@ -429,17 +432,27 @@ class TuiTaskManager:
                 # If a job finished in the background before being viewed on screen,
                 # preserve its answer in the saved transcript so it is never lost on exit.
                 job = sess.current_job
-                if job is not None and job.status in {"done", "error"} and job.unseen_done:
-                    ans = job.answer_text
+                if job is not None:
+                    with job.cond:
+                        j_status = job.status
+                        j_unseen = job.unseen_done
+                        j_events = list(job.events)
+                        j_error = job.error
+                        j_ans = job.answer_text
+                        j_elapsed = job.elapsed_s
+                else:
+                    j_status, j_unseen, j_events, j_error, j_ans, j_elapsed = "", False, [], "", "", 0.0
+                if job is not None and j_status in {"done", "error"} and j_unseen:
+                    ans = j_ans
                     if not entries or entries[-1].get("prompt") != job.prompt or entries[-1].get("answer") != ans:
                         norm = normalize_transcript_entry(
                             {
                                 "prompt": job.prompt,
                                 "answer": ans,
-                                "thought_steps": [t for k, t in job.events if k == "thought"][:20],
-                                "elapsed_s": job.elapsed_s,
-                                "status": job.status,
-                                "error": job.error,
+                                "thought_steps": [t for k, t in j_events if k == "thought"][:20],
+                                "elapsed_s": j_elapsed,
+                                "status": j_status,
+                                "error": j_error,
                                 "ts": time.time(),
                             }
                         )

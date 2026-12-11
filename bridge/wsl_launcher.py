@@ -17,6 +17,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -259,9 +260,11 @@ def _launch_windows_browser(
         return "'" + s.replace("'", "''") + "'"
 
     def _ps_dq(s: str) -> str:
-        # PowerShell 5.1 Start-Process joins -ArgumentList with spaces. Wrap each
-        # argument in double quotes so paths with spaces stay a single argument.
-        return '"' + s.replace('"', '\\"') + '"'
+        # PowerShell 5.1 Start-Process joins -ArgumentList with spaces. Escape backslashes
+        # before quotes and trailing backslashes per CommandLineToArgvW rules.
+        escaped = re.sub(r'(\\*)(")', r'\1\1\\"', s)
+        escaped = re.sub(r'(\\+)$', r'\1\1', escaped)
+        return '"' + escaped + '"'
 
     args_ps = ", ".join(_ps_sq(_ps_dq(a)) for a in args)
     ps_code = (
@@ -709,7 +712,6 @@ def cmd_start_engine(
             _ensure_bootstrap_js(root, host, port, active_profile)
         return 0
 
-    win_ext_dir = wsl_proc.sync_wsl_extension_mirror(root)
     found_browser = wsl_proc.find_windows_browser_exe(browser, project_root=root)
     if not found_browser:
         print("[Engine] Error: Neither Microsoft Edge nor Google Chrome was found on the Windows host.", file=sys.stderr)
@@ -743,6 +745,7 @@ def cmd_start_engine(
         return 1
     if own_pids:
         _ensure_bootstrap_js(root, host, port, active_profile)
+        wsl_proc.sync_wsl_extension_mirror(root)
         already_running = True
         if not quiet:
             print(
@@ -767,6 +770,8 @@ def cmd_start_engine(
 
     # No account window is left: the shared bootstrap may now safely describe this account.
     _ensure_bootstrap_js(root, host, port, active_profile)
+    # Mirror extension to NTFS *after* writing bridge-bootstrap.js so first-run / token updates are included.
+    win_ext_dir = wsl_proc.sync_wsl_extension_mirror(root)
 
     if not quiet:
         print(f"[Engine] Launching Windows browser with profile '{active_profile}' ({win_profile_dir})...")
@@ -1087,8 +1092,9 @@ def cmd_launch_all(
             cmd_open_companion(root)
 
     if desired_mode == "task":
+        state_headers = {"x-goog-api-key": _tok} if _tok else None
         for _ in range(12):
-            st = _http_json(host, port, "GET", "/api/state", timeout=1.0)
+            st = _http_json(host, port, "GET", "/api/state", extra_headers=state_headers, timeout=1.0)
             if st and (st.get("extension") or {}).get("chat_mode") == "Task":
                 break
             time.sleep(0.15)

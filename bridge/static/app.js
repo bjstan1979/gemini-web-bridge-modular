@@ -452,15 +452,20 @@
       btnDirective.className = 'btn';
       btnDirective.textContent = cmd;
       btnDirective.onclick = () => {
-        const d = item.path.includes(' ') ? `${cmd}:"${item.path}"` : `${cmd}:${item.path}`;
-        navigator.clipboard.writeText(d).then(() => showToast(tr('copied') + d));
+        const p = String(item.path || '');
+        const d = p.includes(' ') ? `${cmd}:"${p}"` : `${cmd}:${p}`;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(d).then(() => showToast(tr('copied') + d)).catch(() => showToast('Clipboard unavailable'));
+        }
       };
 
       const btnLink = document.createElement('button');
       btnLink.className = 'btn';
       btnLink.textContent = 'URL';
       btnLink.onclick = () => {
-        navigator.clipboard.writeText(item.file_url).then(() => showToast(tr('copiedUrl')));
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(String(item.file_url || '')).then(() => showToast(tr('copiedUrl'))).catch(() => showToast('Clipboard unavailable'));
+        }
       };
 
       acts.appendChild(btnDirective);
@@ -498,6 +503,7 @@
     lang = lang === 'zh' ? 'en' : 'zh';
     localStorage.setItem('gwb_lang', lang);
     applyStaticI18n();
+    $('btnToggleBrowser').textContent = browserHidden ? tr('btnShowBrowser') : tr('btnHideBrowser');
     if (currentState) renderState(currentState);
     loadMedia();
     api('/api/config', {
@@ -643,9 +649,11 @@
     }
   };
 
+  let wsReconnectDelay = 2000;
   function connectCompanionWS() {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${proto}//${location.host}/ws/companion`);
+    ws.onopen = () => { wsReconnectDelay = 2000; };
     ws.onmessage = (evt) => {
       try {
         const msg = JSON.parse(evt.data);
@@ -653,7 +661,14 @@
         else if (msg.type === 'MEDIA_ADDED') loadMedia();
       } catch (e) {}
     };
-    ws.onclose = () => setTimeout(connectCompanionWS, 2000);
+    ws.onclose = (evt) => {
+      if (evt && (evt.code === 1008 || evt.code === 4001)) {
+        showToast('Authentication required (POST /api/companion/session)');
+        return;
+      }
+      setTimeout(connectCompanionWS, wsReconnectDelay);
+      wsReconnectDelay = Math.min(wsReconnectDelay * 2, 30000);
+    };
   }
 
   let latestUpdateInfo = null;

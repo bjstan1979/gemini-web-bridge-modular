@@ -42,7 +42,7 @@ RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
 DEFAULT_CACHE_TTL_S = 86_400  # 24 hours
 DEFAULT_TIMEOUT_S = 2.5
 
-_SEMVER_PREFIX_RE = re.compile(r"^[vV]?\s*(\d+(?:\.\d+)*)")
+_SEMVER_PREFIX_RE = re.compile(r"^[vV]?\s*(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?")
 
 
 @dataclass
@@ -105,13 +105,32 @@ def _compare_semver(a: Tuple[int, ...], b: Tuple[int, ...]) -> int:
     return 0
 
 
+def _extract_prerelease(version: str) -> str:
+    if not version:
+        return ""
+    m = _SEMVER_PREFIX_RE.match(str(version).strip())
+    return (m.group(2) or "").strip() if m else ""
+
+
 def is_newer_version(latest: str, current: str = APP_VERSION) -> bool:
     """Return True iff `latest` is strictly newer than `current`."""
     va = parse_semver(latest)
     vb = parse_semver(current)
     if not va or not vb:
         return False
-    return _compare_semver(va, vb) > 0
+    cmp_num = _compare_semver(va, vb)
+    if cmp_num != 0:
+        return cmp_num > 0
+    pre_a = _extract_prerelease(latest)
+    pre_b = _extract_prerelease(current)
+    if pre_a == pre_b:
+        return False
+    # Per SemVer 2.0.0: stable (no prerelease) > prerelease
+    if not pre_a and pre_b:
+        return True
+    if pre_a and not pre_b:
+        return False
+    return pre_a > pre_b
 
 
 def is_extension_outdated(
@@ -293,7 +312,7 @@ def check_for_updates(
             from_cache=False,
         )
     except Exception as exc:
-        if cached:
+        if cached and not force:
             return cached
         return UpdateCheckResult(
             current_version=current_version,
@@ -404,6 +423,20 @@ def run_safe_update(
     rc, old_head, err = runner(["git", "rev-parse", "HEAD"], root, 15)
     if rc != 0 or not old_head:
         return UpdateActionResult(ok=False, message=f"无法读取当前 Git 版本: {err}")
+
+    # 2b. Verify current branch when using real git runner (avoid fast-forwarding a feature branch)
+    if runner is _run_cmd:
+        rc_br, cur_branch, _ = runner(["git", "rev-parse", "--abbrev-ref", "HEAD"], root, 15)
+        if rc_br == 0 and cur_branch == "HEAD":
+            return UpdateActionResult(
+                ok=False,
+                message="当前处于 detached HEAD 状态，请先切换到目标分支后再升级。",
+            )
+        if rc_br == 0 and cur_branch and cur_branch != branch:
+            return UpdateActionResult(
+                ok=False,
+                message=f"当前位于分支 `{cur_branch}` 而非 `{branch}`，请先切换回 `{branch}` 后再升级。",
+            )
 
     # 3. Fetch & fast-forward pull
     rc, fetch_out, fetch_err = runner(["git", "fetch", "origin", branch], root, 45)

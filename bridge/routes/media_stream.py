@@ -8,6 +8,7 @@ Decouples large binary payloads (up to 50MB) from the JSON WebSocket control pla
 from __future__ import annotations
 
 from pathlib import Path
+from urllib.parse import quote
 from typing import Any, Callable, Iterator
 from urllib.parse import quote, unquote
 
@@ -92,7 +93,7 @@ def build_media_stream_router(get_state: Callable[[], Any]) -> APIRouter:
                 alt=alt,
                 original_filename=raw_name,
             )
-        stream_url = f"/api/media/stream/{rec['filename']}"
+        stream_url = f"/api/media/stream/{quote(str(rec['filename']), safe='')}"
         rec_out = dict(rec)
         rec_out["stream_url"] = stream_url
         await state.broadcast_companion({"type": "MEDIA_ADDED", "item": rec_out})

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import mimetypes
 import os
 import sys
@@ -45,7 +46,7 @@ def _same_origin(url: str, base_url: str) -> bool:
 
     a = urlsplit(url)
     b = urlsplit(base_url)
-    if not a.scheme:
+    if not a.scheme and not a.netloc:
         return True  # relative bridge paths are always same-origin
     return (
         a.scheme.lower() == b.scheme.lower()
@@ -135,14 +136,17 @@ class GeminiBridgeClient:
             session_id if session_id is not None else os.environ.get("GWB_SESSION") or ""
         ).strip()
         self.timeout = float(timeout)
+        if not math.isfinite(self.timeout) or self.timeout <= 0:
+            raise ValueError("timeout must be a positive finite number of seconds")
         self._owns_client = http_client is None
         if http_client is not None:
             self._client = http_client
         else:
+            # Never bake x-goog-api-key into client-level default headers so foreign
+            # hosts (e.g. an external stream_url) can never receive the bridge token.
             self._client = httpx.Client(
                 trust_env=False,
                 timeout=self.timeout,
-                headers=self._default_headers(),
             )
 
     def _default_headers(self, url: Optional[str] = None) -> Dict[str, str]:
@@ -211,31 +215,34 @@ class GeminiBridgeClient:
         return resp
 
     def health(self) -> Dict[str, Any]:
-        return self._request("GET", "/api/health").json()
+        return _json_response(self._request("GET", "/api/health"))
 
     def state(self) -> Dict[str, Any]:
-        return self._request("GET", "/api/state").json()
+        return _json_response(self._request("GET", "/api/state"))
 
     def slots(self) -> Dict[str, Any]:
-        return self._request("GET", "/api/slots").json()
+        return _json_response(self._request("GET", "/api/slots"))
 
     def close_slot(self, slot_id: str) -> Dict[str, Any]:
-        return self._request("POST", f"/api/slots/{slot_id}/close").json()
+        from urllib.parse import quote
+        return _json_response(self._request("POST", f"/api/slots/{quote(str(slot_id), safe='')}/close"))
 
     def stop_turn(self) -> Dict[str, Any]:
-        return self._request("POST", "/api/turn/stop").json()
+        return _json_response(self._request("POST", "/api/turn/stop"))
 
     def progress(self, target: str = "", *, full: bool = False) -> Dict[str, Any]:
         # 与 server.py 的 GET /api/progress 查询参数协议对齐
-        return self._request(
-            "GET",
-            "/api/progress",
-            params={"target": target, "full": str(bool(full)).lower()},
-        ).json()
+        return _json_response(
+            self._request(
+                "GET",
+                "/api/progress",
+                params={"target": target, "full": str(bool(full)).lower()},
+            )
+        )
 
     def list_files(self) -> Dict[str, Any]:
         # 与 server.py 的 GET /api/files/remote 路径对齐
-        return self._request("GET", "/api/files/remote").json()
+        return _json_response(self._request("GET", "/api/files/remote"))
 
     def upload_stream(
         self,
@@ -265,7 +272,7 @@ class GeminiBridgeClient:
             headers={"Content-Type": resolved_mime},
             content=_iter_chunks(),
         )
-        return resp.json()
+        return _json_response(resp)
 
     def download_files(
         self,
@@ -314,7 +321,8 @@ class GeminiBridgeClient:
         model: str = "gemini-web",
     ) -> Iterator[Dict[str, Any]]:
         """Stream SSE chunks from /v1beta/models/{model}:streamGenerateContent?alt=sse."""
-        path = f"/v1beta/models/{model}:streamGenerateContent?alt=sse"
+        from urllib.parse import quote
+        path = f"/v1beta/models/{quote(str(model), safe='')}:streamGenerateContent?alt=sse"
         payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
         url = self._url(path)
         headers = self._default_headers(url)
@@ -363,7 +371,7 @@ class GeminiBridgeClient:
                     text_piece = ""
                     thought_piece = ""
                     finish_reason = None
-                    if cands:
+                    if cands and isinstance(cands[0], dict):
                         parts = (cands[0].get("content") or {}).get("parts") or []
                         text_piece = "".join(
                             str(p.get("text") or "")
@@ -401,11 +409,12 @@ class GeminiBridgeClient:
                     chunks.append(str(ev["text"]))
             return "".join(chunks)
 
-        path = f"/v1beta/models/{model}:generateContent"
+        from urllib.parse import quote
+        path = f"/v1beta/models/{quote(str(model), safe='')}:generateContent"
         payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
         data = _json_response(self._request("POST", path, json=payload))
         cands = data.get("candidates") or []
-        if not cands:
+        if not cands or not isinstance(cands[0], dict):
             return ""
         parts = (cands[0].get("content") or {}).get("parts") or []
         return "".join(
@@ -468,7 +477,7 @@ def _positive_timeout(value: str) -> float:
         parsed = float(value)
     except (TypeError, ValueError):
         raise argparse.ArgumentTypeError("--timeout must be a positive number of seconds") from None
-    if parsed <= 0 or parsed != parsed:
+    if not math.isfinite(parsed) or parsed <= 0:
         raise argparse.ArgumentTypeError("--timeout must be a positive number of seconds")
     return parsed
 

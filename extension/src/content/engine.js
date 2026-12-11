@@ -416,21 +416,27 @@
     }
 
     try {
-      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-    } catch (e) {
-      try { el.scrollIntoView({ block: 'center' }); } catch (e2) { /* ignore */ }
-    }
+      try {
+        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      } catch (e) {
+        try { el.scrollIntoView({ block: 'center' }); } catch (e2) { /* ignore */ }
+      }
 
-    if (s().debugHighlight !== false) highlight(el);
+      if (s().debugHighlight !== false) highlight(el);
 
-    if (cfg().dryRun) {
-      record('dry-run', { text: result.text, strategy: result.strategy && result.strategy.id, attempt: attempt });
-      log('[试运行] 本应点击：' + result.text);
+      if (cfg().dryRun) {
+        record('dry-run', { text: result.text, strategy: result.strategy && result.strategy.id, attempt: attempt });
+        log('[试运行] 本应点击：' + result.text);
+        state.busy = false;
+        return;
+      }
+
+      dispatchClick(el);
+    } catch (err) {
+      log('点击异常', err);
       state.busy = false;
       return;
     }
-
-    dispatchClick(el);
 
     state.stats.clicks++;
     state.clickTimes.push(Date.now());

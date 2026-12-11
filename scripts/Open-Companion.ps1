@@ -6,6 +6,10 @@
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $ConfigPath = Join-Path $Root "config.json"
+$ExampleConfigPath = Join-Path $Root "config.example.json"
+if (-not (Test-Path $ConfigPath) -and (Test-Path $ExampleConfigPath)) {
+    Copy-Item -Path $ExampleConfigPath -Destination $ConfigPath
+}
 
 $cfg = Get-Content -Raw -Encoding UTF8 $ConfigPath | ConvertFrom-Json
 $bridgeHost = if ($cfg.host) { [string]$cfg.host } else { "127.0.0.1" }
@@ -62,7 +66,9 @@ if (-not (Test-Path $companionProfile)) {
 
 function Quote-Arg {
     param([string]$a)
-    return '"' + $a.Replace('"', '\"') + '"'
+    $s = [regex]::Replace($a, '(\*)"', '$1$1\"')
+    $s = [regex]::Replace($s, '(\+)$', '$1$1')
+    return '"' + $s + '"'
 }
 $companionArgs = @(
     "--user-data-dir=$companionProfile",

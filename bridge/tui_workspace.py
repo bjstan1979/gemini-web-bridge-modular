@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import uuid
 import re
 import time
 from datetime import datetime, timezone
@@ -112,7 +114,7 @@ def save_workspace_state(
             "turn_history": clean_history,
             "tasks": task_snapshot,
         }
-        tmp_path = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+        tmp_path = path.with_suffix(path.suffix + f".{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp")
         tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp_path, path)
         return True
@@ -149,12 +151,16 @@ def load_workspace_state(path: Path) -> Optional[Dict[str, Any]]:
             steps = [str(s) for s in (item.get("steps") or []) if str(s).strip()]
             if not steps:
                 continue
+            try:
+                elapsed_val = max(1, int(item.get("elapsed_s") or 1))
+            except (TypeError, ValueError):
+                elapsed_val = 1
             history.append(
                 {
                     "turn_no": len(history) + 1,
                     "prompt": str(item.get("prompt") or ""),
                     "steps": steps,
-                    "elapsed_s": max(1, int(item.get("elapsed_s") or 1)),
+                    "elapsed_s": elapsed_val,
                 }
             )
 

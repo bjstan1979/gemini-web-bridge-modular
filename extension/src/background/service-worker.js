@@ -294,22 +294,30 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
 
     case 'AA_GET_STATS':
       (async function () {
-        const stats = await AAConfig.loadStats();
-        const today = AAConfig.localDayKey();
-        if (stats.day !== today) {
-          stats.day = today;
-          stats.todayClicks = 0;
+        try {
+          const stats = await AAConfig.loadStats();
+          const today = AAConfig.localDayKey();
+          if (stats.day !== today) {
+            stats.day = today;
+            stats.todayClicks = 0;
+          }
+          const ss = await getSessionState();
+          sendResponse({ ok: true, stats: stats, sessionClicks: ss.sessionClicks });
+        } catch (e) {
+          sendResponse({ ok: false, error: String(e && e.message || e) });
         }
-        const ss = await getSessionState();
-        sendResponse({ ok: true, stats: stats, sessionClicks: ss.sessionClicks });
       })();
       return true;
 
     case 'AA_RECONCILE':
       (async function () {
-        const config = msg.config || (await AAConfig.load());
-        const out = await reconcileDynamicScripts(config);
-        sendResponse({ ok: true, result: out });
+        try {
+          const config = msg.config || (await AAConfig.load());
+          const out = await reconcileDynamicScripts(config);
+          sendResponse({ ok: true, result: out });
+        } catch (e) {
+          sendResponse({ ok: false, error: String(e && e.message || e) });
+        }
       })();
       return true;
 

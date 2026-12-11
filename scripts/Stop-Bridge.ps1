@@ -41,7 +41,7 @@ if (Test-Path $PidFile) {
 }
 
 # Also check if any python process running bridge.server is still listening on bridgePort
-$conns = Get-NetTCPConnection -LocalAddress "127.0.0.1" -LocalPort $bridgePort -State Listen -ErrorAction SilentlyContinue
+$conns = Get-NetTCPConnection -LocalPort $bridgePort -State Listen -ErrorAction SilentlyContinue
 foreach ($c in $conns) {
     $owPid = $c.OwningProcess
     if ($stopped -contains $owPid) { continue }

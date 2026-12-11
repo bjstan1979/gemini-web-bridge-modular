@@ -123,10 +123,26 @@ if [[ -z "$ENGINE_PIDS" ]] && ! is_ext_connected "$HEALTH_JSON"; then
   done
 fi
 
+BRIDGE_TOKEN="$(
+  "$VENV_PYTHON" - "$ROOT/secrets.json" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8-sig") as f:
+        print(str(json.load(f).get("bridge_token") or "").strip())
+except Exception:
+    pass
+PY
+)"
+AUTH_HDR=()
+if [[ -n "$BRIDGE_TOKEN" ]]; then
+  AUTH_HDR=(-H "x-goog-api-key: ${BRIDGE_TOKEN}")
+fi
+
 # Always hide dedicated browser window in the background on startup (best-effort; matches Windows Launch-All.ps1)
 curl --noproxy '*' -fsS --max-time 5 \
   -X POST "${BASE_URL}/api/browser/visibility" \
   -H "Content-Type: application/json" \
+  "${AUTH_HDR[@]}" \
   -d '{"action":"hide"}' >/dev/null 2>&1 || true
 
 # 3. Companion mini-window is opened on demand via `/ui` (or pass --with-companion)
@@ -141,7 +157,7 @@ fi
 # Brief settle wait so auto-switch to default Task mode completes before CLI banner renders
 if [[ "$DESIRED_MODE" == "task" ]]; then
   for _ in $(seq 1 10); do
-    STATE_JSON="$(curl --noproxy '*' -fsS --max-time 1 "${BASE_URL}/api/state" 2>/dev/null || true)"
+    STATE_JSON="$(curl --noproxy '*' -fsS --max-time 1 "${AUTH_HDR[@]}" "${BASE_URL}/api/state" 2>/dev/null || true)"
     if [[ -n "$STATE_JSON" ]] && "$VENV_PYTHON" - "$STATE_JSON" <<'PY'
 import json, sys
 try:

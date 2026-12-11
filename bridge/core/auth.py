@@ -61,7 +61,7 @@ def verify_bridge_auth(request: Request, expected_token: str) -> None:
 def _is_loopback_client(request: Request) -> bool:
     client = request.client
     if client is None or not client.host:
-        return True
+        return False
     return client.host in _LOOPBACK_HOSTS
 
 
@@ -92,7 +92,7 @@ def _is_loopback_host_header(request: Request) -> bool:
     """Return True when the request was addressed to a loopback host (blocks DNS-rebinding)."""
     host = (request.headers.get("host") or "").strip().lower()
     if not host:
-        return True
+        return False
     if host.startswith("["):
         # IPv6 literal, e.g. [::1]:18765
         host = host[1:].split("]", 1)[0]

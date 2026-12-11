@@ -12,6 +12,10 @@ if (-not (Test-Path $AgyExe)) {
     throw "agy.exe not found at $AgyExe"
 }
 
+$ExampleConfigPath = Join-Path $Root "config.example.json"
+if (-not (Test-Path $ConfigPath) -and (Test-Path $ExampleConfigPath)) {
+    Copy-Item -Path $ExampleConfigPath -Destination $ConfigPath
+}
 $cfg = Get-Content -Raw -Encoding UTF8 $ConfigPath | ConvertFrom-Json
 $bridgeHost = if ($cfg.host) { [string]$cfg.host } else { "127.0.0.1" }
 $bridgePort = if ($cfg.port) { [int]$cfg.port } else { 18765 }

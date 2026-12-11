@@ -13,7 +13,8 @@ SKIP_STOP=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --branch)
-      BRANCH="${2:-main}"
+      if [[ $# -lt 2 ]]; then echo "Error: --branch requires a value" >&2; exit 2; fi
+      BRANCH="$2"
       shift 2
       ;;
     --force-pip)

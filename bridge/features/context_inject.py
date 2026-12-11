@@ -65,10 +65,14 @@ def collect_git_context(cwd: Path, max_chars: int = DEFAULT_MAX_GIT_CHARS) -> Tu
     if rc != 0:
         return False, f"Not inside a Git repository ({top})"
 
-    _, branch = _run_git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"])
-    _, status = _run_git(cwd, ["status", "-sb"])
-    _, diff_unstaged = _run_git(cwd, ["diff", "--no-color"])
-    _, diff_staged = _run_git(cwd, ["diff", "--cached", "--no-color"])
+    rc_b, branch_out = _run_git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"])
+    branch = branch_out if (rc_b == 0 and branch_out) else "HEAD (unborn)"
+    rc_s, status_out = _run_git(cwd, ["status", "-sb"])
+    status = status_out if rc_s == 0 else ""
+    rc_u, diff_u_out = _run_git(cwd, ["diff", "--no-color"])
+    diff_unstaged = diff_u_out if rc_u == 0 else ""
+    rc_c, diff_c_out = _run_git(cwd, ["diff", "--cached", "--no-color"])
+    diff_staged = diff_c_out if rc_c == 0 else ""
 
     sections = [
         f"### Git Context (`{branch}`)",
@@ -83,8 +87,14 @@ def collect_git_context(cwd: Path, max_chars: int = DEFAULT_MAX_GIT_CHARS) -> Tu
 
     body = "\n\n".join(sections)
     if len(body) > max_chars:
-        body = body[:max_chars] + f"\n\n... [truncated git context at {max_chars} chars]"
+        truncated = body[:max_chars]
+        if truncated.count("```") % 2 == 1:
+            truncated += "\n```"
+        body = truncated + f"\n\n... [truncated git context at {max_chars} chars]"
     return True, body
+
+
+_SENSITIVE_FILE_NAMES = {"secrets.json", ".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"}
 
 
 def expand_prompt_mentions(
@@ -92,6 +102,8 @@ def expand_prompt_mentions(
     cwd: Path,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     max_git_chars: int = DEFAULT_MAX_GIT_CHARS,
+    *,
+    restrict_to_cwd: bool = False,
 ) -> MentionResult:
     """Expand @file:<path> and @git tokens into structured context blocks."""
     result = MentionResult(prompt=prompt)
@@ -140,6 +152,18 @@ def expand_prompt_mentions(
         if not resolved.exists() or not resolved.is_file():
             result.warnings.append(f"@file 未找到文件: {raw_path}")
             return match.group(0)
+        low_name = resolved.name.lower()
+        if low_name in _SENSITIVE_FILE_NAMES or low_name.startswith(".env."):
+            result.warnings.append(f"@file 拒绝读取敏感文件: {raw_path}")
+            return match.group(0)
+        if restrict_to_cwd:
+            try:
+                if not resolved.is_relative_to(cwd.resolve()):
+                    result.warnings.append(f"@file 拒绝读取工作区外文件: {raw_path}")
+                    return match.group(0)
+            except Exception:
+                result.warnings.append(f"@file 拒绝读取工作区外文件: {raw_path}")
+                return match.group(0)
         if resolved in seen_files:
             return f"`{raw_path}`"
         seen_files.add(resolved)

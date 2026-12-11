@@ -33,7 +33,8 @@ def load_project_memory(cwd: Path, max_bytes: int = DEFAULT_MAX_MEMORY_BYTES) ->
     if p is None:
         return None
     try:
-        raw = p.read_bytes()
+        with p.open("rb") as fh:
+            raw = fh.read(max_bytes + 1)
     except Exception:
         return None
     truncated = len(raw) > max_bytes
@@ -90,6 +91,8 @@ def _detect_git_branch(cwd: Path) -> str:
 def init_project_memory(cwd: Path, force: bool = False) -> Tuple[bool, Path, str]:
     """Generate a starter GEMINI.md in cwd based on lightweight workspace inspection."""
     target = cwd / "GEMINI.md"
+    if target.is_symlink():
+        return False, target, f"拒绝写入符号链接文件: {target}"
     if target.exists() and not force:
         return False, target, f"{target.name} 已存在，如需覆盖请使用 `/init --force`"
 
@@ -123,5 +126,8 @@ def init_project_memory(cwd: Path, force: bool = False) -> Tuple[bool, Path, str
         "- Do not commit secrets, tokens, or local user profile directories.\n"
         "- Update documentation when adding user-facing commands or flags.\n"
     )
-    target.write_text(content, encoding="utf-8")
+    try:
+        target.write_text(content, encoding="utf-8")
+    except OSError as exc:
+        return False, target, f"写入项目记忆文件失败: {exc}"
     return True, target, f"已生成项目记忆文件: {target}"

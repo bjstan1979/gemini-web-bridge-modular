@@ -40,8 +40,14 @@
     }
   }
 
-  function isAllowedTab(tab) {
-    return !!(tab && tab.id && tab.url && Config.isHttpUrl(tab.url));
+  async function isAllowedTab(tab) {
+    if (!(tab && tab.id && tab.url && Config.isHttpUrl(tab.url))) return false;
+    try {
+      const origin = new URL(tab.url).origin + '/*';
+      return await chrome.permissions.contains({ origins: [origin] });
+    } catch (e) {
+      return false;
+    }
   }
 
   function paintStatus(status, injected, inScope) {
@@ -114,12 +120,12 @@
 
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
     currentTab = tabs && tabs[0] ? tabs[0] : null;
-    if (!isAllowedTab(currentTab)) {
+    if (!(await isAllowedTab(currentTab))) {
       paintStatus(null, false, false);
       return;
     }
 
-    const status = await ensureInjected(currentTab);
+    const status = (config && config.enabled) ? await ensureInjected(currentTab) : null;
     paintStatus(status && status.status, !!status, true);
     if (status && status.status && status.status.lastEvent) {
       const ev = status.status.lastEvent;

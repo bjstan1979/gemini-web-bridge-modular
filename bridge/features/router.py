@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import httpx
 from rich.console import Console
+from rich.markup import escape as rich_escape
 from rich.panel import Panel
 from rich.table import Table
 
@@ -102,9 +103,9 @@ class FeatureRouter:
         if expand_mentions:
             res = expand_prompt_mentions(user_in, self.cwd)
             for w in res.warnings:
-                console.print(f"[#eab308]{w}[/]")
+                console.print(f"[#eab308]{rich_escape(str(w))}[/]")
             if res.injected_files or res.injected_git:
-                tags = [f"@file:{f}" for f in res.injected_files]
+                tags = [f"@file:{rich_escape(str(f))}" for f in res.injected_files]
                 if res.injected_git:
                     tags.append("@git")
                 console.print(f"[#64748b]已附加本地上下文: {', '.join(tags)}[/]")
@@ -225,8 +226,13 @@ class FeatureRouter:
         if cmd in self.custom_commands:
             cc = self.custom_commands[cmd]
             rendered = cc.render(arg)
-            console.print(f"[#64748b]执行自定义命令 {cc.slash} ({cc.source_path.name})[/]")
-            return True, rendered
+            console.print(f"[#64748b]执行自定义命令 {rich_escape(cc.slash)} ({rich_escape(cc.source_path.name)})[/]")
+            # Expand any @file/@git mentions inside custom commands with workspace confinement
+            # so untrusted repo-local command templates cannot exfiltrate files outside cwd.
+            res = expand_prompt_mentions(rendered, self.cwd, restrict_to_cwd=True)
+            for w in res.warnings:
+                console.print(f"[#eab308]{rich_escape(str(w))}[/]")
+            return True, UnexpandedPrompt(res.prompt)
 
         return False, None
 
@@ -330,10 +336,12 @@ class FeatureRouter:
         console.print("[#60a5fa]正在安全拉取最新版本 (git pull --ff-only origin main)...[/]")
         out = run_safe_update(self.project_root)
         if not out.ok:
-            console.print(f"[#eab308]{out.message}[/]")
+            console.print(f"[#eab308]{rich_escape(out.message)}[/]")
+            if out.updated and out.extension_changed and client is not None and base_url:
+                self._handle_reload_extension(console, client, base_url)
             return
         style = "#22c55e" if out.updated else "#94a3b8"
-        console.print(f"[{style}]{out.message}[/]")
+        console.print(f"[{style}]{rich_escape(out.message)}[/]")
         if out.updated and out.extension_changed and client is not None and base_url:
             self._handle_reload_extension(console, client, base_url)
 
@@ -353,7 +361,7 @@ class FeatureRouter:
             else:
                 console.print(
                     Panel(
-                        f"目标: {self.plan_state.objective}\n"
+                        f"目标: {rich_escape(self.plan_state.objective)}\n"
                         f"方案已生成: {'是' if self.plan_state.last_plan else '否'}\n"
                         f"可用操作: `/plan run`（按方案执行） · `/plan off`（退出）",
                         title="[bold #60a5fa]/plan 规划模式[/]",
@@ -386,4 +394,10 @@ class FeatureRouter:
             console.print(
                 "[#22c55e]方案已记录。[/] 输入 `/plan run` 立即执行，或 `/plan off` 取消。"
             )
+        elif rc == self.DETACHED_RC:
+            console.print(
+                "[#60a5fa]/plan 已转入后台生成。[/] 完成后请使用 `/fg` 查看方案，或重新执行 `/plan`。"
+            )
+        else:
+            self.plan_state.clear()
         return True, None

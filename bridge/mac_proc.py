@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
-_USER_DATA_DIR_RE = re.compile(r"--user-data-dir=(.+?)(?=\s+--|\s+https?://|$)")
+_USER_DATA_DIR_RE = re.compile(r"--user-data-dir=(.+?)(?=\s+-|\s+(?:https?|file|chrome|edge|about):|$)")
 _BROWSER_NAMES = (
     "microsoft edge",
     "google chrome",
@@ -44,9 +44,10 @@ def is_browser_command(command: str) -> bool:
     if not head:
         return False
     # Exclude non-browser wrappers (e.g. grep, python, bash) that might mention browser flags in args
-    base = Path(head.split()[0]).name if " " in head and not head.startswith("/applications/") and ".app/" not in head else head
-    if any(tok in base for tok in ("python", "grep", "bash", "zsh", "sh", "pytest")):
-        if ".app/contents/macos/" not in head:
+    if ".app/contents/macos/" not in head:
+        exe_tok = head.split()[0]
+        base = Path(exe_tok).name
+        if base in {"sh", "bash", "zsh", "grep", "egrep", "fgrep", "pytest", "python", "python3"} or base.startswith("python3."):
             return False
     return any(name in head for name in _BROWSER_NAMES)
 

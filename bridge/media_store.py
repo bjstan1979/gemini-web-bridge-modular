@@ -9,9 +9,10 @@ import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
-# 过滤路径非法字符及 Windows cmd.exe 元字符，防止命令注入或文件系统错误
-_UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*&^%!`\x00-\x1f]')
+# 过滤路径非法字符、Windows cmd.exe 及 PowerShell 元字符（含 Unicode 智能引号），防止命令注入或文件系统错误
+_UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*&^%!`;$\u2018\u2019\u201a\u201b\u201c\u201d\x00-\x1f]')
 _SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,10}$")
 _WIN_RESERVED_NAMES = {
     "CON", "PRN", "AUX", "NUL",
@@ -52,7 +53,6 @@ IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 # document/media types. Anything else stays available for download only.
 OPENABLE_MEDIA_EXTS = IMAGE_EXTS | {
     ".bmp",
-    ".svg",
     ".pdf",
     ".txt",
     ".md",
@@ -128,14 +128,17 @@ class MediaStore:
 
     def _build_record(self, path: Path, source: str, alt: str = "", mime_type: Optional[str] = None) -> Dict[str, Any]:
         mime = mime_type or mimetypes.guess_type(str(path))[0] or "image/png"
-        abs_posix = path.resolve().as_posix()
-        file_url = f"file:///{abs_posix}"
+        try:
+            file_url = path.resolve().as_uri()
+        except ValueError:
+            abs_posix = path.resolve().as_posix().lstrip("/")
+            file_url = f"file:///{quote(abs_posix, safe='/:')}"
         return {
             "id": path.stem,
             "filename": path.name,
             "path": str(path.resolve()),
             "file_url": file_url,
-            "http_url": f"/media/{path.name}",
+            "http_url": f"/media/{quote(path.name, safe='')}",
             "mime_type": mime,
             "size_bytes": path.stat().st_size if path.exists() else 0,
             "source": source,
@@ -152,11 +155,14 @@ class MediaStore:
     ) -> Dict[str, Any]:
         raw = base64.b64decode(data_base64)
         ext = MIME_TO_EXT.get(mime_type.lower().split(";")[0].strip(), ".png")
+        if ext not in IMAGE_EXTS:
+            ext = ".png"
         filename = self._next_filename(ext)
         dest = self.media_dir / filename
         dest.write_bytes(raw)
         rec = self._build_record(dest, source=source, alt=alt, mime_type=mime_type)
         self._items.insert(0, rec)
+        self._items = self._items[:200]
         self._save_index()
         return rec
 
@@ -178,6 +184,7 @@ class MediaStore:
         dest.write_bytes(raw_bytes)
         rec = self._build_record(dest, source=source, alt=alt, mime_type=mime_type)
         self._items.insert(0, rec)
+        self._items = self._items[:200]
         self._save_index()
         return rec
 
@@ -228,6 +235,7 @@ class MediaStore:
             norm_mime = mimetypes.guess_type(str(dest))[0] or "application/octet-stream"
         rec = self._build_record(dest, source=source, alt=alt or clean_name, mime_type=norm_mime)
         self._items.insert(0, rec)
+        self._items = self._items[:200]
         self._save_index()
         return rec
 
@@ -242,11 +250,11 @@ class MediaStore:
     def resolve_safe_path(self, filename: str) -> Optional[Path]:
         if not filename or "/" in filename or "\\" in filename or ".." in filename:
             return None
-        # 禁止暴露内部索引文件（含服务器绝对路径）
-        if filename == "_index.json":
+        # 禁止暴露内部索引文件（含服务器绝对路径；兼容大小写不敏感文件系统）
+        if filename.lower() == "_index.json":
             return None
         target = (self.media_dir / filename).resolve()
-        if target.parent != self.media_dir.resolve() or not target.is_file():
+        if target.parent != self.media_dir.resolve() or target.name.lower() == "_index.json" or not target.is_file():
             return None
         return target
 

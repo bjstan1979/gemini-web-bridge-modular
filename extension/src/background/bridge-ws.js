@@ -100,20 +100,41 @@
   }
 
   function restoreSlotTabs() {
-    try {
-      if (!chrome || !chrome.storage || !chrome.storage.session || typeof chrome.storage.session.get !== 'function') return;
-      chrome.storage.session.get([SLOT_TABS_CACHE_KEY], function (res) {
-        const entries = res && res[SLOT_TABS_CACHE_KEY];
-        if (!Array.isArray(entries)) return;
-        entries.forEach(function (entry) {
-          if (!Array.isArray(entry) || !entry[0] || !entry[1] || !entry[1].tabId) return;
-          slotTabs.set(String(entry[0]), entry[1]);
-          slotTabIds.add(Number(entry[1].tabId));
-        });
-      });
-    } catch (e) { /* session storage is best effort */ }
+    return new Promise(function (resolve) {
+      let settled = false;
+      function finish(res) {
+        if (settled) return;
+        settled = true;
+        try {
+          const entries = res && res[SLOT_TABS_CACHE_KEY];
+          if (Array.isArray(entries)) {
+            entries.forEach(function (entry) {
+              if (!Array.isArray(entry) || !entry[0] || !entry[1] || !entry[1].tabId) return;
+              const key = String(entry[0]);
+              if (!slotTabs.has(key)) {
+                slotTabs.set(key, entry[1]);
+                slotTabIds.add(Number(entry[1].tabId));
+              }
+            });
+          }
+        } catch (e) { /* ignore */ }
+        resolve();
+      }
+      try {
+        if (!chrome || !chrome.storage || !chrome.storage.session || typeof chrome.storage.session.get !== 'function') {
+          finish(null);
+          return;
+        }
+        const maybePromise = chrome.storage.session.get([SLOT_TABS_CACHE_KEY], finish);
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then(finish, function () { finish(null); });
+        }
+      } catch (e) {
+        finish(null);
+      }
+    });
   }
-  restoreSlotTabs();
+  const slotTabsReady = restoreSlotTabs();
 
   function unregisterSlotTab(tabId) {
     if (!tabId) return;
@@ -575,9 +596,11 @@
       if (target.protocol !== 'https:') return false;
       const host = (target.hostname || '').toLowerCase();
       return (
-        host === 'google.com' ||
-        host.endsWith('.google.com') ||
+        host === 'gemini.google.com' ||
+        host.endsWith('.gemini.google.com') ||
+        host === 'googleusercontent.com' ||
         host.endsWith('.googleusercontent.com') ||
+        host.endsWith('.usercontent.google.com') ||
         host.endsWith('.gstatic.com') ||
         host.endsWith('.googleapis.com') ||
         host.endsWith('.gvt1.com')
@@ -1368,14 +1391,16 @@
       const body = 'f.req=' + encodeURIComponent(freq) + '&at=' + encodeURIComponent(meta.at) + '&';
 
       try {
-        const resp = await fetch(
+        const resp = await fetchWithTimeout(
           'https://gemini.google.com' + accountPrefix + '/_/BardChatUi/data/batchexecute?' + qs.toString(),
           {
             method: 'POST',
             credentials: 'include',
             headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
             body: body
-          }
+          },
+          30000,
+          'batchexecute'
         );
         const finalUrl = String((resp && resp.url) || '');
         if (/\/sorry(?:\/|\?|$)|captcha|signin\/challenge/i.test(finalUrl)) {
@@ -1550,8 +1575,11 @@
   }
 
   async function inspectConversationProgress(msg) {
+    await slotTabsReady;
     const target = String((msg && msg.target) || '').trim();
-    const explicitTabId = Number(msg && msg.tabId) || 0;
+    const reqSlotId = String((msg && msg.slotId) || '').trim();
+    const slotRec = reqSlotId ? slotTabs.get(reqSlotId) : null;
+    const explicitTabId = Number(msg && msg.tabId) || (slotRec && Number(slotRec.tabId)) || 0;
     const exact = !!(msg && msg.exact);
     const full = exact || !!(msg && msg.full);
     const openIfClosed = !(msg && msg.openIfClosed === false);
@@ -1622,8 +1650,9 @@
       };
     }
 
-    const urlMatch = target.match(/^https?:\/\/(?:[^/]+\.)?gemini\.google\.com(?:\/u\/\d+)?\/app\/([a-zA-Z0-9_-]{6,})/i);
-    const directId = urlMatch ? urlMatch[1] : (/^(?:c_)?[0-9a-f]{10,}$/i.test(target) ? target : '');
+    const urlMatch = target.match(/^https?:\/\/(?:[^/]+\.)?gemini\.google\.com(\/u\/\d+)?\/app\/([a-zA-Z0-9_-]{6,})/i);
+    const rawDirectId = urlMatch ? urlMatch[2] : (/^(?:c_)?[0-9a-f]{10,}$/i.test(target) ? target : '');
+    const directId = rawDirectId.replace(/^c_/i, '');
 
     let matchedTab = null;
     if (directId) {
@@ -1686,8 +1715,11 @@
       };
     }
 
+    const acctPrefix = (urlMatch && urlMatch[1])
+      || (primaryTab && primaryTab.url && (String(primaryTab.url).match(/\/u\/\d+/) || [''])[0])
+      || '';
     const targetUrl = (chosen && chosen.url)
-      || (urlMatch ? ('https://gemini.google.com/app/' + urlMatch[1]) : (directId ? ('https://gemini.google.com/app/' + directId) : ''));
+      || (directId ? ('https://gemini.google.com' + acctPrefix + '/app/' + directId) : '');
     if (!targetUrl) {
       return {
         ok: false,
@@ -2643,6 +2675,13 @@
     }
 
     if (msg.type === 'BRIDGE_FETCH_IMAGE' && msg.url) {
+      if (
+        (chrome.runtime && chrome.runtime.id && sender && sender.id && sender.id !== chrome.runtime.id) ||
+        !(sender && sender.tab && isGeminiAppUrl(sender.tab.url))
+      ) {
+        sendResponse({ ok: false, error: 'Unauthorized sender for BRIDGE_FETCH_IMAGE' });
+        return false;
+      }
       fetchImageAsBase64(msg.url)
         .then(function (data) {
           sendResponse({ ok: true, data: data });
@@ -2742,6 +2781,13 @@
     chrome.tabs.onRemoved.addListener(function (tabId) {
       unregisterSlotTab(tabId);
       tempInspectTabIds.delete(tabId);
+      if (lastTabInfo.tabId && tabId === lastTabInfo.tabId) {
+        lastTabInfo.tabId = null;
+        lastTabInfo.url = '';
+        lastTabInfo.conversationId = '';
+        lastTabInfo.conversationTitle = 'New Chat';
+        if (wsConnected) sendHello();
+      }
     });
   }
 

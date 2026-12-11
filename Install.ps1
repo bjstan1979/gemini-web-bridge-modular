@@ -16,13 +16,26 @@ $ExampleConfigPath = Join-Path $Root "config.example.json"
 Write-Host "[Install] Project root: $Root" -ForegroundColor Cyan
 
 if (-not (Test-Path $VenvPython)) {
+    python -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Python 3.10+ is required."
+    }
     Write-Host "[Install] Creating Python virtual environment..." -ForegroundColor Cyan
     python -m venv $VenvDir
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to create Python virtual environment."
+    }
 }
 
 Write-Host "[Install] Installing Python dependencies from requirements.txt..." -ForegroundColor Cyan
 & $VenvPython -m pip install --upgrade pip | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to upgrade pip."
+}
 & $VenvPython -m pip install -r (Join-Path $Root "requirements.txt")
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to install dependencies from requirements.txt."
+}
 
 if (-not (Test-Path $ConfigPath) -and (Test-Path $ExampleConfigPath)) {
     Copy-Item -Path $ExampleConfigPath -Destination $ConfigPath

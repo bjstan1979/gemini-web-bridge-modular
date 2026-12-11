@@ -1560,7 +1560,7 @@
       await sleep(250);
     }
     await sleep(300);
-    return true;
+    return appeared || countAttachmentPreviews() > beforeCount;
   }
 
   /* -------------------------------------------- HTML-to-Markdown Engine */
@@ -1984,7 +1984,7 @@
     }
     if (!filename) filename = normText(el.getAttribute('title') || '');
     if (!filename) {
-      const lines = normText(el.innerText || '').split('\n');
+      const lines = String(el.innerText || '').split(/\r?\n/).map(normText).filter(Boolean);
       for (let i = 0; i < lines.length && i < 6; i++) {
         if (/\.(txt|md|mdx|csv|json|xml|yaml|yml|html|css|js|ts|tsx|jsx|py|go|rs|java|c|cpp|h|sh|sql|zip|tar|gz|pdf|docx?|xlsx?|pptx?|png|jpe?g|webp|gif|svg|mp4|mp3|wav)$/i.test(lines[i])) {
           filename = lines[i];
@@ -2203,7 +2203,8 @@
         if (!isVisible(a) || !title) continue;
         if (seen.has(id)) continue;
         seen.add(id);
-        const fullUrl = new URL('/app/' + id, location.origin).href;
+        const acctPrefix = (location.pathname.match(/^\/u\/\d+/) || [''])[0];
+        const fullUrl = new URL(acctPrefix + '/app/' + id, location.origin).href;
         items.push({
           id: id,
           title: title.slice(0, 80),
@@ -2234,7 +2235,8 @@
           const id = m ? m[1] : ('row_' + items.length);
           if (seen.has(id) || seen.has(title)) continue;
           seen.add(id); seen.add(title);
-          const fullUrl = m ? new URL('/app/' + m[1], location.origin).href : '';
+          const acctPrefix2 = (location.pathname.match(/^\/u\/\d+/) || [''])[0];
+          const fullUrl = m ? new URL(acctPrefix2 + '/app/' + m[1], location.origin).href : '';
           items.push({
             id: id,
             title: title.slice(0, 80),
@@ -2369,12 +2371,16 @@
     const searchFrom = Math.max(0, plainLast.length - 48);
     const tailIdx = tail.length >= 2 ? plainMd.indexOf(tail, searchFrom) : -1;
     if (tailIdx !== -1) {
-      const plainAfter = plainMd.slice(tailIdx + tail.length);
-      let need = plainAfter.length;
-      let cut = nextText.length;
-      while (cut > 0 && need > 0) {
-        cut--;
-        if (nextText[cut] !== '*') need--;
+      const targetPlainLen = tailIdx + tail.length;
+      let seenPlain = 0;
+      let cut = 0;
+      while (cut < nextText.length && seenPlain < targetPlainLen) {
+        if (nextText[cut] === '*' && nextText[cut + 1] === '*') {
+          cut += 2;
+          continue;
+        }
+        cut++;
+        seenPlain++;
       }
       return nextText.slice(cut);
     }

@@ -120,11 +120,17 @@ def load_or_create_token() -> str:
         except Exception:
             pass
     tok = "gwb_" + secrets.token_urlsafe(32)
-    SECRETS_PATH.write_text(json.dumps({"bridge_token": tok}, indent=2) + "\n", encoding="utf-8")
+    payload = json.dumps({"bridge_token": tok}, indent=2) + "\n"
     try:
-        os.chmod(SECRETS_PATH, 0o600)
+        fd = os.open(str(SECRETS_PATH), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
     except OSError:
-        pass
+        SECRETS_PATH.write_text(payload, encoding="utf-8")
+        try:
+            os.chmod(SECRETS_PATH, 0o600)
+        except OSError:
+            pass
     return tok
 
 
@@ -408,11 +414,17 @@ class BridgeState:
         self,
         timeout_s: float = 5.0,
         profile_id: Optional[str] = None,
+        exclude_client_id: Optional[str] = None,
     ) -> Optional[ExtensionConnection]:
         deadline = time.monotonic() + max(0.0, timeout_s)
         target_profile = profile_id or self.active_profile_id()
         while True:
-            matching = [c for c in self.extensions.values() if c.profile_id == target_profile]
+            matching = [
+                c
+                for c in self.extensions.values()
+                if c.profile_id == target_profile
+                and (not exclude_client_id or c.client_id != exclude_client_id)
+            ]
             if matching:
                 matching.sort(key=lambda c: (c.editor_ready, bool(c.url), c.last_seen), reverse=True)
                 return matching[0]
@@ -457,7 +469,11 @@ class BridgeState:
                 if attempt + 1 >= attempts:
                     raise
                 logger.info("Transient WS error on %s (%s); waiting briefly for extension reconnect...", mtype, exc)
-                rebound = await self.wait_for_extension(timeout_s=min(5.0, timeout_s / 2), profile_id=current_ext.profile_id)
+                rebound = await self.wait_for_extension(
+                    timeout_s=min(5.0, timeout_s / 2),
+                    profile_id=current_ext.profile_id,
+                    exclude_client_id=current_ext.client_id,
+                )
                 if rebound is None:
                     raise
                 current_ext = rebound
@@ -517,8 +533,10 @@ async def _app_lifespan(_app: FastAPI):
                     state.slot_pool.release_secondary_slot(slot.slot_id, claimed=True)
                     logger.info("Reclaimed idle background slot %s (session=%s)", slot.slot_id, slot.session_key)
                 except Exception as exc:  # pragma: no cover - defensive
-                    state.slot_pool.finish_reap_claim(slot)
                     logger.debug("Idle slot %s reap failed: %s", slot.slot_id, exc)
+                finally:
+                    if slot.slot_id in state.slot_pool.slots:
+                        state.slot_pool.finish_reap_claim(slot)
 
     usage_task = asyncio.create_task(_periodic_usage_loop())
     reap_task = asyncio.create_task(_periodic_slot_reap_loop())
@@ -543,11 +561,28 @@ app = FastAPI(title="Gemini Web Local Bridge", version="1.0.0", lifespan=_app_li
 # Restrict browser-originated control requests to this bridge's own Companion UI.
 def _companion_origins() -> List[str]:
     port = int(state.config.get("port") or 18765)
-    return [f"http://127.0.0.1:{port}", f"http://localhost:{port}"]
+    origins = [
+        f"http://127.0.0.1:{port}",
+        f"http://localhost:{port}",
+        f"http://[::1]:{port}",
+    ]
+    cfg_host = str(state.config.get("host") or "").strip().lower()
+    if cfg_host and cfg_host not in {"127.0.0.1", "localhost", "::1", "0.0.0.0", "::"}:
+        origins.append(f"http://{cfg_host}:{port}")
+    return origins
 
 
-def _trusted_companion_origin(origin: str) -> bool:
-    return origin in _companion_origins()
+def _trusted_companion_origin(origin: str, request_host: str = "") -> bool:
+    if origin in _companion_origins():
+        return True
+    if request_host:
+        try:
+            parsed = urlparse(origin)
+            if parsed.scheme in {"http", "https"} and parsed.netloc.lower() == request_host.strip().lower():
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def has_valid_bridge_credentials_ws(ws: WebSocket, expected_token: str) -> bool:
@@ -571,16 +606,26 @@ def has_valid_bridge_credentials_ws(ws: WebSocket, expected_token: str) -> bool:
 
 @app.middleware("http")
 async def restrict_browser_control_origins(request: Request, call_next):
+    path = request.url.path
     origin = request.headers.get("origin")
-    if request.url.path.startswith("/api/") and origin and not _trusted_companion_origin(origin):
-        # 允许已携带有效桥接凭证的 Chrome 扩展向 /api/media/stream 执行二进制流上传
-        if (
-            request.url.path == "/api/media/stream"
-            and origin.startswith("chrome-extension://")
-            and has_valid_bridge_credentials(request, state.token)
-        ):
-            return await call_next(request)
-        return JSONResponse({"detail": "Untrusted browser origin."}, status_code=403)
+    req_host = (request.headers.get("host") or "").strip()
+    is_authed = has_valid_bridge_credentials(request, state.token)
+    # DNS-rebinding defense for unauthenticated local reads/writes on /api/* and /media/*
+    if (path.startswith("/api/") or path.startswith("/media/")) and not is_authed:
+        from bridge.core.auth import _is_loopback_host_header
+        if not is_strict_local_auth_enabled(state.config) and not _is_loopback_host_header(request):
+            return JSONResponse({"detail": "Untrusted Host header."}, status_code=403)
+    if path.startswith("/api/") and origin:
+        trusted = _trusted_companion_origin(origin, req_host if is_authed else "")
+        if not trusted:
+            # 允许已携带有效桥接凭证的 Chrome 扩展向 /api/media/stream 执行二进制流上传
+            if (
+                path == "/api/media/stream"
+                and origin.startswith("chrome-extension://")
+                and is_authed
+            ):
+                return await call_next(request)
+            return JSONResponse({"detail": "Untrusted browser origin."}, status_code=403)
     return await call_next(request)
 
 
@@ -1390,6 +1435,9 @@ async def execute_web_turn(
                                     "toolCards": int(prog.get("toolCardsInLastTurn") or 0),
                                 }
                             )
+                        elif not prog.get("error"):
+                            # Still generating after reconnect; continue probing periodically
+                            rebound_probe_at = time.monotonic() + 8.0
                     except Exception as probe_exc:
                         logger.debug("Post-reconnect progress probe skipped for %s: %s", turn_id, probe_exc)
                 continue
@@ -1453,7 +1501,9 @@ async def execute_web_turn(
                         continue
                     saved_media_recs.append(rec)
                     if auto_open:
-                        await asyncio.to_thread(open_local_path, Path(rec["path"]))
+                        safe_open = state.media_store.resolve_openable_path(str(rec.get("filename") or ""))
+                        if safe_open is not None:
+                            await asyncio.to_thread(open_local_path, safe_open)
                     await state.broadcast_companion({"type": "MEDIA_ADDED", "item": rec})
                 turn_tracker["saved_images"] = len(saved_media_recs)
             elif ev_type == "OUTPUT_FILES":
@@ -1694,7 +1744,8 @@ async def stream_turn_chunks(
     # Always short-circuit it locally so it never steals turn_lock or hits Gemini Web!
     if parsed.is_agy_aux_request or "flash-lite" in model_alias.lower():
         logger.info("Short-circuited agy internal auxiliary request (model=%s, len=%d)", model_alias, len(parsed.text))
-        title_snippet = (parsed.text or "Gemini Web Session").strip().splitlines()[0][:40]
+        clean_aux = (parsed.text or "").strip()
+        title_snippet = clean_aux.splitlines()[0][:40] if clean_aux else "Gemini Web Session"
         yield build_gemini_chunk(
             title_snippet or "Gemini Web Session",
             finish_reason="STOP",
@@ -1956,21 +2007,23 @@ async def stream_turn_chunks(
                             {"type": "OPEN_CONVERSATION", "target": target_chat},
                             timeout_s=35.0,
                         )
+                        if resp.get("ok"):
+                            item = resp.get("item") or {}
+                            state.session.reset()
+                            user_turn_count = int(resp.get("userTurnCount") or 0)
+                            if user_turn_count > 0:
+                                state.session.turn_count = user_turn_count
+                            _update_extension_conversation_meta(
+                                ext,
+                                url=str(item["url"]) if item.get("url") else None,
+                                conversation_id=str(item.get("id") or "") if item.get("id") is not None else None,
+                                conversation_title=str(item.get("title") or target_chat),
+                                is_new_chat=False,
+                                prefer_provided_title=True,
+                            )
                 if resp.get("ok"):
                     item = resp.get("item") or {}
                     if not read_only_mode:
-                        state.session.reset()
-                        user_turn_count = int(resp.get("userTurnCount") or 0)
-                        if user_turn_count > 0:
-                            state.session.turn_count = user_turn_count
-                        _update_extension_conversation_meta(
-                            ext,
-                            url=str(item["url"]) if item.get("url") else None,
-                            conversation_id=str(item.get("id") or "") if item.get("id") is not None else None,
-                            conversation_title=str(item.get("title") or target_chat),
-                            is_new_chat=False,
-                            prefer_provided_title=True,
-                        )
                         await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
                     title_disp = item.get("title") or target_chat
                     out_parts = [
@@ -2383,7 +2436,12 @@ async def list_models_v1(request: Request) -> JSONResponse:
 @app.post("/v1/chat/completions")
 async def openai_chat_completions(request: Request):
     verify_api_auth(request)
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
     model_name = str(body.get("model") or "gemini-web").strip() or "gemini-web"
     stream = bool(body.get("stream", False))
     stream_opts = body.get("stream_options") or {}
@@ -2512,7 +2570,12 @@ async def handle_gemini_model_action(model_action: str, request: Request):
     if ":" not in model_action:
         raise HTTPException(status_code=404, detail="Unsupported model endpoint.")
     model_name, action = model_action.rsplit(":", 1)
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
     session_key = _extract_request_session_key(request)
     turn_timeout_s = _extract_request_timeout_s(request)
 
@@ -2911,7 +2974,9 @@ async def companion_websocket(ws: WebSocket) -> None:
         await ws.close(code=1008)
         return
     origin = ws.headers.get("origin")
-    if origin and not _trusted_companion_origin(origin):
+    ws_authed = has_valid_bridge_credentials_ws(ws, state.token)
+    ws_host = (ws.headers.get("host") or "").strip()
+    if origin and not _trusted_companion_origin(origin, ws_host if ws_authed else ""):
         await ws.close(code=1008)
         return
     await ws.accept()
@@ -3434,7 +3499,8 @@ Write-Output ("COUNT=" + $wins.Count + ";HIDDEN=" + $hiddenNow)
             run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         elif Path("/mnt/c").is_dir():
             run_kwargs["cwd"] = "/mnt/c"
-        proc = subprocess.run(
+        proc = await asyncio.to_thread(
+            subprocess.run,
             [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
             **run_kwargs,
         )
@@ -3639,6 +3705,38 @@ def _validate_wsl_win_op(body: Dict[str, Any], wsl_proc_mod: Any) -> Dict[str, A
             supplied_args = list(raw_args)
         else:
             raise HTTPException(status_code=400, detail="args must be a list of strings.")
+        # Validate Chromium flags against a strict allowlist to block command-executing flags
+        # such as --gpu-launcher, --renderer-cmd-prefix, --utility-cmd-prefix, --remote-debugging-port.
+        _SAFE_CHROMIUM_FLAGS = {
+            "user-data-dir",
+            "load-extension",
+            "no-first-run",
+            "no-default-browser-check",
+            "disable-fre",
+            "disable-background-timer-throttling",
+            "disable-backgrounding-occluded-windows",
+            "disable-renderer-backgrounding",
+            "disable-features",
+            "window-size",
+            "window-position",
+            "app",
+            "new-window",
+            "start-minimized",
+            "start-maximized",
+            "profile-directory",
+        }
+        after_end_of_opts = False
+        for a in supplied_args:
+            s = a.strip()
+            if after_end_of_opts:
+                continue
+            if s == "--":
+                after_end_of_opts = True
+                continue
+            if s.startswith("-") or s.startswith("/"):
+                flag_body = s.lstrip("-/").split("=", 1)[0].lower()
+                if flag_body not in _SAFE_CHROMIUM_FLAGS:
+                    raise HTTPException(status_code=400, detail=f"Disallowed browser argument: {flag_body}")
         # Omitted args used to skip the pin and open the user's default Chrome profile.
         args_list = _pin_user_data_dir(supplied_args, pdir)
         if _norm_win_path(pdir) == _norm_win_path(active_dir):
@@ -3741,6 +3839,7 @@ async def api_restore_slot_session(request: Request) -> JSONResponse:
         try:
             # Opening a conversation replaces the live tab, so serialize it against a turn that
             # may start right after the `locked()` probe above.
+            restored_ok = False
             async with state.turn_lock:
                 if conv_id and ext.conversation_id == conv_id:
                     return JSONResponse({"ok": True, "restored": True, "slot_id": "slot_0", "already_open": True})
@@ -3749,19 +3848,21 @@ async def api_restore_slot_session(request: Request) -> JSONResponse:
                     {"type": "OPEN_CONVERSATION", "target": conv_id or conv_url},
                     timeout_s=20.0,
                 )
-            if resp.get("ok"):
-                item = resp.get("item") or {}
-                _update_extension_conversation_meta(
-                    ext,
-                    url=str(item.get("url") or conv_url or "") or None,
-                    conversation_id=str(item.get("id") or conv_id or "") or None,
-                    conversation_title=str(item.get("title") or conv_title or "") or None,
-                    is_new_chat=False,
-                    prefer_provided_title=True,
-                )
-                user_turn_count = int(resp.get("userTurnCount") or turn_count or 0)
-                if user_turn_count > 0:
-                    state.session.turn_count = user_turn_count
+                if resp.get("ok"):
+                    item = resp.get("item") or {}
+                    _update_extension_conversation_meta(
+                        ext,
+                        url=str(item.get("url") or conv_url or "") or None,
+                        conversation_id=str(item.get("id") or conv_id or "") or None,
+                        conversation_title=str(item.get("title") or conv_title or "") or None,
+                        is_new_chat=False,
+                        prefer_provided_title=True,
+                    )
+                    user_turn_count = int(resp.get("userTurnCount") or turn_count or 0)
+                    if user_turn_count > 0:
+                        state.session.turn_count = user_turn_count
+                    restored_ok = True
+            if restored_ok:
                 await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
                 return JSONResponse({"ok": True, "restored": True, "slot_id": "slot_0"})
         except Exception as exc:
@@ -3811,8 +3912,11 @@ async def api_close_slot(slot_id: str, request: Request) -> JSONResponse:
                 pass
         state.slot_pool.release_secondary_slot(slot_id, claimed=True)
     except Exception as exc:  # pragma: no cover - defensive
-        state.slot_pool.finish_reap_claim(slot)
         logger.debug("Close slot %s failed: %s", slot_id, exc)
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+    finally:
+        if slot_id in state.slot_pool.slots:
+            state.slot_pool.finish_reap_claim(slot)
     await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
     return JSONResponse({"ok": True, "closed": slot_id, "slots": state.slot_pool.snapshot()})
 
@@ -3854,22 +3958,24 @@ async def api_stop_turn(request: Request) -> JSONResponse:
 
     clicked = False
     if ext is not None and (stop_all or target_slot is not None):
-        try:
-            # `{"all": true}` must stop *every* browser tab too. Sending a single unscoped
-            # STOP_TURN only aborts slot_0 and leaves background slots generating forever, even
-            # though their server-side queues were already terminated.
-            stop_targets: List[Optional[SlotState]] = (
-                list(state.slot_pool.slots.values()) if stop_all else [target_slot]
-            )
-            for stop_target in stop_targets:
-                stop_payload: Dict[str, Any] = {"type": "STOP_TURN"}
-                if stop_target is not None and not stop_target.is_primary and stop_target.tab_id:
-                    stop_payload["tabId"] = stop_target.tab_id
-                    stop_payload["slotId"] = stop_target.slot_id
+        # `{"all": true}` must stop *every* browser tab too. Sending a single unscoped
+        # STOP_TURN only aborts slot_0 and leaves background slots generating forever, even
+        # though their server-side queues were already terminated.
+        stop_targets: List[Optional[SlotState]] = (
+            list(state.slot_pool.slots.values()) if stop_all else [target_slot]
+        )
+        for stop_target in stop_targets:
+            if stop_target is not None and not stop_target.is_primary and not stop_target.tab_id:
+                continue
+            stop_payload: Dict[str, Any] = {"type": "STOP_TURN"}
+            if stop_target is not None and not stop_target.is_primary and stop_target.tab_id:
+                stop_payload["tabId"] = stop_target.tab_id
+                stop_payload["slotId"] = stop_target.slot_id
+            try:
                 resp = await state.send_ext_request(ext, stop_payload, timeout_s=5.0)
                 clicked = clicked or bool(resp.get("clickedStop"))
-        except Exception:
-            pass
+            except Exception:
+                pass
 
     if stop_all:
         out_slot_id = "all"
@@ -3903,10 +4009,12 @@ async def api_refresh_usage() -> JSONResponse:
 
 @app.post("/api/session/new")
 async def api_new_chat() -> JSONResponse:
-    ext = state.get_active_extension()
-    if not ext:
+    if not state.get_active_extension():
         raise HTTPException(status_code=503, detail="Extension not connected.")
     async with state.turn_lock:
+        ext = state.get_active_extension()
+        if not ext:
+            raise HTTPException(status_code=503, detail="Extension not connected.")
         resp = await state.send_ext_request(ext, {"type": "NEW_CHAT"}, timeout_s=20.0)
         if resp.get("ok"):
             _reset_extension_to_new_chat(ext, str(resp.get("url") or ""))
@@ -4128,12 +4236,15 @@ def open_local_path(path: Path) -> Tuple[bool, str]:
                     # 优先使用 PowerShell -EncodedCommand + 单引号转义，彻底规避 cmd.exe /c start 元字符注入
                     ps_exe = wsl_proc.find_powershell_exe()
                     if ps_exe:
-                        ps_escaped = win_path.replace("'", "''")
-                        ps_cmd = f"Start-Process -FilePath '{ps_escaped}'"
+                        ps_cmd = "Start-Process -FilePath $env:GWB_OPEN_TARGET"
                         encoded = base64.b64encode(ps_cmd.encode("utf-16-le")).decode("ascii")
+                        ps_env = dict(os.environ)
+                        ps_env["GWB_OPEN_TARGET"] = win_path
+                        ps_popen_kw = dict(popen_kw)
+                        ps_popen_kw["env"] = ps_env
                         subprocess.Popen(
                             [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
-                            **popen_kw,
+                            **ps_popen_kw,
                         )
                         return True, ""
                     cmd_exe = wsl_proc.find_cmd_exe()
@@ -4187,6 +4298,8 @@ async def api_chat_send(request: Request) -> JSONResponse:
     images: List[Dict[str, Any]] = []
     used: List[str] = []
     errors: List[str] = []
+    total_attach_bytes = 0
+    max_total_attach_bytes = 64 * 1024 * 1024
     for name in raw_attachments:
         filename = str(name or "")
         target = state.media_store.resolve_safe_path(filename)
@@ -4203,7 +4316,13 @@ async def api_chat_send(request: Request) -> JSONResponse:
                     f"{MAX_ATTACH_BYTES // (1024 * 1024)} MB): {filename}"
                 )
                 continue
+            if total_attach_bytes + size > max_total_attach_bytes:
+                errors.append(
+                    f"Total attachment payload exceeds {max_total_attach_bytes // (1024 * 1024)} MB limit: {filename}"
+                )
+                continue
             raw_bytes = target.read_bytes()
+            total_attach_bytes += len(raw_bytes)
         except OSError as exc:
             errors.append(f"Failed to read {filename}: {exc}")
             continue

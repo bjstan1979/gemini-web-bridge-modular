@@ -866,7 +866,9 @@ public class WinVis {
 
 function Quote-Arg {
     param([string]$a)
-    return '"' + $a.Replace('"', '\"') + '"'
+    $s = [regex]::Replace($a, '(\*)"', '$1$1\"')
+    $s = [regex]::Replace($s, '(\+)$', '$1$1')
+    return '"' + $s + '"'
 }
 
 function Get-BrowserMainPids {
@@ -952,8 +954,13 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             }
         } elseif ($op -eq 'launch_browser') {
             $exe = [string]$req.exe
+            $base = [System.IO.Path]::GetFileName($exe).ToLowerInvariant()
+            if ($base -ne 'msedge.exe' -and $base -ne 'chrome.exe') {
+                throw "Only msedge.exe or chrome.exe may be launched"
+            }
             $pdir = [string]$req.profile_dir
             $winStyle = if ($req.window_style) { [string]$req.window_style } else { 'Normal' }
+            if ($winStyle -notin @('Normal','Minimized','Maximized','Hidden')) { $winStyle = 'Normal' }
             $argsList = @()
             foreach ($a in $req.args) { $argsList += [string]$a }
             if ($pdir) {
@@ -964,8 +971,9 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             Start-Process -FilePath $exe -ArgumentList $quotedArgs -WindowStyle $winStyle | Out-Null
             $resp = @{ ok = $true }
         } elseif ($op -eq 'stop_browsers') {
-            $proot = [string]$req.profiles_root
-            $pidList = Get-BrowserMainPids -ProfileDir '' -ProfilesRoot $proot
+            $pdir = if ($req.profile_dir) { [string]$req.profile_dir } else { '' }
+            $proot = if ($req.profiles_root) { [string]$req.profiles_root } else { '' }
+            $pidList = Get-BrowserMainPids -ProfileDir $pdir -ProfilesRoot $proot
             $closed = @()
             foreach ($id in $pidList) {
                 $p = Get-Process -Id $id -ErrorAction SilentlyContinue
@@ -1025,11 +1033,21 @@ def find_native_win_helper_exe(project_root: Optional[Path] = None) -> Optional[
                 s_st = src.stat()
                 dst = dst_dir / f"gwb-win-helper-{s_st.st_size}-{int(s_st.st_mtime)}.exe"
                 if not dst.is_file() or dst.stat().st_size != s_st.st_size:
-                    shutil.copyfile(src, dst)
+                    tmp_dst = dst_dir / f".gwb-win-helper-{os.getpid()}-{int(time.time() * 1000)}.tmp"
                     try:
-                        os.chmod(dst, 0o755)
+                        shutil.copyfile(src, tmp_dst)
+                        try:
+                            os.chmod(tmp_dst, 0o755)
+                        except OSError:
+                            pass
+                        os.replace(tmp_dst, dst)
                     except OSError:
-                        pass
+                        try:
+                            tmp_dst.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        if not dst.is_file() or dst.stat().st_size != s_st.st_size:
+                            raise
                     # Best-effort cleanup of older unlocked staged binaries
                     for old in dst_dir.glob("gwb-win-helper*.exe"):
                         if old != dst:
@@ -1208,10 +1226,12 @@ class WSLWinWorker:
                 proc = self._proc
                 if proc is None or proc.stdin is None or proc.stdout is None:
                     return None
+                wrote = False
                 try:
                     wire = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
                     proc.stdin.write(wire)
                     proc.stdin.flush()
+                    wrote = True
                     line = self._readline_with_timeout(proc, timeout_s)
                     if not line:
                         self._stop_locked()
@@ -1223,6 +1243,8 @@ class WSLWinWorker:
                         return data
                 except Exception:
                     self._stop_locked()
+                    if wrote and str(payload.get("op") or "") in {"launch_browser", "open_path"}:
+                        return None
                     if attempt == 0:
                         continue
             return None
@@ -1358,11 +1380,11 @@ def stop_wsl_windows_browsers(profiles_root: str) -> List[int]:
     if not cleaned_root:
         return []
     if _GLOBAL_WIN_WORKER.is_running():
-        resp = _GLOBAL_WIN_WORKER.request({"op": "stop_browsers", "profiles_root": profiles_root})
+        resp = _GLOBAL_WIN_WORKER.request({"op": "stop_browsers", "profiles_root": cleaned_root})
         if resp and resp.get("ok"):
             return [int(p) for p in (resp.get("pids") or [])]
 
-    escaped = profiles_root.rstrip("\\").replace("'", "''")
+    escaped = cleaned_root.replace("/", "\\").replace("'", "''")
     ps_code = f"""
 $ErrorActionPreference = 'SilentlyContinue'
 $targetPrefix = '{escaped}\\'

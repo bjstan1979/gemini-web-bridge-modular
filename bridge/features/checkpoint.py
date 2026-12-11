@@ -97,7 +97,13 @@ def create_checkpoint(cwd: Path, note: str = "") -> Tuple[bool, str, Optional[Ch
 
     ts = time.strftime("%Y%m%d_%H%M%S")
     existing = _load_meta(root)
-    seq = len(existing) + 1
+    max_seq = 0
+    for it in existing:
+        cid_prev = str(it.get("checkpoint_id") or "")
+        parts = cid_prev.rsplit("_", 1)
+        if len(parts) == 2 and parts[1].isdigit():
+            max_seq = max(max_seq, int(parts[1]))
+    seq = max(len(existing), max_seq) + 1
     cp_id = f"cp_{ts}_{seq:02d}"
 
     rc_ref, _, err_ref = _git(root, ["update-ref", f"{CHECKPOINT_REF_PREFIX}/{cp_id}", snap_sha])
@@ -158,10 +164,18 @@ def restore_checkpoint(cwd: Path, checkpoint_id: str) -> Tuple[bool, str]:
     items = _load_meta(root)
     target = None
     for item in reversed(items):
-        cid = str(item.get("checkpoint_id", ""))
-        if cid == needle or cid.endswith(needle):
+        if str(item.get("checkpoint_id", "")) == needle:
             target = item
             break
+    if target is None:
+        suffix_matches = [
+            item for item in reversed(items)
+            if str(item.get("checkpoint_id", "")).endswith(needle)
+        ]
+        if len(suffix_matches) == 1:
+            target = suffix_matches[0]
+        elif len(suffix_matches) > 1:
+            return False, f"快照后缀 `{checkpoint_id}` 匹配到多个快照，请使用完整快照 ID。"
     if target is None:
         return False, f"未找到快照 `{checkpoint_id}`，请先用 `/checkpoint list` 查看。"
 
@@ -170,9 +184,10 @@ def restore_checkpoint(cwd: Path, checkpoint_id: str) -> Tuple[bool, str]:
     if not sha:
         return False, f"快照 `{target['checkpoint_id']}` 缺少 commit hash，无法回滚。"
 
-    # Reset tracked files and HEAD to the recorded commit sha (clean-tree
-    # checkpoints record HEAD, and a later commit must actually be rolled back).
-    rc_rst, _, err_rst = _git(root, ["reset", "--hard", sha])
+    # Clean-tree checkpoints record HEAD directly; dirty-tree checkpoints record a
+    # `git stash create` merge commit whose first parent (<sha>^1) is the original HEAD.
+    reset_target = f"{sha}^1" if is_stash else sha
+    rc_rst, _, err_rst = _git(root, ["reset", "--hard", reset_target])
     if rc_rst != 0:
         return False, f"重置工作区失败: {err_rst}"
 

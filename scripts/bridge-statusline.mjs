@@ -12,10 +12,33 @@
  *   - Active Gemini Web model, Thinking Level, and Chat/Task mode
  */
 
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const HOST = '127.0.0.1';
-const PORT = 18765;
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const PROJECT_ROOT = path.resolve(SCRIPT_DIR, '..');
+
+function loadBridgeConnection() {
+  let host = '127.0.0.1';
+  let port = 18765;
+  let token = process.env.GWB_TOKEN || '';
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'config.json'), 'utf8').replace(/^\uFEFF/, ''));
+    if (cfg && cfg.host) host = String(cfg.host);
+    if (cfg && cfg.port) port = Number(cfg.port) || port;
+  } catch {}
+  if (!token) {
+    try {
+      const sec = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'secrets.json'), 'utf8').replace(/^\uFEFF/, ''));
+      if (sec && sec.bridge_token) token = String(sec.bridge_token);
+    } catch {}
+  }
+  return { host, port, token };
+}
+
+const { host: HOST, port: PORT, token: TOKEN } = loadBridgeConnection();
 
 const RESET = '\x1b[0m';
 const DIM = '\x1b[90m';
@@ -48,8 +71,9 @@ function drainStdin(timeoutMs = 80) {
 
 function fetchBridgeState(timeoutMs = 350) {
   return new Promise((resolve) => {
+    const headers = TOKEN ? { 'x-goog-api-key': TOKEN } : {};
     const req = http.get(
-      { host: HOST, port: PORT, path: '/api/state', timeout: timeoutMs },
+      { host: HOST, port: PORT, path: '/api/state', headers, timeout: timeoutMs },
       (res) => {
         if (res.statusCode !== 200) {
           res.resume();
