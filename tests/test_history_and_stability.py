@@ -446,3 +446,50 @@ def test_stream_rich_forwards_client_render_flag_and_session_header() -> None:
     assert seen.get("X-Bridge-Full-Prompt") == "0"
     assert seen.get("X-Bridge-Session") == "tui-2"
     assert seen.get("x-goog-api-key") == "tok"
+
+
+def test_tui_task_job_asks_for_no_last_reply_summary(monkeypatch) -> None:
+    """The task manager streams its own replay, so the server must send one status line."""
+    from bridge.tui_tasks import TuiTaskManager
+
+    seen: Dict[str, Any] = {}
+
+    class Resp:
+        status_code = 200
+
+        def iter_bytes(self, chunk_size: int = 128):
+            frame = json.dumps({"candidates": [{"content": {"parts": [{"text": "done"}]}}]})
+            yield f"data: {frame}\n".encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class Client:
+        def __init__(self, headers):
+            self.headers = dict(headers)
+
+        def stream(self, method: str, url: str, **kwargs: Any):
+            seen.update(kwargs.get("headers") or {})
+            return Resp()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    manager = TuiTaskManager(
+        base_url="http://127.0.0.1:18765",
+        token="tok",
+        client_factory=lambda headers: Client(headers),
+    )
+    session = manager.active_session
+    job = manager.start_turn(session, "/history 1")
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and job.status == "running":
+        time.sleep(0.02)
+    assert seen.get("X-Bridge-Full-Prompt") == "0"
+    assert seen.get("x-goog-api-key") == "tok"

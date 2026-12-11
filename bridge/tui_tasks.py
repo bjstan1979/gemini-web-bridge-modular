@@ -332,6 +332,9 @@ class TuiTaskManager:
         headers: Dict[str, str] = {"x-goog-api-key": self.token, "Content-Type": "application/json"}
         if job.session_key:
             headers["X-Bridge-Session"] = job.session_key
+        # This task view replays the conversation from live Web state after /history, so the
+        # server must not also print its own last-reply summary for the same turn.
+        headers["X-Bridge-Full-Prompt"] = "0"
         payload = {"contents": [{"role": "user", "parts": [{"text": job.prompt}]}]}
         retry_delays = (0.6, 1.5)
 
