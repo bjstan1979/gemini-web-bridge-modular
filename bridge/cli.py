@@ -3053,13 +3053,14 @@ def _render_restored_transcript(
 
     if web_synced:
         conf_cards = dom_meta.get("confirmation_cards") or []
-        for card in conf_cards:
-            console.print(f"[bold #f97316]⚠ 网页端等待确认:[/] {card}")
+        if phase == "waiting_approval":
+            for card in conf_cards:
+                console.print(f"[bold #f97316]⚠ 网页端等待确认:[/] {card}")
         if dom_meta.get("page_error"):
-            console.print(f"[bold #ef4444]网页端错误:[/] {dom_meta['page_error']}")
+            console.print(f"[bold #f87171]网页端错误:[/] {dom_meta['page_error']}")
         if web_report.get("is_generating"):
             console.print(
-                f"[bold #eab308]● 网页端仍在生成中（{phase_lbl or phase}），输入 /sync 或 /progress 刷新最新状态[/]"
+                f"[bold #fbbf24]● 网页端仍在生成中（{phase_lbl or phase}），输入 /sync 或 /progress 刷新最新状态[/]"
             )
 
 

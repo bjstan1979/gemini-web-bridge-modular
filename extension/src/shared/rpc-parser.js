@@ -190,7 +190,11 @@
         const payload = wrbs[w].payload;
         if (!Array.isArray(payload)) continue;
         // MaZiqc typically returns conversation rows at payload[2] (or payload[0] in some variants)
-        const candidates = [payload[2], payload[0]].filter(Array.isArray);
+        const rawCands = [payload[2], payload[0]];
+        for (let k = 0; k < payload.length; k++) {
+          if (k !== 2 && k !== 0 && Array.isArray(payload[k])) rawCands.push(payload[k]);
+        }
+        const candidates = rawCands.filter(Array.isArray);
         for (let c = 0; c < candidates.length; c++) {
           const list = candidates[c];
           for (let i = 0; i < list.length; i++) {

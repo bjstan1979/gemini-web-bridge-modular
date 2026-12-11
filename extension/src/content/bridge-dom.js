@@ -291,16 +291,69 @@
     return normText((btn.innerText || btn.textContent || '') + ' ' + (btn.getAttribute ? (btn.getAttribute('aria-label') || '') : ''));
   }
 
-  function getVisibleConfirmationCards() {
+  function isNodeAfter(anchor, candidate) {
+    if (!anchor || !candidate || anchor === candidate) return false;
+    if (typeof anchor.contains === 'function' && anchor.contains(candidate)) return false;
+    if (typeof candidate.contains === 'function' && candidate.contains(anchor)) return false;
+    if (typeof anchor.compareDocumentPosition !== 'function') return false;
+    const FOLLOWING = (typeof Node !== 'undefined' && Node.DOCUMENT_POSITION_FOLLOWING) || 4;
+    return (anchor.compareDocumentPosition(candidate) & FOLLOWING) !== 0;
+  }
+
+  function isDialogElement(el) {
+    if (!el) return false;
+    const tag = String(el.tagName || '').toUpperCase();
+    if (tag === 'MAT-DIALOG-CONTAINER') return true;
+    const role = el.getAttribute ? String(el.getAttribute('role') || '') : '';
+    return /dialog/i.test(role);
+  }
+
+  function hasNonEmptyAnswerAfterCard(cardEl, scopeResp) {
+    if (!cardEl || !scopeResp || typeof scopeResp.querySelectorAll !== 'function') return false;
+    const contentNodes = scopeResp.querySelectorAll('message-content, .model-response-text, .markdown');
+    for (const node of contentNodes) {
+      if (!node || !isNodeAfter(cardEl, node)) continue;
+      if (typeof node.closest === 'function' && node.closest('model-thoughts, tool-call-card, remy-confirmation-card-v2, remy-confirmation-card')) {
+        continue;
+      }
+      const txt = normText(node.innerText || node.textContent || '');
+      if (txt) return true;
+    }
+    return false;
+  }
+
+  function getVisibleConfirmationCards(scopeResp) {
     const visible = [];
     const seen = new Set();
+    const resps = getResponseContainers();
+    const lastResp = scopeResp || (resps.length ? resps[resps.length - 1] : null);
+    const userTurnEls = (typeof document.querySelectorAll === 'function')
+      ? Array.from(document.querySelectorAll('user-query, .user-query-container, [data-test-id="user-query"]'))
+      : [];
+    const lastUserEl = userTurnEls.length ? userTurnEls[userTurnEls.length - 1] : null;
+
+    function isStaleCard(el) {
+      if (!el || isDialogElement(el)) return false;
+      // 1) A card inside an earlier response turn is historical, not awaiting approval.
+      if (lastResp && typeof el.closest === 'function') {
+        const ownerResp = el.closest('model-response, .response-container');
+        if (ownerResp && ownerResp !== lastResp) return true;
+      }
+      // 2) If a newer user turn (e.g. clicking "始终允许" / "Always allow") or newer
+      //    response container appears after this card in DOM order, it is already resolved.
+      if (lastUserEl && isNodeAfter(el, lastUserEl)) return true;
+      if (lastResp && isNodeAfter(el, lastResp)) return true;
+      // 3) Even within the latest response turn, if the model already emitted a final
+      //    answer block after this card, the confirmation was already handled.
+      if (lastResp && hasNonEmptyAnswerAfterCard(el, lastResp)) return true;
+      return false;
+    }
 
     const cardSelectors =
       'remy-confirmation-card-v2, remy-confirmation-card, gem-banner.remy-confirmation-card-v2, gem-banner[class*="confirmation"], [data-test-id*="confirmation"]';
     const cards = document.querySelectorAll(cardSelectors);
     for (const c of cards) {
-      if (!c || seen.has(c) || !isVisible(c)) continue;
-      // Avoid counting a nested gem-banner separately when its parent confirmation card already exists
+      if (!c || seen.has(c) || !isVisible(c) || isStaleCard(c)) continue;
       if (c.parentElement && c.closest) {
         const parentCard = c.parentElement.closest('remy-confirmation-card-v2, remy-confirmation-card');
         if (parentCard && isVisible(parentCard)) continue;
@@ -313,15 +366,14 @@
       }
     }
 
-    // Also detect active confirmation actions rendered inside tool-call-card or confirmation dialogs
     const extraContainers = document.querySelectorAll('tool-call-card, mat-dialog-container, [role="dialog"], [role="alertdialog"]');
     for (const ec of extraContainers) {
-      if (!ec || seen.has(ec) || !isVisible(ec)) continue;
+      if (!ec || seen.has(ec) || !isVisible(ec) || isStaleCard(ec)) continue;
       if (ec.closest && ec.closest('remy-confirmation-card-v2, remy-confirmation-card')) continue;
       const btns = Array.from(ec.querySelectorAll('button, [role="button"]')).filter(isButtonEnabled);
       const hasApproveBtn = btns.some(function (b) { return APPROVAL_ACTION_RE.test(buttonLabelText(b)); });
       if (!hasApproveBtn) continue;
-      const isDialog = ec.tagName === 'MAT-DIALOG-CONTAINER' || (ec.getAttribute && /dialog/i.test(ec.getAttribute('role') || ''));
+      const isDialog = isDialogElement(ec);
       if (isDialog) {
         const txt = normText(ec.textContent || '');
         if (btns.length < 2 && !CONFIRMATION_PROMPT_TEXT_RE.test(txt)) continue;
@@ -378,7 +430,7 @@
   }
 
   function hasActiveToolExecution(container) {
-    if (getVisibleConfirmationCards().length > 0) return true;
+    if (getVisibleConfirmationCards(container).length > 0) return true;
     const rootEl = container || document;
     const toolSpinners = rootEl.querySelectorAll(
       '.tool-loading, .image-loader, tool-call-card mat-progress-spinner, tool-call-card mat-progress-bar, tool-call-card [role="progressbar"], tool-call-card .spinner, .tool-call-status mat-progress-spinner, .tool-call-status [role="progressbar"]'
@@ -1000,7 +1052,7 @@
     const title = getConversationTitle(convId, firstUserText);
 
     const stopVisible = isStopButtonVisible();
-    const activeCardEls = getVisibleConfirmationCards();
+    const activeCardEls = getVisibleConfirmationCards(lastResp);
     const confirmationCards = activeCardEls.slice(0, 4).map(function (c) {
       return normText(c.textContent || '').slice(0, 140);
     }).filter(Boolean);
@@ -1196,7 +1248,7 @@
       responseCount: getResponseContainers().length,
       userTurnCount: countExistingUserTurns(),
       stopVisible: isStopButtonVisible(),
-      activeCards: getVisibleConfirmationCards().length,
+      activeCards: getVisibleConfirmationCards(getResponseContainers().slice(-1)[0] || null).length,
       spinning: hasActiveToolOrThinkingSpinner(getResponseContainers().slice(-1)[0] || null)
     };
     if (action === 'response') {
@@ -2315,18 +2367,24 @@
     return false;
   }
 
+  function isSidebarLikelyCollapsed(menuBtn) {
+    if (menuBtn && typeof menuBtn.getAttribute === 'function') {
+      const exp = menuBtn.getAttribute('aria-expanded');
+      if (exp === 'false') return true;
+      if (exp === 'true') return false;
+    }
+    const navEl = document.querySelector('conversations-list, side-navigation-content, .conversation-items-container');
+    return !(navEl && isVisible(navEl));
+  }
+
   async function listConversations() {
     const collect = function () {
       const items = [];
-      const seen = new Set();
+      const seenIds = new Set();
+      const seenTitles = new Set();
       const curPath = location.pathname.replace(/\/+$/, '');
 
       // 1) Standard <a href="/app/<id>"> links
-      // NOTE: Gemini renders hidden account/menu anchor(s) that ALSO point at the
-      // current /app/<id> but have empty text (e.g. the "Google 账号" trigger).
-      // Skip hidden or text-less links so the real, visible sidebar row (which has
-      // the proper title and appears later in DOM order) wins instead of being
-      // swallowed by seen.add(id) and falling back to the raw id.
       const links = document.querySelectorAll('a[href*="/app/"]');
       for (const a of links) {
         const href = a.getAttribute('href') || '';
@@ -2337,11 +2395,10 @@
         const clone = a.cloneNode(true);
         clone.querySelectorAll('mat-icon, svg').forEach(function (n) { n.remove(); });
         const title = normText(clone.textContent);
-        // Skip hidden anchors and anchors without a real text title; the visible
-        // titled row for the same id will be picked up right below.
         if (!isVisible(a) || !title) continue;
-        if (seen.has(id)) continue;
-        seen.add(id);
+        if (seenIds.has(id)) continue;
+        seenIds.add(id);
+        seenTitles.add(title.toLowerCase());
         const acctPrefix = (location.pathname.match(/^\/u\/\d+/) || [''])[0];
         const fullUrl = new URL(acctPrefix + '/app/' + id, location.origin).href;
         items.push({
@@ -2353,8 +2410,8 @@
         if (items.length >= 25) break;
       }
 
-      // 2) Fallback: new Gemini sidebar uses non-<a> conversation rows under "All" (div/button with conversation title)
-      if (!items.length) {
+      // 2) Always supplement with non-<a> sidebar conversation rows (deduped by id & title).
+      if (items.length < 25) {
         const rows = document.querySelectorAll(
           '[data-test-id="conversation"], .conversation, conversations-list [role="button"], conversations-list [role="listitem"], side-navigation-content [role="listitem"], .conversation-items-container [role="button"], .conversation-items-container a'
         );
@@ -2368,12 +2425,14 @@
           if (!title || title.length < 2 || /^(all|new chat|library|images|scheduled|students|more|notebooks|new notebook)$/i.test(title)) {
             continue;
           }
-          const a = row.matches('a[href*="/app/"]') ? row : row.querySelector('a[href*="/app/"]');
+          const a = (row.matches && row.matches('a[href*="/app/"]')) ? row : (row.querySelector && row.querySelector('a[href*="/app/"]'));
           const href = a ? (a.getAttribute('href') || '') : '';
           const m = href.match(/\/app\/([a-zA-Z0-9_-]{6,})/);
           const id = m ? m[1] : ('row_' + items.length);
-          if (seen.has(id) || seen.has(title)) continue;
-          seen.add(id); seen.add(title);
+          const normKey = title.toLowerCase();
+          if (seenIds.has(id) || seenTitles.has(normKey)) continue;
+          seenIds.add(id);
+          seenTitles.add(normKey);
           const acctPrefix2 = (location.pathname.match(/^\/u\/\d+/) || [''])[0];
           const fullUrl = m ? new URL(acctPrefix2 + '/app/' + m[1], location.origin).href : '';
           items.push({
@@ -2389,25 +2448,28 @@
     };
 
     let items = collect();
-    if (!items.length) {
-      // Try expanding collapsed "All >" section first
+    // When only 0 or 1 item (typically just the currently open chat) is visible,
+    // the sidebar or "All >" section is likely collapsed — expand and re-collect.
+    if (items.length <= 1) {
       if (clickAllConversationsExpandIfCollapsed()) {
         await sleep(600);
-        items = collect();
+        const expandedItems = collect();
+        if (expandedItems.length > items.length) items = expandedItems;
       }
     }
-    if (!items.length) {
-      // Try opening collapsed main sidebar, then clicking "All >"
+    if (items.length <= 1) {
       const menuBtn = document.querySelector(
         '[data-test-id="side-nav-menu-button"], button[aria-label*="Main menu" i], button[aria-label*="主菜单"], button[aria-label*="展开菜单"], button[aria-label*="Toggle navigation" i]'
       );
-      if (menuBtn && isVisible(menuBtn)) {
+      if (menuBtn && isVisible(menuBtn) && isSidebarLikelyCollapsed(menuBtn)) {
         dispatchRealClick(menuBtn);
         await sleep(500);
-        items = collect();
-        if (!items.length && clickAllConversationsExpandIfCollapsed()) {
+        const afterMenu = collect();
+        if (afterMenu.length > items.length) items = afterMenu;
+        if (items.length <= 1 && clickAllConversationsExpandIfCollapsed()) {
           await sleep(600);
-          items = collect();
+          const afterAll = collect();
+          if (afterAll.length > items.length) items = afterAll;
         }
       }
     }
@@ -2911,7 +2973,7 @@
           }
 
           const stopVisible = isStopButtonVisible();
-          const activeCards = getVisibleConfirmationCards();
+          const activeCards = getVisibleConfirmationCards(targetResp);
           const toolExecSpinning = hasActiveToolExecution(targetResp);
           const spinning = toolExecSpinning || hasActiveToolOrThinkingSpinner(targetResp);
 

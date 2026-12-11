@@ -2099,24 +2099,63 @@
           error: (resp && resp.error) || ''
         });
       } else if (type === 'LIST_CONVERSATIONS') {
-        let resp = null;
+        // Gemini Web's MaZiqc RPC only returns standard Chat conversations and omits
+        // Agent/Task conversations. Always read the sidebar DOM (non-destructive, does
+        // not navigate the tab) and merge with RPC results so both Task and Chat
+        // sessions appear in Web UI order, while still falling back to RPC if DOM is empty.
+        let domResp = null;
+        let rpcResp = null;
         try {
-          resp = await listConversationsViaRpc(tab);
-        } catch (e) { resp = null; }
-        if (!resp || !Array.isArray(resp.items) || !resp.items.length) {
-          resp = await ensureContentScriptAndSend(tab, { type: 'BRIDGE_LIST_CONVERSATIONS' });
+          domResp = await ensureContentScriptAndSend(tab, { type: 'BRIDGE_LIST_CONVERSATIONS' });
+        } catch (e) { domResp = null; }
+        try {
+          rpcResp = await listConversationsViaRpc(tab);
+        } catch (e) { rpcResp = null; }
+
+        const domItems = (domResp && Array.isArray(domResp.items)) ? domResp.items : [];
+        const rpcItems = (rpcResp && Array.isArray(rpcResp.items)) ? rpcResp.items : [];
+        let mergedItems = [];
+        let source = 'dom';
+        if (domItems.length) {
+          const seenIds = new Set();
+          const seenTitles = new Set();
+          for (const it of domItems) {
+            if (!it) continue;
+            mergedItems.push(it);
+            if (it.id) seenIds.add(String(it.id).toLowerCase());
+            if (it.title) seenTitles.add(String(it.title).trim().toLowerCase());
+          }
+          let appendedRpc = false;
+          for (const it of rpcItems) {
+            if (!it) continue;
+            const idKey = it.id ? String(it.id).toLowerCase() : '';
+            const titleKey = it.title ? String(it.title).trim().toLowerCase() : '';
+            if (idKey && seenIds.has(idKey)) continue;
+            if (!idKey && titleKey && seenTitles.has(titleKey)) continue;
+            if (idKey) seenIds.add(idKey);
+            if (titleKey) seenTitles.add(titleKey);
+            mergedItems.push(it);
+            appendedRpc = true;
+          }
+          source = appendedRpc ? 'dom+rpc' : 'dom';
+        } else if (rpcItems.length) {
+          mergedItems = rpcItems;
+          source = 'rpc';
         }
-        if (resp && Array.isArray(resp.items)) {
-          await saveCachedConversations(resp.items);
+        const ok = mergedItems.length > 0 || !!(domResp && domResp.ok) || !!(rpcResp && rpcResp.ok);
+        const currentUrl = (domResp && domResp.currentUrl) || (rpcResp && rpcResp.currentUrl) || tab.url || '';
+        const errText = ok ? '' : ((domResp && domResp.error) || (rpcResp && rpcResp.error) || '');
+        if (mergedItems.length) {
+          await saveCachedConversations(mergedItems);
         }
         wsSend({
           type: 'CONVERSATIONS_LIST',
           requestId: msg.requestId || null,
-          ok: !!(resp && resp.ok),
-          items: (resp && resp.items) || [],
-          currentUrl: (resp && resp.currentUrl) || tab.url || '',
-          source: (resp && resp.source) || 'dom',
-          error: (resp && resp.error) || ''
+          ok: ok,
+          items: mergedItems,
+          currentUrl: currentUrl,
+          source: source,
+          error: errText
         });
       } else if (type === 'OPEN_CONVERSATION') {
         const target = String(msg.target || '').trim();

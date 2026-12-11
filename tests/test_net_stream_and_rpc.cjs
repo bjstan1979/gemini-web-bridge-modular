@@ -341,7 +341,7 @@ async function testBridgeWsRpcHistoryDoesNotDisturbTaskTab() {
     assert.ok(listResp && listResp.ok === true);
     assert.equal(listResp.source, 'rpc');
     assert.equal(listResp.items[0].id, 'rpcchat1');
-    assert.equal(domListCalls, 0, 'LIST_CONVERSATIONS via RPC must not touch DOM');
+    assert.equal(tabUpdateCalls, 0, 'LIST_CONVERSATIONS must not navigate the running Task tab');
 
     // 2) /history 1 with readOnly: true while a Task is running -> returns exact RPC history without tab navigation
     wsSock.onmessage({ data: JSON.stringify({ type: 'OPEN_CONVERSATION', target: '1', readOnly: true, requestId: 'req_open_rpc' }) });
@@ -712,11 +712,119 @@ async function testBridgeWsIndependentSlotWindowIsolation() {
   }
 }
 
+
+async function testBridgeWsHistoryMergesDomTasksWithRpcChat() {
+  const wsCode = fs.readFileSync(path.join(ROOT, 'extension', 'src', 'background', 'bridge-ws.js'), 'utf8');
+  const sentMsgs = [];
+  const activeIntervals = [];
+  const activeTimeouts = [];
+  let wsSock = null;
+
+  function FakeWebSocket(url) {
+    this.url = url;
+    this.readyState = 1;
+    this.send = (raw) => sentMsgs.push(JSON.parse(raw));
+    this.close = () => { this.readyState = 3; };
+    wsSock = this;
+    const self = this;
+    activeTimeouts.push(setTimeout(() => { if (self.onopen) self.onopen(); }, 5));
+  }
+  FakeWebSocket.CONNECTING = 0;
+  FakeWebSocket.OPEN = 1;
+  FakeWebSocket.CLOSED = 3;
+
+  // MaZiqc RPC only returns standard Chat conversations and omits Task/Agent sessions
+  const listRaw = ")]}'\n\n" + makeWrbFrame('MaZiqc', [
+    null, null, [
+      ['c_chat_shared', 'AI游戏开发引擎推荐', [1730000000]],
+      ['c_chat_older', 'Older RPC-only Chat', [1729999000]],
+    ],
+  ]);
+
+  const sandbox = {
+    console,
+    URL,
+    URLSearchParams,
+    WebSocket: FakeWebSocket,
+    GWB_RPC_PARSER: rpcParser,
+    fetch: async (url) => {
+      if (String(url).includes('rpcids=MaZiqc')) {
+        return { ok: true, status: 200, text: async () => listRaw };
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    },
+    setTimeout: (fn, ms) => { const id = setTimeout(fn, ms); activeTimeouts.push(id); return id; },
+    clearTimeout,
+    setInterval: (fn, ms) => { const id = setInterval(fn, ms); activeIntervals.push(id); return id; },
+    clearInterval,
+    GEMINI_BRIDGE_BOOTSTRAP: { wsUrl: 'ws://127.0.0.1:18765/ws/extension', token: 'tok', profileId: 'default' },
+    chrome: {
+      storage: { local: { get: async () => ({}), set: async () => {} }, session: { get: async () => ({}), set: async () => {} } },
+      alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+      runtime: {
+        lastError: null,
+        getManifest: () => ({ version: '1.5.0' }),
+        onMessage: { addListener: () => {} },
+        onStartup: { addListener: () => {} },
+        onInstalled: { addListener: () => {} },
+      },
+      tabs: {
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
+        query: async () => [{ id: 10, active: true, status: 'complete', url: 'https://gemini.google.com/app/task_1' }],
+        update: async () => ({ id: 10 }),
+        sendMessage: (tabId, msg, cb) => {
+          if (msg.type === 'BRIDGE_GET_RPC_META') {
+            return cb({ ok: true, meta: { at: 'at_tok_1', bl: 'bl_1', fSid: '999' } });
+          }
+          if (msg.type === 'BRIDGE_LIST_CONVERSATIONS') {
+            return cb({
+              ok: true,
+              items: [
+                { id: 'task_1', title: 'Gemini Web Bridge 项目界面优化', url: 'https://gemini.google.com/app/task_1', current: true },
+                { id: 'chat_shared', title: 'AI游戏开发引擎推荐', url: 'https://gemini.google.com/app/chat_shared', current: false },
+                { id: 'task_2', title: 'GemBridge 本地部署需求分析', url: 'https://gemini.google.com/app/task_2', current: false },
+              ],
+            });
+          }
+          return cb({ ok: true, editorReady: true, url: 'https://gemini.google.com/app/task_1', conversationId: 'task_1', conversationTitle: 'Gemini Web Bridge 项目界面优化', isNewChat: false });
+        },
+      },
+      scripting: { executeScript: async () => [] },
+    },
+  };
+  sandbox.self = sandbox;
+  sandbox.globalThis = sandbox;
+
+  try {
+    vm.runInNewContext(wsCode, sandbox, { filename: 'bridge-ws.js' });
+    await new Promise((r) => setTimeout(r, 40));
+
+    wsSock.onmessage({ data: JSON.stringify({ type: 'LIST_CONVERSATIONS', requestId: 'req_merge' }) });
+    const d = Date.now() + 2000;
+    while (Date.now() < d && !sentMsgs.some((m) => m.requestId === 'req_merge')) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const resp = sentMsgs.find((m) => m.requestId === 'req_merge');
+    assert.ok(resp && resp.ok === true);
+    assert.equal(resp.source, 'dom+rpc');
+    assert.deepEqual(
+      resp.items.map((x) => x.id),
+      ['task_1', 'chat_shared', 'task_2', 'chat_older'],
+      'must preserve DOM Task+Chat order, dedupe shared chat, and append RPC-only chat'
+    );
+  } finally {
+    for (const id of activeIntervals) clearInterval(id);
+    for (const id of activeTimeouts) clearTimeout(id);
+    if (wsSock) wsSock.close();
+  }
+}
+
 (async () => {
   await testRpcParserStreamAndBatch();
   await testTurnFsmFastNetSettleAndAlwaysAllowGuard();
   await testNetObserverParsesFetchStream();
   await testBridgeWsRpcHistoryDoesNotDisturbTaskTab();
+  await testBridgeWsHistoryMergesDomTasksWithRpcChat();
   await testBridgeWsAccountPrefix400RetryAndReadOnlyFallbackSafety();
   await testBridgeWsIndependentSlotWindowIsolation();
   console.log('test_net_stream_and_rpc.cjs: ALL PASSED');

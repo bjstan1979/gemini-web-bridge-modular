@@ -1105,6 +1105,195 @@ async function testWsStabilityAndExactOpen() {
   }
 }
 
+
+async function testStaleConfirmationCardIgnoredAfterAlwaysAllowReply() {
+  let listener = null;
+  const chrome = {
+    runtime: {
+      onMessage: { addListener(fn) { listener = fn; } },
+      sendMessage(_msg, cb) { if (cb) cb({}); },
+      lastError: null,
+    },
+    storage: { local: { get(_k, cb) { cb({}); }, set(_d, cb) { if (cb) cb(); } } },
+  };
+
+  // Turn 1: original user prompt + model response containing a confirmation card that stayed in DOM
+  // Turn 2: user clicked "始终允许" (rendered as a new user-query) + final completed model response
+  const u1 = Object.assign(makeElement('user-query'), { innerText: '优化 CLI 输出', textContent: '优化 CLI 输出' });
+  const u2 = Object.assign(makeElement('user-query'), { innerText: '始终允许', textContent: '始终允许' });
+
+  const allowBtn1 = Object.assign(makeElement('button'), { innerText: '不允许', textContent: '不允许' });
+  const allowBtn2 = Object.assign(makeElement('button'), { innerText: '始终允许', textContent: '始终允许' });
+
+  const resp1 = Object.assign(makeElement('model-response'), { querySelector() { return null; }, querySelectorAll() { return []; } });
+  const mdNode = Object.assign(makeElement('div'), {
+    innerText: '已完成 CLI 输出优化',
+    textContent: '已完成 CLI 输出优化',
+    querySelectorAll() { return []; },
+  });
+  const resp2 = Object.assign(makeElement('model-response'), {
+    innerText: '已完成 CLI 输出优化',
+    querySelector(sel) {
+      if (sel === '.markdown' || sel.includes('.markdown')) return mdNode;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('.markdown')) return [mdNode];
+      return [];
+    },
+  });
+
+  const staleCard = Object.assign(makeElement('remy-confirmation-card-v2'), {
+    textContent: 'Gembridge 要允许 Gemini 使用“Run Shell Command (Opt-In)”吗？ 不允许 允许一次 始终允许',
+    closest(sel) {
+      if (sel.includes('model-response')) return resp1;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('button')) return [allowBtn1, allowBtn2];
+      return [];
+    },
+    compareDocumentPosition(other) {
+      if (other === u2 || other === resp2) return 4; // DOCUMENT_POSITION_FOLLOWING
+      return 0;
+    },
+  });
+
+  const context = {
+    window: { getComputedStyle: (el) => el.style },
+    console,
+    chrome,
+    document: {
+      title: 'Gemini - CLI 优化',
+      body: makeElement('body'),
+      querySelectorAll(sel) {
+        if (sel === 'model-response') return [resp1, resp2];
+        if (sel.includes('user-query')) return [u1, u2];
+        if (sel.includes('remy-confirmation-card-v2')) return [staleCard];
+        return [];
+      },
+      querySelector() { return null; },
+    },
+    location: { href: 'https://gemini.google.com/app/staleconf123', pathname: '/app/staleconf123' },
+    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3, DOCUMENT_POSITION_FOLLOWING: 4 },
+    setTimeout,
+  };
+  vm.runInNewContext(source, context);
+
+  const res = await new Promise((resolve) => listener({ type: 'BRIDGE_CONVERSATION_PROGRESS', payload: {} }, {}, resolve));
+  assert.equal(res.ok, true);
+  assert.equal(res.activeConfirmationCards, 0, 'historical confirmation card from earlier turn must be ignored');
+  assert.equal(res.confirmationCards.length, 0);
+  assert.equal(res.phase, 'completed', 'completed turn after 始终允许 must not be stuck in waiting_approval');
+  assert.equal(res.isGenerating, false);
+
+  // Same-turn stale card: confirmation card appears inside resp2 BEFORE a completed message-content
+  const sameTurnCard = Object.assign(makeElement('remy-confirmation-card-v2'), {
+    textContent: 'Gembridge 要允许吗？ 不允许 始终允许',
+    closest(sel) {
+      if (sel.includes('model-response')) return resp2;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('button')) return [allowBtn1, allowBtn2];
+      return [];
+    },
+    compareDocumentPosition(other) {
+      if (other === mdNode) return 4;
+      return 0;
+    },
+  });
+  context.document.querySelectorAll = function (sel) {
+    if (sel === 'model-response') return [resp2];
+    if (sel.includes('user-query')) return [u1];
+    if (sel.includes('remy-confirmation-card-v2')) return [sameTurnCard];
+    return [];
+  };
+  const res2 = await new Promise((resolve) => listener({ type: 'BRIDGE_CONVERSATION_PROGRESS', payload: {} }, {}, resolve));
+  assert.equal(res2.activeConfirmationCards, 0, 'card followed by non-empty answer in same turn must be ignored');
+  assert.equal(res2.phase, 'completed');
+  assert.equal(res2.isGenerating, false);
+}
+
+async function testListConversationsExpandsWhenOnlyCurrentLinkVisible() {
+  let listener = null;
+  let sidebarOpen = false;
+  const curLink = Object.assign(makeElement('a'), {
+    textContent: 'AI游戏开发引擎推荐',
+    attrs: { href: '/app/curconv1234' },
+    getAttribute(k) { return this.attrs[k] || null; },
+    cloneNode() {
+      return { textContent: this.textContent, querySelectorAll() { return []; } };
+    },
+  });
+  const histRow1 = Object.assign(makeElement('div'), {
+    textContent: 'CLI 视觉重构讨论',
+    getBoundingClientRect() { return { left: 20, top: 80, width: 220, height: 36 }; },
+    cloneNode() { return { textContent: this.textContent, querySelectorAll() { return []; } }; },
+    matches() { return false; },
+    querySelector() { return null; },
+  });
+  const histRow2 = Object.assign(makeElement('div'), {
+    textContent: 'Python 异步并发排查',
+    getBoundingClientRect() { return { left: 20, top: 120, width: 220, height: 36 }; },
+    cloneNode() { return { textContent: this.textContent, querySelectorAll() { return []; } }; },
+    matches() { return false; },
+    querySelector() { return null; },
+  });
+  const menuBtn = Object.assign(makeElement('button'), {
+    attrs: { 'aria-label': 'Main menu', 'aria-expanded': 'false' },
+    getAttribute(k) { return this.attrs[k] || null; },
+    dispatchEvent() {
+      sidebarOpen = true;
+      this.attrs['aria-expanded'] = 'true';
+      return true;
+    },
+    click() {
+      sidebarOpen = true;
+      this.attrs['aria-expanded'] = 'true';
+    },
+  });
+
+  const context = {
+    window: { getComputedStyle: (el) => el.style },
+    console,
+    URL,
+    MouseEvent: function MouseEvent(t) { this.type = t; },
+    PointerEvent: function PointerEvent(t) { this.type = t; },
+    chrome: {
+      runtime: {
+        onMessage: { addListener(fn) { listener = fn; } },
+        sendMessage() { return Promise.resolve(); },
+      },
+    },
+    document: {
+      title: 'Gemini - AI游戏开发引擎推荐',
+      body: makeElement('body'),
+      querySelectorAll(sel) {
+        if (sel === 'a[href*="/app/"]') return [curLink];
+        if (sel.includes('[data-test-id="conversation"]')) return sidebarOpen ? [histRow1, histRow2] : [];
+        return [];
+      },
+      querySelector(sel) {
+        if (sel.includes('side-nav-menu-button')) return menuBtn;
+        return null;
+      },
+    },
+    location: { href: 'https://gemini.google.com/app/curconv1234', pathname: '/app/curconv1234', origin: 'https://gemini.google.com' },
+    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3, DOCUMENT_POSITION_FOLLOWING: 4 },
+    setTimeout,
+  };
+  vm.runInNewContext(source, context);
+
+  const res = await new Promise((resolve) => listener({ type: 'BRIDGE_LIST_CONVERSATIONS' }, {}, resolve));
+  assert.equal(res.ok, true);
+  assert.equal(sidebarOpen, true, 'must expand collapsed sidebar when only 1 current chat link is visible');
+  assert.equal(res.items.length, 3, 'must return current chat plus expanded sidebar history rows');
+  assert.equal(res.items[0].title, 'AI游戏开发引擎推荐');
+  assert.equal(res.items[1].title, 'CLI 视觉重构讨论');
+  assert.equal(res.items[2].title, 'Python 异步并发排查');
+}
+
 (async () => {
   await testEarlyCancelBeforeSend();
   await testLateReflowBeforeTurnDone();
@@ -1115,6 +1304,8 @@ async function testWsStabilityAndExactOpen() {
   await testStaticSvgToolCardAndThoughtProgressIsolation();
   await testInspectTabIsolationAndFailedOpenGuard();
   await testWsStabilityAndExactOpen();
+  await testStaleConfirmationCardIgnoredAfterAlwaysAllowReply();
+  await testListConversationsExpandsWhenOnlyCurrentLinkVisible();
 })().catch((err) => {
   console.error(err);
   process.exit(1);
