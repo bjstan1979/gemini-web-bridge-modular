@@ -7,6 +7,7 @@ and custom commands (.gemini-bridge/commands/*.md) to FeatureRouter.
 
 from __future__ import annotations
 
+import difflib
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -139,6 +140,9 @@ class FeatureRouter:
         raw = user_in.strip()
         if not raw.startswith("/"):
             return False, None
+        # A leading space means "send this text", even if it looks like a command.
+        if user_in[:1].isspace():
+            return False, None
 
         parts = raw.split(" ", 1)
         cmd = parts[0].lower()
@@ -233,6 +237,21 @@ class FeatureRouter:
             for w in res.warnings:
                 console.print(f"[#eab308]{rich_escape(str(w))}[/]")
             return True, UnexpandedPrompt(res.prompt)
+
+        # `/something [args]` is meant as a command; only a path-like token (`/home/x.zip`) is not.
+        # A registered built-in that this router does not own is handled downstream (server-side
+        # commands such as /history or /usage), so let it pass through untouched.
+        if "/" not in cmd[1:] and cmd not in self.reserved_commands:
+            names = sorted(set(self.reserved_commands) | set(self.custom_commands))
+            suggestion = difflib.get_close_matches(cmd, names, n=3, cutoff=0.5)
+            hint = (
+                "你是不是想输入：" + "、".join(f"`{s}`" for s in suggestion) + "？"
+                if suggestion
+                else "输入 `/help` 查看全部命令；如果确实要把它当作问题发给 Gemini，请在行首加一个空格。"
+            )
+            console.print(f"[bold #ef4444]未知命令:[/] {rich_escape(cmd)}")
+            console.print(f"[#94a3b8]{hint}[/]")
+            return True, None
 
         return False, None
 
