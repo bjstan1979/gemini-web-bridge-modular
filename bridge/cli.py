@@ -629,6 +629,12 @@ def _download_files_to_dest(
     lines = [f"已下载 {len(saved_paths)} 个文件到目标路径："]
     for p in saved_paths:
         lines.append(f"- `{p}`")
+    if saved_paths:
+        # A separate block keeps the paths easy to read and copy out of the chat panel.
+        lines.append("")
+        lines.append("**本地路径**")
+        for p in saved_paths:
+            lines.append(f"- {p}")
     if data.get("errors"):
         lines.append("\n部分失败：" + "; ".join(str(e) for e in data["errors"]))
     return True, "\n".join(lines), files

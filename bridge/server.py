@@ -1629,12 +1629,16 @@ async def execute_web_turn(
                         img_lines.append(f"[Generated Image {idx}]({rec['file_url']})")
                     yield {"kind": "delta", "text": "\n".join(img_lines) + "\n"}
                 if saved_file_recs:
-                    file_lines = ["\n"]
+                    file_lines = [""]
                     for rec in saved_file_recs:
                         sz = _format_bytes(int(rec.get("size_bytes") or 0))
                         file_lines.append(
                             f"[Generated File: {rec['filename']} ({sz})]({rec['file_url']}) (`{rec['path']}`)"
                         )
+                    file_lines.append("")
+                    file_lines.append("本地路径（可用 /download 复制到任意目录）：")
+                    for rec in saved_file_recs:
+                        file_lines.append(f"- {rec['path']}")
                     yield {"kind": "delta", "text": "\n".join(file_lines) + "\n"}
 
                 out_tokens = estimate_tokens(final_text)
