@@ -595,3 +595,7 @@ def test_task_mode_locked_and_companion_mode_selector_removed():
     app_js = (root / "bridge" / "static" / "app.js").read_text(encoding="utf-8")
     assert "chatModeSegmented" not in html
     assert "chatModeSegmented" not in app_js
+    assert "thinkingSegmented" not in html
+    assert "thinkingSegmented" not in app_js
+    assert "thinkCurrent" not in html
+    assert "thinkCurrent" not in app_js

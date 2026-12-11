@@ -16,8 +16,6 @@
       secAccountModel: '账号目录、模型与对话模式',
       lblProfile: '账号',
       lblModel: '模型',
-      lblThink: '思考',
-      toastThinkSwitched: '已切换思考深度为 ',
       btnApply: '应用',
       tipRefreshModels: '刷新网页端可用模型',
       optClickRefresh: '(点击 ↻ 加载模型)',
@@ -108,8 +106,6 @@
       secAccountModel: 'Account Profile, Model & Mode',
       lblProfile: 'Profile',
       lblModel: 'Model',
-      lblThink: 'Think',
-      toastThinkSwitched: 'Switched thinking level to ',
       btnApply: 'Apply',
       tipRefreshModels: 'Read available models from Gemini Web',
       optClickRefresh: '(Click ↻ to load models)',
@@ -299,13 +295,6 @@
         modelSel.appendChild(opt);
       });
     }
-
-    // Thinking level segmented control
-    const liveThink = ((ext && ext.thinking_level) || '').toLowerCase();
-    $('thinkCurrent').textContent = (ext && ext.thinking_level) ? ext.thinking_level : '—';
-    document.querySelectorAll('#thinkingSegmented .seg-btn').forEach((b) => {
-      b.classList.toggle('active', b.dataset.think === liveThink);
-    });
 
     // Session meta: only the two facts that still mean something to the user.
     const sess = st.session || {};
@@ -507,23 +496,6 @@
     }).catch(() => {});
   };
 
-  // Thinking level switcher
-  document.querySelectorAll('#thinkingSegmented .seg-btn').forEach((btn) => {
-    btn.onclick = async () => {
-      const target = btn.dataset.think;
-      try {
-        const res = await api('/api/thinking/switch', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ target }),
-        });
-        renderState(res.state);
-        showToast(res.ok ? tr('toastThinkSwitched') + target : ((res.result && res.result.error) || 'Failed'));
-      } catch (err) {
-        showToast(err.message);
-      }
-    };
-  });
 
 
   // Event bindings
