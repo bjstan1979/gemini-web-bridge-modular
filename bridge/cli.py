@@ -731,6 +731,42 @@ def _is_removed_goal_command(text: str) -> bool:
     return head == "/goal"
 
 
+def _fetch_headless_session_meta(
+    client: httpx.Client,
+    base_url: str,
+    session_key: str = "",
+) -> Dict[str, str]:
+    meta = {
+        "session_key": session_key,
+        "conversation_id": "",
+        "conversation_url": "",
+        "conversation_title": "",
+    }
+    try:
+        resp = client.get(f"{base_url}/api/state", timeout=2.0)
+        if resp.status_code != 200:
+            return meta
+        st = resp.json()
+        if not isinstance(st, dict):
+            return meta
+        if session_key:
+            slots = ((st.get("slots") or {}).get("slots") or []) if isinstance(st.get("slots"), dict) else []
+            for s in slots:
+                if isinstance(s, dict) and str(s.get("session_key") or "") == session_key:
+                    meta["conversation_id"] = str(s.get("conversation_id") or "")
+                    meta["conversation_url"] = str(s.get("url") or "")
+                    meta["conversation_title"] = str(s.get("conversation_title") or "")
+                    return meta
+        ext = st.get("extension") or {}
+        if isinstance(ext, dict):
+            meta["conversation_id"] = str(ext.get("conversation_id") or "")
+            meta["conversation_url"] = str(ext.get("url") or "")
+            meta["conversation_title"] = str(ext.get("conversation_title") or "")
+    except Exception:
+        pass
+    return meta
+
+
 def stream_plain(
     client: httpx.Client,
     base_url: str,
@@ -740,6 +776,8 @@ def stream_plain(
     json_output: bool = False,
     timeout_s: Optional[float] = None,
     expand_mentions: bool = True,
+    resume_target: Optional[str] = None,
+    session_key: str = "",
 ) -> int:
     """Plain stdout streaming (or structured --json) for non-interactive -p mode."""
     prog_cmd = _parse_progress_cli_command(prompt)
@@ -773,6 +811,9 @@ def stream_plain(
     eff_timeout: Optional[float] = float(timeout_s) if (timeout_s is not None and float(timeout_s) > 0) else None
     if eff_timeout is not None:
         headers["X-Bridge-Timeout"] = f"{eff_timeout:g}"
+    clean_resume = str(resume_target or "").strip()
+    if clean_resume:
+        headers["X-Bridge-Resume"] = clean_resume
     payload = {"contents": [{"role": "user", "parts": [{"text": expanded.prompt}]}]}
     answer_chunks: list[str] = []
     thought_chunks: list[str] = []
@@ -913,13 +954,32 @@ def stream_plain(
             else:
                 print()
             return 1
+        if full_answer.lstrip().startswith("**Failed to resume conversation"):
+            if json_output:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "code": "resume_failed",
+                            "error": full_answer.strip(),
+                            "answer": full_answer,
+                            "thoughts": full_thoughts,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                print()
+            return 1
         if json_output:
+            sess_meta = _fetch_headless_session_meta(client, base_url, session_key=session_key)
             print(
                 json.dumps(
                     {
                         "ok": True,
                         "answer": full_answer,
                         "thoughts": full_thoughts,
+                        **sess_meta,
                     },
                     ensure_ascii=False,
                 )
@@ -4240,6 +4300,13 @@ def main() -> int:
         help="Bind this CLI/headless call to an isolated concurrent session slot (e.g. --session agent-a; or GWB_SESSION)",
     )
     parser.add_argument(
+        "-r",
+        "--resume",
+        dest="resume_target",
+        default=None,
+        help="Resume an existing Gemini Web conversation by index, ID, URL, or title keyword (or GWB_RESUME)",
+    )
+    parser.add_argument(
         "--timeout",
         dest="timeout_s",
         type=float,
@@ -4273,6 +4340,7 @@ def main() -> int:
         return 1
 
     session_key = (args.session_id if args.session_id is not None else os.environ.get("GWB_SESSION") or "").strip()
+    resume_target = (args.resume_target if args.resume_target is not None else os.environ.get("GWB_RESUME") or "").strip()
     cli_headers = {"x-goog-api-key": token} if token else {}
     if session_key:
         cli_headers["X-Bridge-Session"] = session_key
@@ -4316,7 +4384,29 @@ def main() -> int:
                 json_output=args.json_output,
                 timeout_s=timeout_s,
                 expand_mentions=expand_mentions,
+                resume_target=resume_target,
+                session_key=session_key,
             )
+        if resume_target:
+            if args.json_output:
+                return stream_plain(
+                    client,
+                    base_url,
+                    token,
+                    f"/resume {resume_target}",
+                    json_output=True,
+                    timeout_s=timeout_s,
+                    expand_mentions=False,
+                    session_key=session_key,
+                )
+            try:
+                client.post(
+                    f"{base_url}/v1beta/models/gemini-web:generateContent",
+                    json={"contents": [{"role": "user", "parts": [{"text": f"/resume {resume_target}"}]}]},
+                    timeout=40.0,
+                )
+            except Exception:
+                pass
         return run_tui(client, base_url, token, session_key=session_key, fresh=args.fresh_workspace)
 
 

@@ -18,9 +18,12 @@ Design invariants:
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import re
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 _SESSION_KEY_RE = re.compile(r"[^a-zA-Z0-9_.:/-]+")
@@ -102,10 +105,15 @@ class SlotPool:
         session_factory: Callable[[], Any],
         max_slots: int = 3,
         idle_ttl_s: float = 600.0,
+        bindings_path: Optional[Path] = None,
+        max_remembered_bindings: int = 100,
     ) -> None:
         self._session_factory = session_factory
         self.max_slots = max(1, min(4, int(max_slots)))
         self.idle_ttl_s = max(60.0, float(idle_ttl_s))
+        self._bindings_path: Optional[Path] = Path(bindings_path) if bindings_path is not None else None
+        self._max_remembered_bindings = max(10, int(max_remembered_bindings))
+        self._remembered: Dict[str, Dict[str, Any]] = {}
         self.primary = SlotState(
             slot_id="slot_0",
             is_primary=True,
@@ -114,6 +122,102 @@ class SlotPool:
             session_key="",
         )
         self.slots: Dict[str, SlotState] = {"slot_0": self.primary}
+        self._load_bindings()
+
+    def _load_bindings(self) -> None:
+        if self._bindings_path is None or not self._bindings_path.exists():
+            return
+        try:
+            raw = json.loads(self._bindings_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        sessions = raw.get("sessions") if isinstance(raw, dict) else None
+        if not isinstance(sessions, dict):
+            return
+        loaded: Dict[str, Dict[str, Any]] = {}
+        for raw_key, rec in sessions.items():
+            key = normalize_session_key(raw_key)
+            if not key or not isinstance(rec, dict):
+                continue
+            cid = str(rec.get("conversation_id") or "").strip()
+            url = str(rec.get("url") or "").strip()
+            if url and not url.startswith("https://gemini.google.com/"):
+                url = ""
+            if not url and cid and re.fullmatch(r"[a-zA-Z0-9_-]{6,64}", cid):
+                url = f"https://gemini.google.com/app/{cid}"
+            if not (cid or url):
+                continue
+            loaded[key] = {
+                "conversation_id": cid,
+                "url": url,
+                "title": str(rec.get("title") or "").strip()[:120],
+                "turn_count": max(0, int(rec.get("turn_count") or 0)),
+                "updated_at": float(rec.get("updated_at") or 0.0),
+            }
+        self._remembered = loaded
+
+    def _save_bindings(self) -> None:
+        if self._bindings_path is None:
+            return
+        try:
+            self._bindings_path.parent.mkdir(parents=True, exist_ok=True)
+            if len(self._remembered) > self._max_remembered_bindings:
+                ordered = sorted(
+                    self._remembered.items(),
+                    key=lambda kv: float(kv[1].get("updated_at") or 0.0),
+                    reverse=True,
+                )[: self._max_remembered_bindings]
+                self._remembered = dict(ordered)
+            payload = {"version": 1, "sessions": self._remembered}
+            tmp_path = self._bindings_path.with_suffix(".tmp")
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_path, self._bindings_path)
+        except Exception:
+            pass
+
+    def remember_session(
+        self,
+        session_key: Optional[str],
+        *,
+        conversation_id: str = "",
+        url: str = "",
+        title: str = "",
+        turn_count: int = 0,
+    ) -> None:
+        """Persist a named session's Gemini conversation binding across idle reaps and restarts."""
+        key = normalize_session_key(session_key)
+        if not key:
+            return
+        cid = str(conversation_id or "").strip()
+        clean_url = str(url or "").strip()
+        if clean_url and not clean_url.startswith("https://gemini.google.com/"):
+            clean_url = ""
+        if not clean_url and cid and re.fullmatch(r"[a-zA-Z0-9_-]{6,64}", cid):
+            clean_url = f"https://gemini.google.com/app/{cid}"
+        if not (cid or clean_url):
+            return
+        if not cid and re.fullmatch(r"https://gemini\.google\.com(?:/u/\d+)?/app/?", clean_url):
+            return
+        prev = self._remembered.get(key) or {}
+        self._remembered[key] = {
+            "conversation_id": cid or str(prev.get("conversation_id") or ""),
+            "url": clean_url or str(prev.get("url") or ""),
+            "title": str(title or prev.get("title") or "").strip()[:120],
+            "turn_count": max(0, int(turn_count or prev.get("turn_count") or 0)),
+            "updated_at": round(time.time(), 2),
+        }
+        self._save_bindings()
+
+    def forget_session(self, session_key: Optional[str]) -> None:
+        key = normalize_session_key(session_key)
+        if key and key in self._remembered:
+            self._remembered.pop(key, None)
+            self._save_bindings()
+
+    def get_remembered_binding(self, session_key: Optional[str]) -> Optional[Dict[str, Any]]:
+        key = normalize_session_key(session_key)
+        rec = self._remembered.get(key) if key else None
+        return dict(rec) if rec else None
 
     def configure(self, *, max_slots: Optional[int] = None, idle_ttl_s: Optional[float] = None) -> None:
         if max_slots is not None:
@@ -186,6 +290,13 @@ class SlotPool:
                     url=conversation_url,
                 )
                 self.slots[sid] = slot
+                self.remember_session(
+                    key,
+                    conversation_id=conversation_id,
+                    url=conversation_url,
+                    title=conversation_title,
+                    turn_count=turn_count,
+                )
                 return slot
         return None
 
@@ -224,17 +335,25 @@ class SlotPool:
                     needs_new_chat=False,
                 )
 
+        remembered = self._remembered.get(key)
+
         # 3) Allocate a fresh secondary slot if below max_slots
         if len(self.slots) < self.max_slots:
             for idx in range(1, self.max_slots):
                 sid = f"slot_{idx}"
                 if sid not in self.slots:
+                    sess = self._session_factory()
+                    if remembered and int(remembered.get("turn_count") or 0) > 0:
+                        sess.turn_count = int(remembered["turn_count"])
                     new_slot = SlotState(
                         slot_id=sid,
                         is_primary=False,
                         lock=asyncio.Lock(),
-                        session=self._session_factory(),
+                        session=sess,
                         session_key=key,
+                        conversation_id=str((remembered or {}).get("conversation_id") or ""),
+                        conversation_title=str((remembered or {}).get("title") or ""),
+                        url=str((remembered or {}).get("url") or ""),
                         last_used_at=time.time(),
                     )
                     self.slots[sid] = new_slot
@@ -244,22 +363,38 @@ class SlotPool:
                         needs_new_chat=False,
                     )
 
-        # 4) All slot IDs exist: reuse the least-recently-used idle secondary slot
-        #    and force a fresh chat so prior session context never leaks.
+        # 4) All slot IDs exist: reuse the least-recently-used idle secondary slot.
+        #    Remember the evicted slot's conversation first; if the incoming session has
+        #    a remembered conversation, navigate directly to it instead of forcing a new chat.
         idle_secondaries = [s for s in self.slots.values() if not s.is_primary and not s.busy]
         if idle_secondaries:
             idle_secondaries.sort(key=lambda s: s.last_used_at)
             reused = idle_secondaries[0]
+            if reused.session_key and (reused.conversation_id or reused.url):
+                self.remember_session(
+                    reused.session_key,
+                    conversation_id=reused.conversation_id,
+                    url=reused.url,
+                    title=reused.conversation_title,
+                    turn_count=int(getattr(reused.session, "turn_count", 0) or 0),
+                )
             reused.session_key = key
             reused.session = self._session_factory()
-            reused.conversation_id = ""
-            reused.conversation_title = ""
-            reused.url = ""
+            if remembered:
+                if int(remembered.get("turn_count") or 0) > 0:
+                    reused.session.turn_count = int(remembered["turn_count"])
+                reused.conversation_id = str(remembered.get("conversation_id") or "")
+                reused.conversation_title = str(remembered.get("title") or "")
+                reused.url = str(remembered.get("url") or "")
+            else:
+                reused.conversation_id = ""
+                reused.conversation_title = ""
+                reused.url = ""
             reused.last_used_at = time.time()
             return SlotReservation(
                 slot=reused,
                 needs_window=True,
-                needs_new_chat=(reused.tab_id is not None),
+                needs_new_chat=(reused.tab_id is not None and not remembered),
             )
 
         return SlotReservation(
@@ -284,6 +419,14 @@ class SlotPool:
             return None
         if not claimed and slot.busy:
             return None
+        if slot.session_key and (slot.conversation_id or slot.url):
+            self.remember_session(
+                slot.session_key,
+                conversation_id=slot.conversation_id,
+                url=slot.url,
+                title=slot.conversation_title,
+                turn_count=int(getattr(slot.session, "turn_count", 0) or 0),
+            )
         return self.slots.pop(slot_id, None)
 
     def find_idle_secondary_slots(self, now: Optional[float] = None) -> List[SlotState]:
@@ -332,6 +475,9 @@ class SlotPool:
         for sid in [k for k in self.slots if k != "slot_0"]:
             if self.slots.pop(sid, None) is not None:
                 removed.append(sid)
+        if self._remembered:
+            self._remembered.clear()
+            self._save_bindings()
         return removed
 
     def snapshot(self) -> Dict[str, Any]:

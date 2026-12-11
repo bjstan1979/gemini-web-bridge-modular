@@ -319,6 +319,7 @@ class GeminiBridgeClient:
         prompt: str,
         *,
         model: str = "gemini-web",
+        resume: Optional[str] = None,
     ) -> Iterator[Dict[str, Any]]:
         """Stream SSE chunks from /v1beta/models/{model}:streamGenerateContent?alt=sse."""
         from urllib.parse import quote
@@ -327,6 +328,8 @@ class GeminiBridgeClient:
         url = self._url(path)
         headers = self._default_headers(url)
         headers["Content-Type"] = "application/json"
+        if resume and str(resume).strip():
+            headers["X-Bridge-Resume"] = str(resume).strip()
 
         try:
             with self._client.stream(
@@ -400,11 +403,12 @@ class GeminiBridgeClient:
         *,
         model: str = "gemini-web",
         stream: bool = False,
+        resume: Optional[str] = None,
     ) -> str:
         """Send a prompt and return the complete response text."""
         if stream:
             chunks: List[str] = []
-            for ev in self.ask_stream(prompt, model=model):
+            for ev in self.ask_stream(prompt, model=model, resume=resume):
                 if ev.get("text"):
                     chunks.append(str(ev["text"]))
             return "".join(chunks)
@@ -412,7 +416,8 @@ class GeminiBridgeClient:
         from urllib.parse import quote
         path = f"/v1beta/models/{quote(str(model), safe='')}:generateContent"
         payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
-        data = _json_response(self._request("POST", path, json=payload))
+        extra_headers = {"X-Bridge-Resume": str(resume).strip()} if (resume and str(resume).strip()) else None
+        data = _json_response(self._request("POST", path, json=payload, headers=extra_headers))
         cands = data.get("candidates") or []
         if not cands or not isinstance(cands[0], dict):
             return ""
@@ -449,10 +454,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     sub.add_parser("slots", help="List concurrent background window slots JSON")
     sub.add_parser("new", help="Start a new Gemini chat")
     sub.add_parser("stop", help="Stop the active generation turn")
+    sub.add_parser("history", help="List historical Gemini Web conversations")
+    p_res = sub.add_parser("resume", help="Resume a historical Gemini Web conversation")
+    p_res.add_argument("target", help="History index, conversation ID, URL, or title keyword")
 
     p_ask = sub.add_parser("ask", help="Send a prompt to Gemini")
     p_ask.add_argument("prompt", nargs="*", help="Prompt text (reads stdin if omitted)")
     p_ask.add_argument("--model", default="gemini-web")
+    p_ask.add_argument("-r", "--resume", default=None, help="Resume an existing conversation before sending prompt")
     p_ask.add_argument("--stream", action="store_true", help="Stream tokens as they arrive")
     p_ask.add_argument("--jsonl", action="store_true", help="Emit JSONL events instead of plain text")
 
@@ -513,6 +522,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(json.dumps(client.stop_turn(), ensure_ascii=False))
                 return EXIT_OK
 
+            if args.cmd == "history":
+                print(json.dumps({"ok": True, "text": client.list_history()}, ensure_ascii=False))
+                return EXIT_OK
+
+            if args.cmd == "resume":
+                txt = client.switch_history(args.target)
+                ok = not txt.lstrip().startswith("**Failed to resume") and "未能切换历史会话" not in txt
+                print(json.dumps({"ok": ok, "text": txt}, ensure_ascii=False))
+                return EXIT_OK if ok else EXIT_REMOTE_ERROR
+
             if args.cmd == "progress":
                 print(json.dumps(client.progress(args.target, full=args.full), ensure_ascii=False))
                 return EXIT_OK
@@ -535,7 +554,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     raise BridgeError("Prompt is empty.", exit_code=EXIT_AUTH_OR_CONFIG)
                 if args.stream or args.jsonl:
                     chunks: List[str] = []
-                    for ev in client.ask_stream(prompt, model=args.model):
+                    ask_extra = {'resume': args.resume} if args.resume else {}
+                    for ev in client.ask_stream(prompt, model=args.model, **ask_extra):
                         if args.jsonl:
                             print(
                                 json.dumps(
@@ -556,12 +576,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                     if not args.jsonl:
                         sys.stdout.write("\n")
                         sys.stdout.flush()
-                    if detect_turn_error_code("".join(chunks)):
+                    joined = "".join(chunks)
+                    if detect_turn_error_code(joined) or joined.lstrip().startswith("**Failed to resume conversation"):
                         return EXIT_REMOTE_ERROR
                 else:
-                    text = client.ask(prompt, model=args.model, stream=False)
+                    ask_extra = {'resume': args.resume} if args.resume else {}
+                    text = client.ask(prompt, model=args.model, stream=False, **ask_extra)
                     print(text)
-                    if detect_turn_error_code(text):
+                    if detect_turn_error_code(text) or text.lstrip().startswith("**Failed to resume conversation"):
                         return EXIT_REMOTE_ERROR
                 return EXIT_OK
 

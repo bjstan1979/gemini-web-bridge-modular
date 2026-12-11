@@ -221,6 +221,16 @@
             await waitForTabComplete(liveTab.id, 18000);
             await waitForEditorReadyInTab(liveTab.id, 12000);
           } catch (e) { /* best effort */ }
+        } else if (rawTargetUrl.startsWith('https://gemini.google.com/')) {
+          const targetCid = extractConvIdFromUrl(rawTargetUrl);
+          const currentCid = extractConvIdFromUrl(liveTab.url || '');
+          if (targetCid ? (currentCid !== targetCid) : (liveTab.url !== rawTargetUrl)) {
+            try {
+              await chrome.tabs.update(liveTab.id, { url: rawTargetUrl });
+              await waitForTabComplete(liveTab.id, 18000, targetCid);
+              await waitForEditorReadyInTab(liveTab.id, 12000);
+            } catch (e) { /* best effort */ }
+          }
         }
         const refreshed = (await getTabByIdSafe(liveTab.id)) || liveTab;
         return {
@@ -1509,7 +1519,7 @@
     return m ? m[1] : '';
   }
 
-  function resolveConversationMatch(targetRaw, list) {
+  function resolveConversationMatch(targetRaw, list, accountPrefix) {
     const target = String(targetRaw || '').trim();
     if (!target || !Array.isArray(list)) return null;
     if (/^\d+$/.test(target)) {
@@ -1524,9 +1534,21 @@
       return existing || { id: id, title: target, url: target };
     }
     const tl = target.toLowerCase();
-    return list.find(function (c) { return c.id && c.id.toLowerCase() === tl; })
+    const matched = list.find(function (c) { return c.id && c.id.toLowerCase() === tl; })
       || list.find(function (c) { return c.title && c.title.toLowerCase().indexOf(tl) !== -1; })
       || null;
+    if (matched) return matched;
+    const bareIdMatch = target.match(/^(?:c_)?([0-9a-f]{12,32})$/i);
+    if (bareIdMatch) {
+      const cleanId = bareIdMatch[1];
+      const prefix = typeof accountPrefix === 'string' ? accountPrefix : '';
+      return {
+        id: cleanId,
+        title: cleanId,
+        url: 'https://gemini.google.com' + prefix + '/app/' + cleanId
+      };
+    }
+    return null;
   }
 
   async function waitForHydratedProgress(tabObj, opts) {
@@ -2168,14 +2190,15 @@
             await saveCachedConversations(list);
           }
         }
-        let chosen = resolveConversationMatch(target, list);
+        const openAcctPrefix = resolveTabAccountPrefix(tab);
+        let chosen = resolveConversationMatch(target, list, openAcctPrefix);
         if (!chosen && list.length) {
           // 缓存会话列表未命中时主动刷新一次（合并 DOM + RPC），避免漏掉新会话或仅存在于 RPC 的旧会话
           const lr2 = await listConversationsMerged(tab);
           if (lr2 && Array.isArray(lr2.items) && lr2.items.length) {
             list = lr2.items;
             await saveCachedConversations(list);
-            chosen = resolveConversationMatch(target, list);
+            chosen = resolveConversationMatch(target, list, openAcctPrefix);
           }
         }
         if (!chosen) {
@@ -2259,10 +2282,12 @@
             rpcHistory = await readConversationTurnsViaRpc(targetConvId, tab);
           } catch (e) { rpcHistory = null; }
 
-          lastTabInfo.url = chosen.url;
-          lastTabInfo.conversationId = targetConvId;
-          lastTabInfo.conversationTitle = chosen.title || '';
-          lastTabInfo.isNewChat = false;
+          if (!isSecondarySlotTab) {
+            lastTabInfo.url = chosen.url;
+            lastTabInfo.conversationId = targetConvId;
+            lastTabInfo.conversationTitle = chosen.title || '';
+            lastTabInfo.isNewChat = false;
+          }
 
           if (!currentConvId || currentConvId !== targetConvId) {
             await chrome.tabs.update(tab.id, { url: chosen.url });
@@ -2270,12 +2295,14 @@
           }
 
           if (rpcHistory && rpcHistory.ok) {
-            await sendHello({
-              url: rpcHistory.url || chosen.url,
-              conversationId: lastTabInfo.conversationId,
-              conversationTitle: chosen.title || lastTabInfo.conversationTitle,
-              isNewChat: false
-            });
+            if (!isSecondarySlotTab) {
+              await sendHello({
+                url: rpcHistory.url || chosen.url,
+                conversationId: lastTabInfo.conversationId,
+                conversationTitle: chosen.title || lastTabInfo.conversationTitle,
+                isNewChat: false
+              });
+            }
             wsSend({
               type: 'CONVERSATION_OPENED',
               requestId: msg.requestId || null,
@@ -2301,12 +2328,14 @@
               requireAnswer: true,
               timeoutMs: 14000
             });
-            await sendHello({
-              url: (prog && prog.url) || chosen.url,
-              conversationId: lastTabInfo.conversationId,
-              conversationTitle: chosen.title || (prog && prog.title) || lastTabInfo.conversationTitle,
-              isNewChat: false
-            });
+            if (!isSecondarySlotTab) {
+              await sendHello({
+                url: (prog && prog.url) || chosen.url,
+                conversationId: lastTabInfo.conversationId,
+                conversationTitle: chosen.title || (prog && prog.title) || lastTabInfo.conversationTitle,
+                isNewChat: false
+              });
+            }
             wsSend({
               type: 'CONVERSATION_OPENED',
               requestId: msg.requestId || null,
@@ -2348,7 +2377,7 @@
             })
             : null;
           const finalOpenedUrl = (prog && prog.url) || openedUrl;
-          if (openedOk) {
+          if (openedOk && !isSecondarySlotTab) {
             lastTabInfo.url = finalOpenedUrl;
             lastTabInfo.conversationId = targetConvId || (prog && prog.conversationId) || '';
             lastTabInfo.conversationTitle = chosen.title || (prog && prog.title) || '';

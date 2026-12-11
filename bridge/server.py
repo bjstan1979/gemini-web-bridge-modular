@@ -205,6 +205,7 @@ class BridgeState:
             session_factory=SessionMetrics,
             max_slots=int(pool_cfg.get("max_slots") or 3),
             idle_ttl_s=float(pool_cfg.get("idle_ttl_s") or 600.0),
+            bindings_path=None if os.environ.get("PYTEST_CURRENT_TEST") else (LOGS_DIR / "session_bindings.json"),
         )
 
     def active_turn_snapshot(self) -> Optional[Dict[str, Any]]:
@@ -1270,6 +1271,15 @@ def _extract_request_session_key(request: Request) -> str:
     return normalize_session_key(raw)
 
 
+def _extract_request_resume_target(request: Request) -> str:
+    raw = (
+        request.headers.get("x-bridge-resume")
+        or request.query_params.get("resume")
+        or ""
+    )
+    return str(raw).strip()[:256]
+
+
 def _attach_slot_target(payload: Dict[str, Any], slot: Optional[SlotState]) -> Dict[str, Any]:
     """Attach explicit `tabId` / `slotId` when `slot` is an open secondary window slot."""
     if slot is not None and not slot.is_primary and slot.tab_id:
@@ -1601,6 +1611,16 @@ async def execute_web_turn(
                     active_slot.conversation_id = str(ev["conversationId"])
                 if ev.get("conversationTitle"):
                     active_slot.conversation_title = str(ev["conversationTitle"])
+                if not active_slot.is_primary and active_slot.session_key and (
+                    active_slot.conversation_id or active_slot.url
+                ):
+                    state.slot_pool.remember_session(
+                        active_slot.session_key,
+                        conversation_id=active_slot.conversation_id,
+                        url=active_slot.url,
+                        title=active_slot.conversation_title,
+                        turn_count=int(getattr(active_slot.session, "turn_count", 0) or 0),
+                    )
                 if active_slot.is_primary and (
                     ev.get("url") is not None
                     or ev.get("conversationId") is not None
@@ -1801,11 +1821,76 @@ async def apply_default_mode_to_new_chat(ext: ExtensionConnection) -> str:
     return ""
 
 
+async def _resume_conversation_on_slot(
+    ext: ExtensionConnection,
+    slot: SlotState,
+    target_chat: str,
+) -> Tuple[bool, Dict[str, Any], str]:
+    """Open and bind a historical Gemini conversation on the given slot (primary or secondary)."""
+    target = str(target_chat or "").strip()
+    if not target:
+        return True, {}, ""
+    explicit_cid = _extract_conv_id(target)
+    if not explicit_cid and re.fullmatch(r"(?:c_)?[0-9a-f]{12,32}", target, re.IGNORECASE):
+        explicit_cid = target[2:] if target.lower().startswith("c_") else target
+    live_cid = (ext.conversation_id if slot.is_primary else slot.conversation_id) or ""
+    live_is_new = bool(ext.is_new_chat) if slot.is_primary else (not live_cid)
+    if explicit_cid and live_cid and not live_is_new and live_cid.lower() == explicit_cid.lower():
+        return True, {"ok": True, "already_open": True, "item": {"id": live_cid}}, ""
+
+    payload = _attach_slot_target({"type": "OPEN_CONVERSATION", "target": target}, slot)
+    try:
+        resp = await state.send_ext_request(ext, payload, timeout_s=35.0)
+    except Exception as exc:
+        return False, {}, str(exc) or f"{exc.__class__.__name__}"
+
+    if not isinstance(resp, dict) or not resp.get("ok"):
+        err = str((resp or {}).get("error") or f"No matching conversation found for {target!r}")
+        return False, resp if isinstance(resp, dict) else {}, err
+
+    item = resp.get("item") or {}
+    item_url = str(item.get("url") or "").strip()
+    item_id = str(item.get("id") or _extract_conv_id(item_url) or explicit_cid or "").strip()
+    item_title = str(item.get("title") or target).strip()
+    user_turn_count = int(resp.get("userTurnCount") or 0)
+
+    slot.session.reset()
+    if user_turn_count > 0:
+        slot.session.turn_count = user_turn_count
+    if slot.is_primary:
+        _update_extension_conversation_meta(
+            ext,
+            url=item_url or None,
+            conversation_id=item_id if item_id else None,
+            conversation_title=item_title,
+            is_new_chat=False,
+            prefer_provided_title=True,
+        )
+    else:
+        if item_url:
+            slot.url = item_url
+        if item_id:
+            slot.conversation_id = item_id
+        if item_title:
+            slot.conversation_title = item_title
+        if slot.session_key and (slot.conversation_id or slot.url):
+            state.slot_pool.remember_session(
+                slot.session_key,
+                conversation_id=slot.conversation_id,
+                url=slot.url,
+                title=slot.conversation_title,
+                turn_count=int(getattr(slot.session, "turn_count", 0) or 0),
+            )
+    await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
+    return True, resp, ""
+
+
 async def stream_turn_chunks(
     body: Dict[str, Any],
     model_alias: str,
     *,
     session_key: Optional[str] = None,
+    resume_target: str = "",
     turn_timeout_s: Optional[float] = None,
     full_history_brief: bool = True,
 ) -> AsyncGenerator[Dict[str, Any], None]:
@@ -2072,35 +2157,61 @@ async def stream_turn_chunks(
                 # serialize against a concurrent generation on the same slot. When the lock is held
                 # (this very turn is running inside slot_0) we fall back to a read-only inspection
                 # instead of silently racing the active Task.
-                switch_lock = state.turn_lock if state.slot_pool.primary.lock is state.turn_lock else state.slot_pool.primary.lock
-                read_only_mode = state.turn_lock.locked() or switch_lock.locked()
-                if read_only_mode:
-                    resp = await state.send_ext_request(
-                        ext,
-                        {"type": "OPEN_CONVERSATION", "target": target_chat, "readOnly": True},
-                        timeout_s=35.0,
-                    )
+                norm_skey = normalize_session_key(session_key)
+                if norm_skey and state.slot_pool.max_slots > 1:
+                    hist_res = state.slot_pool.reserve(norm_skey)
+                    if hist_res.slot is None:
+                        yield build_gemini_chunk(
+                            f"**Session `{norm_skey}` is busy or all slots are occupied.** Please wait and retry `/resume`.",
+                            finish_reason="STOP",
+                            model_version=model_alias,
+                        )
+                        return
+                    hist_slot = hist_res.slot
+                    read_only_mode = False
+                    async with hist_slot.lock:
+                        if hist_res.needs_window and not hist_slot.is_primary:
+                            win_ok, win_err = await _ensure_slot_window(ext, hist_slot, new_chat=False)
+                            if not win_ok:
+                                yield build_gemini_chunk(
+                                    f"**Failed to open background slot `{hist_slot.slot_id}`:** {win_err}",
+                                    finish_reason="STOP",
+                                    model_version=model_alias,
+                                )
+                                return
+                        ok_sw, resp, _err_sw = await _resume_conversation_on_slot(ext, hist_slot, target_chat)
+                        if not ok_sw and not resp:
+                            resp = {"ok": False, "error": _err_sw}
                 else:
-                    async with switch_lock:
+                    switch_lock = state.turn_lock if state.slot_pool.primary.lock is state.turn_lock else state.slot_pool.primary.lock
+                    read_only_mode = state.turn_lock.locked() or switch_lock.locked()
+                    if read_only_mode:
                         resp = await state.send_ext_request(
                             ext,
-                            {"type": "OPEN_CONVERSATION", "target": target_chat},
+                            {"type": "OPEN_CONVERSATION", "target": target_chat, "readOnly": True},
                             timeout_s=35.0,
                         )
-                        if resp.get("ok"):
-                            item = resp.get("item") or {}
-                            state.session.reset()
-                            user_turn_count = int(resp.get("userTurnCount") or 0)
-                            if user_turn_count > 0:
-                                state.session.turn_count = user_turn_count
-                            _update_extension_conversation_meta(
+                    else:
+                        async with switch_lock:
+                            resp = await state.send_ext_request(
                                 ext,
-                                url=str(item["url"]) if item.get("url") else None,
-                                conversation_id=str(item.get("id") or "") if item.get("id") is not None else None,
-                                conversation_title=str(item.get("title") or target_chat),
-                                is_new_chat=False,
-                                prefer_provided_title=True,
+                                {"type": "OPEN_CONVERSATION", "target": target_chat},
+                                timeout_s=35.0,
                             )
+                            if resp.get("ok"):
+                                item = resp.get("item") or {}
+                                state.session.reset()
+                                user_turn_count = int(resp.get("userTurnCount") or 0)
+                                if user_turn_count > 0:
+                                    state.session.turn_count = user_turn_count
+                                _update_extension_conversation_meta(
+                                    ext,
+                                    url=str(item["url"]) if item.get("url") else None,
+                                    conversation_id=str(item.get("id") or "") if item.get("id") is not None else None,
+                                    conversation_title=str(item.get("title") or target_chat),
+                                    is_new_chat=False,
+                                    prefer_provided_title=True,
+                                )
                 if resp.get("ok"):
                     item = resp.get("item") or {}
                     if not read_only_mode:
@@ -2287,13 +2398,25 @@ async def stream_turn_chunks(
             return
 
         if reservation.needs_window and not slot.is_primary:
-            win_ok, win_err = await _ensure_slot_window(ext, slot, new_chat=reservation.needs_new_chat)
+            win_ok, win_err = await _ensure_slot_window(
+                ext, slot, new_chat=(reservation.needs_new_chat and not resume_target)
+            )
             if not win_ok:
                 hint = ""
                 if "Unsupported bridge command" in str(win_err):
                     hint = "（浏览器扩展仍为旧版，待现有任务结束后在 CLI 输入 `/reload` 一键热重载扩展，或在 `chrome://extensions` 点击刷新后重试）"
                 yield build_gemini_chunk(
                     f"**Failed to open background slot `{slot.slot_id}`:** {win_err}{hint}",
+                    finish_reason="STOP",
+                    model_version=model_alias,
+                )
+                return
+
+        if resume_target and directive.command != "new":
+            ok_res, _res_resp, res_err = await _resume_conversation_on_slot(ext, slot, resume_target)
+            if not ok_res:
+                yield build_gemini_chunk(
+                    f"**Failed to resume conversation `{resume_target}`:** {res_err}",
                     finish_reason="STOP",
                     model_version=model_alias,
                 )
@@ -2320,6 +2443,8 @@ async def stream_turn_chunks(
                 slot.url = str(opened.get("url") or "")
                 slot.conversation_id = ""
                 slot.conversation_title = "New Chat"
+                if slot.session_key:
+                    state.slot_pool.forget_session(slot.session_key)
             slot_session.reset()
             slot_session.pending_handoff_brief = ""
             # Re-apply the configured default Chat/Task mode immediately on the
@@ -2531,6 +2656,7 @@ async def openai_chat_completions(request: Request):
 
     gemini_body = openai_chat_to_gemini_body(body)
     session_key = _extract_request_session_key(request)
+    resume_target = _extract_request_resume_target(request)
     turn_timeout_s = _extract_request_timeout_s(request)
     completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created = int(time.time())
@@ -2540,7 +2666,7 @@ async def openai_chat_completions(request: Request):
             sent_role = False
             last_usage: Optional[Dict[str, int]] = None
             async for chunk in _iter_with_keepalive(
-                stream_turn_chunks(gemini_body, model_name, session_key=session_key, turn_timeout_s=turn_timeout_s)
+                stream_turn_chunks(gemini_body, model_name, session_key=session_key, resume_target=resume_target, turn_timeout_s=turn_timeout_s)
             ):
                 if chunk is _SSE_KEEPALIVE:
                     yield ": keepalive\n\n"
@@ -2597,7 +2723,7 @@ async def openai_chat_completions(request: Request):
     answer_parts: List[str] = []
     thought_parts: List[str] = []
     last_usage: Optional[Dict[str, int]] = None
-    async for chunk in stream_turn_chunks(gemini_body, model_name, session_key=session_key, turn_timeout_s=turn_timeout_s):
+    async for chunk in stream_turn_chunks(gemini_body, model_name, session_key=session_key, resume_target=resume_target, turn_timeout_s=turn_timeout_s):
         if chunk.get("usageMetadata"):
             last_usage = chunk["usageMetadata"]
         cands = chunk.get("candidates") or []
@@ -2659,6 +2785,7 @@ async def handle_gemini_model_action(model_action: str, request: Request):
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
     session_key = _extract_request_session_key(request)
+    resume_target = _extract_request_resume_target(request)
     turn_timeout_s = _extract_request_timeout_s(request)
     # The TUI sends 0 when it will render the conversation itself.
     full_history_brief = str(request.headers.get("X-Bridge-Full-Prompt") or "").strip() != "0"
@@ -2676,6 +2803,7 @@ async def handle_gemini_model_action(model_action: str, request: Request):
                         body,
                         model_name,
                         session_key=session_key,
+                        resume_target=resume_target,
                         turn_timeout_s=turn_timeout_s,
                         full_history_brief=full_history_brief,
                     )
@@ -2699,6 +2827,7 @@ async def handle_gemini_model_action(model_action: str, request: Request):
                     body,
                     model_name,
                     session_key=session_key,
+                    resume_target=resume_target,
                     turn_timeout_s=turn_timeout_s,
                     full_history_brief=full_history_brief,
                 ):
@@ -2717,6 +2846,7 @@ async def handle_gemini_model_action(model_action: str, request: Request):
             body,
             model_name,
             session_key=session_key,
+            resume_target=resume_target,
             turn_timeout_s=turn_timeout_s,
             full_history_brief=full_history_brief,
         ):
