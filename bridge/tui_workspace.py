@@ -92,6 +92,7 @@ def normalize_transcript_entry(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "prompt": prompt,
         "answer": answer,
         "thought_steps": thought_steps,
+        "thought_header": thought_header,
         "elapsed_s": elapsed_s,
         "status": status,
         "error": error,

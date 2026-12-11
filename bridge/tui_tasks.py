@@ -545,8 +545,24 @@ class TuiTaskManager:
             transcript: List[Dict[str, Any]] = []
             for raw_e in (item.get("transcript") or [])[-MAX_TRANSCRIPT_PER_SESSION:]:
                 norm = normalize_transcript_entry(raw_e)
-                if norm is not None:
-                    transcript.append(norm)
+                if norm is None:
+                    continue
+                # Older snapshots recorded one real turn several times: a prompt with an empty
+                # reply followed by real content. Drop those shells unless they differ from the
+                # nearest entry that does carry content.
+                if norm.get("prompt") and not norm.get("answer") and not norm.get("error"):
+                    duplicate = any(
+                        prev.get("prompt") == norm.get("prompt")
+                        and (prev.get("answer") or prev.get("error") or prev.get("thought_steps") or prev.get("tool_cards"))
+                        for prev in transcript
+                    ) or any(
+                        later.get("prompt") == norm.get("prompt")
+                        for later in [normalize_transcript_entry(x) for x in (item.get("transcript") or [])]
+                        if later and (later.get("answer") or later.get("error") or later.get("thought_steps") or later.get("tool_cards"))
+                    )
+                    if duplicate:
+                        continue
+                transcript.append(norm)
             restored[idx] = TuiTaskSession(
                 index=idx,
                 session_key=skey,

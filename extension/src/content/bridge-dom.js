@@ -958,9 +958,16 @@
     if (exact && lastResp && typeof lastResp.scrollIntoView === 'function') {
       try { lastResp.scrollIntoView({ block: 'end' }); } catch (e) { /* ignore */ }
     }
-    const userTurnEls = (typeof document.querySelectorAll === 'function')
+    const userTurnElsRaw = (typeof document.querySelectorAll === 'function')
       ? Array.from(document.querySelectorAll('user-query, .user-query-container, [data-test-id="user-query"]'))
       : [];
+    // The selector list can match both a wrapper and the custom element inside it, which made one
+    // real prompt look like several turns. Keep only the outermost matching node of each subtree.
+    const userTurnEls = userTurnElsRaw.filter(function (el) {
+      return !userTurnElsRaw.some(function (other) {
+        return other !== el && typeof other.contains === 'function' && other.contains(el);
+      });
+    });
     const userTurnCount = userTurnEls.length;
     const firstUserText = userTurnEls.length ? cleanUserTurnText(userTurnEls[0], false) : '';
     const lastUserText = userTurnEls.length ? cleanUserTurnText(userTurnEls[userTurnEls.length - 1], exact) : '';
@@ -1084,6 +1091,11 @@
         const tStatus = isLast
           ? phase
           : ((tAnswer || tFiles.length > 0 || tImages > 0) ? 'completed' : 'empty');
+        // A placeholder row (no prompt, no answer, no files, no images) is not a turn; counting it
+        // makes the restored history repeat the prompt several times with an empty reply.
+        if (!isLast && !uPrompt && !tAnswer && tFiles.length === 0 && tImages === 0 && tToolCards.length === 0) {
+          continue;
+        }
         turns.push({
           turnIndex: turnNo,
           userPrompt: uPrompt,

@@ -507,3 +507,36 @@ console.log('MULTI_TURN_DOM_OK');
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
     assert "MULTI_TURN_DOM_OK" in proc.stdout
+
+
+def test_restore_drops_duplicate_placeholder_turns_from_old_snapshots() -> None:
+    """One real turn used to be saved as several prompt-only shells, so history repeated itself."""
+    prompt = "https://github.com/mingzi206-gh/GemBridge/blob/main/README_zh.md， 这个项目对我本地部署有什么要求？"
+    snapshot = {
+        "active_index": 1,
+        "next_session_index": 2,
+        "sessions": [
+            {
+                "index": 1,
+                "title": "GemBridge 本地部署需求分析",
+                "turn_count": 4,
+                "conversation_id": "ba84c3b0fd8ecf60",
+                "transcript": [
+                    {
+                        "prompt": prompt,
+                        "answer": "部署 GemBridge 的本地门槛很低。",
+                        "thought_steps": ["step"],
+                        "status": "done",
+                    },
+                    {"prompt": prompt, "answer": "", "status": "empty"},
+                    {"prompt": prompt, "answer": "", "status": "empty"},
+                    {"prompt": prompt, "answer": "", "status": "done"},
+                ],
+            }
+        ],
+    }
+    manager = TuiTaskManager(base_url="http://127.0.0.1:1", token="t")
+    assert manager.restore_from_snapshot(snapshot) is True
+    transcript = manager.active_session.transcript
+    assert len(transcript) == 1, [e.get("prompt") for e in transcript]
+    assert transcript[0]["answer"].startswith("部署 GemBridge")
