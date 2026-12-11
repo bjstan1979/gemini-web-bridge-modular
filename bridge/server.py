@@ -1809,8 +1809,14 @@ async def stream_turn_chunks(
     *,
     session_key: Optional[str] = None,
     turn_timeout_s: Optional[float] = None,
+    full_history_brief: bool = True,
 ) -> AsyncGenerator[Dict[str, Any], None]:
-    """Core turn processor yielding Gemini GenerateContentResponse chunks."""
+    """Core turn processor yielding Gemini GenerateContentResponse chunks.
+
+    ``full_history_brief=False`` keeps the /history switch reply to a single status line.
+    The TUI task view replays the conversation from live Web state right after that reply,
+    so a last-prompt/last-reply summary would print the same turn twice.
+    """
     state.slot_pool.sync_primary_refs(state.turn_lock, state.session)
     parsed = extract_latest_user_turn(body)
     if parsed.dropped_bytes:
@@ -2165,6 +2171,8 @@ async def stream_turn_chunks(
                         out_parts.append("\n\n---\n当前仍有 Task 运行中，本次仅只读查看历史内容；如需切换会话，请等待当前 Task 完成。")
                     else:
                         out_parts.append("\n\n---\n接下来直接输入消息即可在该历史会话中继续对话。")
+                    if not read_only_mode and not full_history_brief:
+                        out_parts = [f"已切换到历史会话：**{title_disp}**"]
                     yield build_gemini_chunk(
                         "\n".join(out_parts),
                         finish_reason="STOP",
@@ -2654,6 +2662,8 @@ async def handle_gemini_model_action(model_action: str, request: Request):
         raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
     session_key = _extract_request_session_key(request)
     turn_timeout_s = _extract_request_timeout_s(request)
+    # The TUI sends 0 when it will render the conversation itself.
+    full_history_brief = str(request.headers.get("X-Bridge-Full-Prompt") or "").strip() != "0"
 
     if action == "countTokens":
         parsed = extract_latest_user_turn(body)
@@ -2664,7 +2674,13 @@ async def handle_gemini_model_action(model_action: str, request: Request):
         if alt == "sse":
             async def sse_gen() -> AsyncGenerator[str, None]:
                 async for chunk in _iter_with_keepalive(
-                    stream_turn_chunks(body, model_name, session_key=session_key, turn_timeout_s=turn_timeout_s)
+                    stream_turn_chunks(
+                        body,
+                        model_name,
+                        session_key=session_key,
+                        turn_timeout_s=turn_timeout_s,
+                        full_history_brief=full_history_brief,
+                    )
                 ):
                     if chunk is _SSE_KEEPALIVE:
                         yield ": keepalive\n\n"
@@ -2681,7 +2697,13 @@ async def handle_gemini_model_action(model_action: str, request: Request):
             async def json_arr_gen() -> AsyncGenerator[str, None]:
                 yield "["
                 first = True
-                async for chunk in stream_turn_chunks(body, model_name, session_key=session_key, turn_timeout_s=turn_timeout_s):
+                async for chunk in stream_turn_chunks(
+                    body,
+                    model_name,
+                    session_key=session_key,
+                    turn_timeout_s=turn_timeout_s,
+                    full_history_brief=full_history_brief,
+                ):
                     if not first:
                         yield ",\n"
                     first = False
@@ -2693,7 +2715,13 @@ async def handle_gemini_model_action(model_action: str, request: Request):
     if action == "generateContent":
         texts: List[str] = []
         last_usage: Optional[Dict[str, int]] = None
-        async for chunk in stream_turn_chunks(body, model_name, session_key=session_key, turn_timeout_s=turn_timeout_s):
+        async for chunk in stream_turn_chunks(
+            body,
+            model_name,
+            session_key=session_key,
+            turn_timeout_s=turn_timeout_s,
+            full_history_brief=full_history_brief,
+        ):
             cands = chunk.get("candidates") or []
             if cands:
                 parts = (cands[0].get("content") or {}).get("parts") or []

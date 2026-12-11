@@ -8,7 +8,9 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -341,3 +343,65 @@ def test_cli_stream_rich_does_not_repost_after_http_200_read_error(
     )
     assert rc == 1
     assert client.calls == 1, "must not re-POST prompt after server already accepted with HTTP 200"
+
+
+def test_history_switch_omits_duplicate_summary_when_client_renders(tmp_path: Path, monkeypatch) -> None:
+    """/history 2 must not print a "last reply" block when the TUI will replay the turn itself."""
+    from bridge import server as srv
+    from fastapi.testclient import TestClient
+
+    from bridge.core.models import ExtensionConnection
+
+    ext = ExtensionConnection(
+        client_id="ext_1",
+        ws=SimpleNamespace(close=AsyncMock(), send_text=AsyncMock()),
+        profile_id="default",
+        editor_ready=True,
+        url="https://gemini.google.com/app/abc",
+        active_model="Neon",
+        chat_mode="Task",
+        conversation_id="abc",
+        conversation_title="Conversation History Retrieval",
+        tab_id=7,
+    )
+
+    calls: list[dict] = []
+
+    async def fake_send(_ext, payload, **_kw):
+        calls.append(payload)
+        if payload.get("type") == "OPEN_CONVERSATION":
+            return {
+                "ok": True,
+                "item": {"id": "abc", "title": "Conversation History Retrieval", "url": "https://gemini.google.com/app/abc"},
+                "userTurnCount": 1,
+                "lastUserPrompt": "/hisotry 2",
+                "lastReply": "Assuming you meant /history 2.",
+                "phase": "completed",
+            }
+        return {"ok": True}
+
+    monkeypatch.setattr(srv.state, "get_active_extension", lambda: ext)
+    monkeypatch.setattr(srv.state, "send_ext_request", fake_send)
+    monkeypatch.setattr(srv.state, "broadcast_companion", AsyncMock())
+
+    body = {"contents": [{"role": "user", "parts": [{"text": "/history 2"}]}]}
+    with TestClient(srv.app) as client:
+        terse = client.post(
+            "/v1beta/models/gemini-web:generateContent",
+            json=body,
+            headers={"x-goog-api-key": srv.state.token, "X-Bridge-Full-Prompt": "0"},
+        )
+        verbose = client.post(
+            "/v1beta/models/gemini-web:generateContent",
+            json=body,
+            headers={"x-goog-api-key": srv.state.token},
+        )
+
+    def _text(resp) -> str:
+        cands = resp.json().get("candidates") or []
+        return "".join(p.get("text", "") for p in (cands[0]["content"]["parts"] if cands else []))
+
+    assert "已切换到历史会话" in _text(terse)
+    assert "最后一条回复" not in _text(terse)
+    assert "上一条提问" not in _text(terse)
+    assert "最后一条回复" in _text(verbose)

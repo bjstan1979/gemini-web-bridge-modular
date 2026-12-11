@@ -3224,6 +3224,9 @@ def run_tui(
     workspace_path: Optional[Path] = None,
 ) -> int:
     reap_stale_tty_clis()
+    # This view replays the whole conversation from the live Web state after a switch, so the
+    # server should not also print a "last reply" summary for the same turn.
+    client.headers["X-Bridge-Full-Prompt"] = "0"
     if not session_key:
         install_windows_close_hook()
     initial_ppid = os.getppid()
