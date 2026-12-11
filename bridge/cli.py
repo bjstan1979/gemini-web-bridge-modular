@@ -230,45 +230,94 @@ def _render_emblem_lines() -> list[Text]:
     return rows
 
 
+def _format_display_cwd(max_cols: int = 52) -> str:
+    """Return a compact display path with `~` for home directory."""
+    cwd_str = str(Path.cwd())
+    try:
+        home_str = str(Path.home())
+        if cwd_str == home_str:
+            cwd_str = "~"
+        elif cwd_str.startswith(home_str + os.sep):
+            cwd_str = "~" + cwd_str[len(home_str) :]
+    except Exception:
+        pass
+    return _truncate_for_cols(cwd_str, max_cols)
+
+
 def print_banner(console: Console, base_url: str, st: Optional[Dict[str, Any]]) -> None:
     ext = (st or {}).get("extension") or {}
+    ok = bool((st or {}).get("ok"))
+    connected = bool((st or {}).get("extension_connected"))
     model = ext.get("active_model") or "Gemini Web"
-    think = f" ({ext['thinking_level']})" if ext.get("thinking_level") else ""
+    think = f" · {ext['thinking_level']}" if ext.get("thinking_level") else ""
     default_mode = str(((st or {}).get("config") or {}).get("gemini_mode") or "task").title()
     sess_turns = int(((st or {}).get("session") or {}).get("turn_count") or 0)
     mode = default_mode if (sess_turns == 0 and default_mode == "Task") else (ext.get("chat_mode") or default_mode)
     profile = (st or {}).get("active_profile") or "default"
-    chat_label, _ = _format_hud_chat_label(st, max_cols=32)
-    chat_meta = f"  ·  对话: {chat_label}" if chat_label else ""
+    chat_label, _ = _format_hud_chat_label(st, max_cols=30)
 
-    emblem_rows = _render_emblem_lines()
-    meta_lines = [
-        Text.assemble(("Gemini Web Bridge CLI ", "bold #60a5fa"), (f"v{CLI_VERSION}", "#94a3b8")),
-        Text(f"Standalone Open-Source TUI  ·  profile: {profile}{chat_meta}", style="#94a3b8"),
-        Text(f"{model}{think}  ·  {mode}  ·  {base_url}", style="#cbd5e1"),
-        Text(str(Path.cwd()), style="#64748b"),
-        Text("Type / menu  ·  ? 新手提示  ·  Ctrl+T 轨迹  ·  F2/Ctrl+O 隐藏  ·  Enter 发送", style="#64748b"),
-        Text("", style=""),
-    ]
+    if not ok:
+        status_pill = ("● 离线", "bold #f87171")
+    elif not connected:
+        status_pill = ("● 扩展未连", "bold #fbbf24")
+    else:
+        status_pill = ("● 已连接", "bold #34d399")
+
+    cols = getattr(console, "width", None) or shutil.get_terminal_size((100, 30)).columns
+    compact = cols < 76
+
+    line1 = Text.assemble(
+        ("Gemini Web Bridge ", "bold #60a5fa"),
+        (f"v{CLI_VERSION}  ", "#64748b"),
+        status_pill,
+    )
+    line2 = Text.assemble(
+        ("✦ ", "bold #a78bfa"),
+        (f"{model}{think}", "bold #e2e8f0"),
+        ("  ·  ", "#475569"),
+        (f"{mode}", "bold #38bdf8"),
+        ("  ·  ", "#475569"),
+        (f"profile: {profile}", "#94a3b8"),
+    )
+    line3_parts: list[Tuple[str, str]] = []
+    if chat_label:
+        line3_parts.extend([("对话 ", "#64748b"), (chat_label, "#7dd3fc"), ("  ·  ", "#475569")])
+    line3_parts.append((base_url, "#64748b"))
+    line3 = Text.assemble(*line3_parts)
+    line4 = Text.assemble(("⌂ ", "#475569"), (_format_display_cwd(max(24, cols - (28 if not compact else 10))), "#94a3b8"))
+    line5 = Text("")
+    line6 = Text.assemble(
+        ("/", "bold #7dd3fc"), (" 菜单  ", "#64748b"),
+        ("?", "bold #7dd3fc"), (" 指南  ", "#64748b"),
+        ("Ctrl+T", "bold #fbbf24"), (" 轨迹  ", "#64748b"),
+        ("F2", "bold #fbbf24"), (" 隐藏  ", "#64748b"),
+        ("Ctrl+B", "bold #fbbf24"), (" 后台  ", "#64748b"),
+        ("Enter", "bold #94a3b8"), (" 发送", "#64748b"),
+    )
+
+    meta_block = Group(line1, line2, line3, line4, line5, line6)
+    if compact:
+        body: Any = meta_block
+    else:
+        grid = Table.grid(padding=(0, 2))
+        grid.add_column(no_wrap=True)
+        grid.add_column()
+        grid.add_row(Group(*_render_emblem_lines()), meta_block)
+        body = grid
 
     console.print()
-    for art, meta in zip(emblem_rows, meta_lines):
-        row = Text()
-        row.append_text(art)
-        row.append("  ")
-        row.append_text(meta)
-        console.print(row)
+    console.print(Panel(body, box=box.ROUNDED, border_style="#334155", padding=(0, 2), expand=False))
 
     cfg = (st or {}).get("config") if isinstance((st or {}).get("config"), dict) else None
     cached_upd = read_cached_update_status(PROJECT_ROOT, current_version=CLI_VERSION, config=cfg)
     if cached_upd and cached_upd.has_update and cached_upd.latest_version:
         console.print(
-            f"  [bold #22c55e]✦ 发现新版本 v{cached_upd.latest_version}[/] "
+            f"  [bold #34d399]▎ ✦ 发现新版本 v{cached_upd.latest_version}[/] "
             f"[#94a3b8]（当前 v{CLI_VERSION}）· 输入 [/][bold #60a5fa]/update[/][#94a3b8] 安全升级[/]"
         )
-    if (st or {}).get("extension_connected") and is_extension_outdated(ext.get("version"), MIN_EXTENSION_VERSION):
+    if connected and is_extension_outdated(ext.get("version"), MIN_EXTENSION_VERSION):
         console.print(
-            f"  [bold #eab308]⚠ 浏览器扩展版本 ({ext.get('version')}) 低于要求 (v{MIN_EXTENSION_VERSION})[/]"
+            f"  [bold #fbbf24]▎ ⚠ 浏览器扩展版本 ({ext.get('version')}) 低于要求 (v{MIN_EXTENSION_VERSION})[/]"
             "[#94a3b8] · 输入 [/][bold #60a5fa]/reload[/][#94a3b8] 一键热重载扩展（或在 edge://extensions 点刷新）[/]"
         )
     console.print()
@@ -276,29 +325,65 @@ def print_banner(console: Console, base_url: str, st: Optional[Dict[str, Any]]) 
 
 def print_help(console: Console) -> None:
     quick_tips = Text.assemble(
-        ("新手 4 步速览 / Beginner Quick Start\n", "bold #60a5fa"),
-        ("  1. 首次启动输入 ", "#cbd5e1"), ("/browser", "bold #7dd3fc"), (" 唤出网页 → 登录 Google 并在扩展页加载 ", "#cbd5e1"), ("extension/", "bold #7dd3fc"), ("（已内置桥接+自动允许）→ 再输 ", "#cbd5e1"), ("/browser", "bold #7dd3fc"), (" 隐藏。\n", "#cbd5e1"),
-        ("  2. 无需配置 MCP 即可直接对话、Task 自主模式、", "#cbd5e1"), ("/web", "bold #7dd3fc"), (" 联网、", "#cbd5e1"), ("@img:", "bold #7dd3fc"), (" 传图（支持 macOS 拖拽路径）、", "#cbd5e1"), ("/history", "bold #7dd3fc"), (" 切历史。\n", "#cbd5e1"),
-        ("  3. (可选) 让 Gemini 操作本机文件/终端：输入 ", "#cbd5e1"), ("/ui", "bold #7dd3fc"), (" 绑定任意网页端 MCP（推荐单机 ", "#cbd5e1"), ("local-shell-mcp", "bold #c084fc"), ("，不锁定单一工具）。\n", "#cbd5e1"),
-        ("  4. 常用快捷键：", "#cbd5e1"),
-        ("Ctrl+T", "bold #facc15"), (" 查看思考轨迹（←/→ 翻轮） · ", "#94a3b8"),
-        ("F2 / Ctrl+O", "bold #facc15"), (" 隐藏/切换轨迹 · ", "#94a3b8"),
-        ("Ctrl+B", "bold #facc15"), (" 切后台（不中断，可 /new 开新会话） · ", "#94a3b8"),
-        ("Ctrl+C", "bold #facc15"), (" 强行打断 · ", "#94a3b8"),
-        ("Shift+Enter / Ctrl+J / Alt+Enter", "bold #facc15"), (" 换行", "#94a3b8"),
+        ("1. ", "bold #60a5fa"), ("首次启动输入 ", "#cbd5e1"), ("/browser", "bold #7dd3fc"), (" 唤出网页 → 登录 Google 并在扩展页加载 ", "#cbd5e1"), ("extension/", "bold #7dd3fc"), (" → 再输 ", "#cbd5e1"), ("/browser", "bold #7dd3fc"), (" 隐藏\n", "#cbd5e1"),
+        ("2. ", "bold #60a5fa"), ("直接对话、Task 自主模式、", "#cbd5e1"), ("/web", "bold #7dd3fc"), (" 联网、", "#cbd5e1"), ("@img:", "bold #7dd3fc"), (" 传图（支持拖拽路径）、", "#cbd5e1"), ("/history", "bold #7dd3fc"), (" 切历史\n", "#cbd5e1"),
+        ("3. ", "bold #60a5fa"), ("(可选) 输入 ", "#cbd5e1"), ("/ui", "bold #7dd3fc"), (" 绑定网页端 MCP（推荐 ", "#cbd5e1"), ("local-shell-mcp", "bold #a78bfa"), ("），让 Gemini 操作本机文件与终端\n", "#cbd5e1"),
+        ("4. ", "bold #60a5fa"), ("快捷键：", "#cbd5e1"),
+        ("Ctrl+T", "bold #fbbf24"), (" 思考轨迹（←/→ 翻轮） · ", "#94a3b8"),
+        ("F2/Ctrl+O", "bold #fbbf24"), (" 隐藏轨迹 · ", "#94a3b8"),
+        ("Ctrl+B", "bold #fbbf24"), (" 切后台 · ", "#94a3b8"),
+        ("Ctrl+C", "bold #fbbf24"), (" 中断 · ", "#94a3b8"),
+        ("Shift+Enter/Ctrl+J", "bold #fbbf24"), (" 换行", "#94a3b8"),
     )
-    console.print(Panel(quick_tips, title="[bold #60a5fa]? 使用指南 / Quick Guide[/]", border_style="#334155", padding=(0, 1)))
+    console.print(
+        Panel(
+            quick_tips,
+            title="[bold #60a5fa]✦ 快速上手 / Quick Start[/]",
+            box=box.ROUNDED,
+            border_style="#334155",
+            padding=(0, 2),
+        )
+    )
 
-    tbl = Table(title="核心功能指令 (输入 / 自动弹出菜单)", border_style="#334155", header_style="bold #93c5fd")
-    tbl.add_column("Command", style="bold #60a5fa", no_wrap=True)
-    tbl.add_column("Description", style="#e2e8f0")
-    for cmd, desc in SLASH_COMMANDS:
-        tbl.add_row(cmd, desc)
-    tbl.add_row('@file:<path>', '注入本地源码文件上下文 (无需 MCP，含空格请加引号)')
-    tbl.add_row('@git', '注入当前仓库 git status + git diff 上下文 (无需 MCP)')
-    tbl.add_row('@img:<path>', '附加本地图片 (含空格加引号，如 @img:"D:\\a b\\1.png" 或 @img:"/Users/you/a b/1.png")')
-    tbl.add_row('@attach:<path>', '同上，写在问题里也行 (如 @attach:"./a.zip" 请审核)')
-    tbl.add_row('?', '随时呼出本新手指南与核心指令提示框')
+    groups: list[Tuple[str, set[str]]] = [
+        ("对话与模型", {"/model", "/think", "/mode task", "/mode chat", "/web", "/raw", "/plan", "/review"}),
+        ("会话与并行任务", {"/new", "/tasks", "/switch", "/bg", "/history", "/resume", "/sync", "/progress", "/handoff", "/slots"}),
+        ("文件与上下文", {"/attach", "/download", "/memory", "/checkpoint", "/commands"}),
+        ("窗口与系统", {"/status", "/usage", "/trace", "/browser", "/ui", "/reload", "/update", "/clear", "/help", "/exit"}),
+    ]
+    used: set[str] = set()
+
+    tbl = Table(
+        box=box.SIMPLE_HEAD,
+        border_style="#334155",
+        header_style="bold #7dd3fc",
+        padding=(0, 1),
+        show_edge=False,
+    )
+    tbl.add_column("指令", style="bold #60a5fa", no_wrap=True)
+    tbl.add_column("说明", style="#e2e8f0")
+
+    for idx, (gname, keys) in enumerate(groups):
+        if idx > 0:
+            tbl.add_row("", "")
+        tbl.add_row(f"[bold #a78bfa]▍ {gname}[/]", "")
+        for cmd, desc in SLASH_COMMANDS:
+            if cmd in keys and cmd not in used:
+                tbl.add_row(f"  {cmd}", desc)
+                used.add(cmd)
+        if gname == "文件与上下文":
+            tbl.add_row("  @file:<path>", "注入本地源码文件上下文（含空格请加引号）")
+            tbl.add_row("  @git", "注入当前仓库 git status + git diff 上下文")
+            tbl.add_row("  @img:<path>", "附加本地图片（支持直接拖入终端）")
+            tbl.add_row("  @attach:<path>", "附加任意本地文件（如 @attach:\"./a.zip\" 请审核）")
+
+    leftovers = [(c, d) for c, d in SLASH_COMMANDS if c not in used]
+    if leftovers:
+        tbl.add_row("", "")
+        tbl.add_row("[bold #a78bfa]▍ 其他指令[/]", "")
+        for cmd, desc in leftovers:
+            tbl.add_row(f"  {cmd}", desc)
+
     console.print(tbl)
 
 
@@ -365,7 +450,7 @@ def build_bottom_toolbar(
             hint = "./scripts/mac/launch-all.sh"
         else:
             hint = "一键启动-Gemini网页CLI"
-        return HTML(f" <style fg='#ef4444'><b>● 网页桥离线</b></style> <style fg='#94a3b8'>(请运行 {hint})</style> ")
+        return HTML(f" <style fg='#f87171'><b>● 网页桥离线</b></style> <style fg='#94a3b8'>(请运行 {hint})</style> ")
 
     ext = st.get("extension") or {}
     connected = bool(st.get("extension_connected"))
@@ -374,31 +459,29 @@ def build_bottom_toolbar(
 
     chunks = []
     if not connected:
-        chunks.append("<style fg='#ef4444'><b>● 扩展未连</b></style>")
+        chunks.append("<style fg='#f87171'><b>● 扩展未连</b></style>")
     elif sess.get("busy"):
-        chunks.append("<style fg='#eab308'><b>● 生成中</b></style>")
+        chunks.append("<style fg='#fbbf24'><b>● 生成中</b></style>")
     else:
-        chunks.append("<style fg='#22c55e'><b>● 网页桥</b></style>")
+        chunks.append("<style fg='#34d399'><b>● 网页桥</b></style>")
 
     cur_pct = off.get("currentPct")
     wk_pct = off.get("weeklyPct")
     if isinstance(cur_pct, (int, float)):
         cur_rem = max(0, int(100 - cur_pct))
-        c_col = "#ef4444" if cur_rem <= 15 else ("#eab308" if cur_rem <= 40 else "#22c55e")
+        c_col = "#f87171" if cur_rem <= 15 else ("#fbbf24" if cur_rem <= 40 else "#34d399")
         q = f"<style fg='{c_col}'>网页余 <b>{cur_rem}%</b></style>"
         if isinstance(wk_pct, (int, float)):
             wk_rem = max(0, int(100 - wk_pct))
-            w_col = "#ef4444" if wk_rem <= 15 else ("#eab308" if wk_rem <= 40 else "#22c55e")
-            q += f" <style fg='#64748b'>·</style> <style fg='{w_col}'>周余 {wk_rem}%</style>"
+            w_col = "#f87171" if wk_rem <= 15 else ("#fbbf24" if wk_rem <= 40 else "#34d399")
+            q += f" <style fg='#475569'>·</style> <style fg='{w_col}'>周余 {wk_rem}%</style>"
         chunks.append(q)
     else:
-        chunks.append("<style fg='#94a3b8'>网页余 待同步(/usage)</style>")
+        chunks.append("<style fg='#94a3b8'>配额 /usage</style>")
 
-    # The context-usage guard is gone, so the CLI no longer shows a percentage
-    # against a hard token budget -- just the turn count.
     turns = int(sess.get("turn_count") or 0)
     if turns:
-        chunks.append(f"<style fg='#60a5fa'>上下文 {turns}轮</style>")
+        chunks.append(f"<style fg='#60a5fa'>{turns} 轮</style>")
 
     chat_label, chat_is_new = _format_hud_chat_label(st, max_cols=_hud_chat_budget())
     if chat_label:
@@ -412,14 +495,14 @@ def build_bottom_toolbar(
     think = html.escape(f"·{ext['thinking_level']}", quote=False) if ext.get("thinking_level") else ""
     default_mode = str(((st or {}).get("config") or {}).get("gemini_mode") or "task").title()
     mode = html.escape(str(ext.get("chat_mode") or default_mode), quote=False)
-    chunks.append(f"<style fg='#c084fc'><b>{model}{think}</b></style> <style fg='#64748b'>·</style> <style fg='#e2e8f0'>{mode}</style>")
+    chunks.append(f"<style fg='#a78bfa'><b>{model}{think}</b></style> <style fg='#475569'>·</style> <style fg='#cbd5e1'>{mode}</style>")
 
     if task_badge:
         safe_badge = html.escape(task_badge, quote=False)
         chunks.append(f"<style fg='#38bdf8'><b>{safe_badge}</b></style>")
 
-    sep = " <style fg='#475569'>│</style> "
-    return HTML(" " + sep.join(chunks) + "  <style fg='#64748b'>(/help)</style> ")
+    sep = " <style fg='#334155'>│</style> "
+    return HTML(" " + sep.join(chunks) + "  <style fg='#64748b'>/help</style> ")
 
 
 def _parse_download_cli_command(raw: str) -> Optional[Tuple[str, Optional[str], bool]]:
@@ -857,50 +940,126 @@ def stream_plain(
         return 1
 
 
+def _code_box_width() -> int:
+    cols = shutil.get_terminal_size((100, 30)).columns
+    return max(36, min(cols - 2, 88))
+
+
+def _code_block_header(lang: str) -> str:
+    label = lang or "code"
+    width = _code_box_width()
+    bar = "─" * max(6, width - len(label) - 4)
+    return f"\033[38;2;51;65;85m╭─ \033[1;38;2;125;211;252m{label}\033[0m\033[38;2;51;65;85m {bar}\033[0m"
+
+
+def _code_block_footer() -> str:
+    width = _code_box_width()
+    return "\033[38;2;51;65;85m╰" + "─" * max(20, width - 1) + "\033[0m"
+
+
 def _highlight_code_line(code_line: str, lang: str) -> str:
-    """Syntax-highlight a single code line in agy CLI One-Dark true-color style."""
+    """Syntax-highlight a single code line in One-Dark true-color style."""
     try:
         lexer = get_lexer_by_name(lang, stripnl=False) if lang else TextLexer(stripnl=False)
     except Exception:
         lexer = TextLexer(stripnl=False)
     formatter = TerminalTrueColorFormatter(style="one-dark")
     highlighted = pygments_highlight(code_line, lexer, formatter).rstrip("\r\n")
-    return f"\033[38;2;71;85;105m│\033[0m  {highlighted}\033[0m\n"
+    return f"\033[38;2;51;65;85m│\033[0m  {highlighted}\033[0m\n"
+
+
+def _short_url_host(url: str) -> str:
+    m = re.match(r"^https?://(?:www\.)?([^/]+)", url, re.IGNORECASE)
+    return m.group(1) if m else ""
+
+
+def _apply_inline_styles(text: str, base_ans: str) -> str:
+    """Style inline Markdown tokens while keeping inline-code spans protected."""
+    code_tokens: list[str] = []
+
+    def _stash_code(m: re.Match[str]) -> str:
+        idx = len(code_tokens)
+        code_tokens.append(f"\033[38;2;125;211;252;48;2;30;41;59m {m.group(1)} \033[0m{base_ans}")
+        return f"\x00CODE{idx}\x00"
+
+    out = re.sub(r"`([^`]+)`", _stash_code, text)
+
+    def _fmt_link(m: re.Match[str]) -> str:
+        label, url = m.group(1), m.group(2)
+        host = _short_url_host(url)
+        host_hint = f"\033[38;2;100;116;139m ({host})\033[0m" if host and host.lower() not in label.lower() else ""
+        return f"\033]8;;{url}\033\\\033[4;38;2;96;165;250m{label}\033[0m\033]8;;\033\\{host_hint}{base_ans}"
+
+    out = re.sub(r"(?<!\x1b)\[([^\]]+)\]\((https?://[^)]+)\)", _fmt_link, out)
+    out = re.sub(
+        r"\*\*([^*]+)\*\*",
+        lambda m: f"\033[1;38;2;248;250;252m{m.group(1)}\033[0m{base_ans}",
+        out,
+    )
+    out = re.sub(
+        r"~~([^~]+)~~",
+        lambda m: f"\033[9;38;2;100;116;139m{m.group(1)}\033[0m{base_ans}",
+        out,
+    )
+    out = re.sub(
+        r"(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)",
+        lambda m: f"\033[3;38;2;203;213;225m{m.group(1)}\033[0m{base_ans}",
+        out,
+    )
+
+    for idx, styled_code in enumerate(code_tokens):
+        out = out.replace(f"\x00CODE{idx}\x00", styled_code)
+    return out
 
 
 def _style_inline_markdown(line: str) -> str:
-    """Apply clean agy-CLI-style inline Markdown colors (bold, inline code, links, headings, bullets)."""
+    """Apply clean modern Markdown styling (headings, rules, quotes, lists, inline tokens)."""
     RESET = "\033[0m"
     ANS = "\033[38;2;226;232;240m"
 
-    # Headings
+    stripped = line.strip()
+    if stripped and re.match(r"^(?:[-*_]\s*){3,}$", stripped):
+        rule_w = max(24, min(shutil.get_terminal_size((100, 30)).columns - 4, 72))
+        return f"\033[38;2;51;65;85m{'─' * rule_w}{RESET}"
+
     hm = re.match(r"^(#{1,6})\s+(.*)$", line)
     if hm:
         lvl = len(hm.group(1))
-        col = "\033[1;38;2;96;165;250m" if lvl <= 2 else "\033[1;38;2;192;132;252m"
-        return f"{col}{hm.group(2)}{RESET}"
+        title = _apply_inline_styles(hm.group(2), "")
+        if lvl == 1:
+            return f"\033[1;38;2;96;165;250m▍ {title}{RESET}"
+        if lvl == 2:
+            return f"\033[1;38;2;125;211;252m{title}{RESET}"
+        return f"\033[1;38;2;167;139;250m{title}{RESET}"
 
-    # Markdown links [label](url) FIRST (before ANSI escapes introduce '[')
-    out = re.sub(
-        r"(?<!\x1b)\[([^\]]+)\]\((https?://[^)]+)\)",
-        lambda m: f"\033[4;38;2;96;165;250m{m.group(1)}\033[0m\033[38;2;100;116;139m ({m.group(2)})\033[0m{ANS}",
-        line,
-    )
-    # Inline code `...`
-    out = re.sub(
-        r"`([^`]+)`",
-        lambda m: f"\033[38;2;125;211;252;48;2;30;41;59m {m.group(1)} \033[0m{ANS}",
-        out,
-    )
-    # Bold **...**
-    out = re.sub(
-        r"\*\*([^*]+)\*\*",
-        lambda m: f"\033[1;38;2;248;250;252m{m.group(1)}\033[0m{ANS}",
-        out,
-    )
-    # Bullet prefix
-    out = re.sub(r"^(\s*)([-*])\s+", r"\1\033[38;2;96;165;250m•\033[0m ", out)
-    return f"{ANS}{out}{RESET}"
+    qm = re.match(r"^(\s*)>\s?(.*)$", line)
+    if qm:
+        quote_ans = "\033[3;38;2;148;163;184m"
+        q_body = _apply_inline_styles(qm.group(2), quote_ans)
+        return f"{qm.group(1)}\033[38;2;71;85;105m┃\033[0m {quote_ans}{q_body}{RESET}"
+
+    tm = re.match(r"^(\s*)[-*]\s+\[([ xX])\]\s+(.*)$", line)
+    if tm:
+        checked = tm.group(2).lower() == "x"
+        box_tok = "\033[38;2;52;211;153m☑\033[0m" if checked else "\033[38;2;100;116;139m☐\033[0m"
+        body = _apply_inline_styles(tm.group(3), ANS)
+        return f"{tm.group(1)}{box_tok} {ANS}{body}{RESET}"
+
+    bm = re.match(r"^(\s*)([-*])\s+(.*)$", line)
+    if bm:
+        indent = bm.group(1)
+        depth = len(indent) // 2
+        bullet = "•" if depth == 0 else ("◦" if depth == 1 else "▪")
+        b_col = "\033[38;2;96;165;250m" if depth == 0 else "\033[38;2;56;189;248m"
+        body = _apply_inline_styles(bm.group(3), ANS)
+        return f"{indent}{b_col}{bullet}\033[0m {ANS}{body}{RESET}"
+
+    om = re.match(r"^(\s*)(\d+\.)\s+(.*)$", line)
+    if om:
+        body = _apply_inline_styles(om.group(3), ANS)
+        return f"{om.group(1)}\033[1;38;2;96;165;250m{om.group(2)}\033[0m {ANS}{body}{RESET}"
+
+    return f"{ANS}{_apply_inline_styles(line, ANS)}{RESET}"
 
 
 _INLINE_CELL_TOKEN_RE = re.compile(
@@ -1016,8 +1175,8 @@ def _render_markdown_table_ansi(table_lines: list[str], *, width: Optional[int] 
 
     tbl = Table(
         box=box.HORIZONTALS,
-        border_style="#475569",
-        header_style="bold #93c5fd",
+        border_style="#334155",
+        header_style="bold #7dd3fc",
         show_lines=True,
         padding=(0, 1),
         expand=needs_wrap,
@@ -1026,7 +1185,7 @@ def _render_markdown_table_ansi(table_lines: list[str], *, width: Optional[int] 
         # Smooth sub-linear ratio so long text columns get more room without crushing short columns
         ratio = max(1, min(4, int((col_widths[idx] ** 0.5) / 2.2))) if needs_wrap else None
         tbl.add_column(
-            _inline_md_to_rich_text(headers[idx], base_style="bold #93c5fd"),
+            _inline_md_to_rich_text(headers[idx], base_style="bold #7dd3fc"),
             justify=aligns[idx],  # type: ignore[arg-type]
             overflow="fold",
             ratio=ratio,
@@ -1129,10 +1288,10 @@ class _StreamRenderer:
         if self.thought_started_at is not None and self.thought_elapsed_s == 0:
             self.thought_elapsed_s = max(1, int(time.monotonic() - self.thought_started_at))
         n = len(self.thought_steps)
-        star = "\033[38;2;96;165;250m✦\033[0m"
+        star = "\033[1;38;2;96;165;250m✦\033[0m"
         sys.stdout.write(
-            f"{star} \033[3;38;2;100;116;139mThought for {self.thought_elapsed_s}s · {n} steps "
-            f"(Ctrl+T 查看轨迹 · F2 隐藏/切换)\033[0m\n\n"
+            f"{star} \033[3;38;2;148;163;184mThought for {self.thought_elapsed_s}s · {n} steps\033[0m"
+            f"  \033[38;2;100;116;139m(Ctrl+T 展开 · F2 切换)\033[0m\n\n"
         )
         sys.stdout.flush()
 
@@ -1167,14 +1326,12 @@ class _StreamRenderer:
             if not self.in_code:
                 self.in_code = True
                 self.code_lang = stripped[3:].strip()
-                label = self.code_lang or "code"
-                bar = "─" * max(8, 36 - len(label))
-                sys.stdout.write(f"\033[38;2;71;85;105m╭─ \033[38;2;125;211;252m{label}\033[38;2;71;85;105m {bar}\033[0m\n")
+                sys.stdout.write(_code_block_header(self.code_lang) + "\n")
                 sys.stdout.flush()
             else:
                 self.in_code = False
                 self.code_lang = ""
-                sys.stdout.write("\033[38;2;71;85;105m╰" + "─" * 40 + "\033[0m\n")
+                sys.stdout.write(_code_block_footer() + "\n")
                 sys.stdout.flush()
             return
 
@@ -1215,7 +1372,7 @@ class _StreamRenderer:
             self.line_buf = ""
             if self.in_code:
                 sys.stdout.write(_highlight_code_line(trailing, self.code_lang))
-                sys.stdout.write("\033[38;2;71;85;105m╰" + "─" * 40 + "\033[0m\n")
+                sys.stdout.write(_code_block_footer() + "\n")
                 self.in_code = False
             else:
                 self._emit_complete_line(trailing)
@@ -1264,13 +1421,11 @@ def _render_answer_lines_ansi(answer_md: str) -> list[str]:
             if not in_code:
                 in_code = True
                 code_lang = stripped[3:].strip()
-                label = code_lang or "code"
-                bar = "─" * max(8, 36 - len(label))
-                out.append(f"\033[38;2;71;85;105m╭─ \033[38;2;125;211;252m{label}\033[38;2;71;85;105m {bar}\033[0m")
+                out.append(_code_block_header(code_lang))
             else:
                 in_code = False
                 code_lang = ""
-                out.append("\033[38;2;71;85;105m╰" + "─" * 40 + "\033[0m")
+                out.append(_code_block_footer())
             continue
         if in_code:
             out.append(_highlight_code_line(line, code_lang).rstrip("\r\n"))
@@ -1292,7 +1447,7 @@ def _render_answer_lines_ansi(answer_md: str) -> list[str]:
         out.append(_style_inline_markdown(line))
     flush_table()
     if in_code:
-        out.append("\033[38;2;71;85;105m╰" + "─" * 40 + "\033[0m")
+        out.append(_code_block_footer())
     return out
 
 
@@ -1542,12 +1697,20 @@ def _truncate_for_cols(text: str, max_cols: int) -> str:
     return "".join(out)
 
 
+def _quota_ansi_fg(rem: int) -> str:
+    if rem <= 15:
+        return "\033[38;2;248;113;113m"
+    if rem <= 40:
+        return "\033[38;2;251;191;36m"
+    return "\033[38;2;52;211;153m"
+
+
 def _render_ansi_status_bar(st: Optional[Dict[str, Any]], *, busy: bool = True) -> str:
-    """Render a single-row ANSI dark-navy bottom status bar to keep pinned while streaming."""
-    BG = "\033[48;2;11;17;32m"
+    """Render a single-row ANSI dark-slate bottom status bar to keep pinned while streaming."""
+    BG = "\033[48;2;15;23;42m"
     RESET = "\033[0m"
     if not st or not st.get("ok"):
-        return f"{BG}\033[1;38;2;239;68;68m ● 网页桥离线\033[0m{BG}\033[K{RESET}"
+        return f"{BG}\033[1;38;2;248;113;113m ● 网页桥离线\033[0m{BG}\033[K{RESET}"
 
     ext = st.get("extension") or {}
     connected = bool(st.get("extension_connected"))
@@ -1556,27 +1719,27 @@ def _render_ansi_status_bar(st: Optional[Dict[str, Any]], *, busy: bool = True) 
 
     parts: list[str] = []
     if not connected:
-        parts.append("\033[1;38;2;239;68;68m● 扩展未连")
+        parts.append("\033[1;38;2;248;113;113m● 扩展未连")
     elif busy or sess.get("busy"):
-        parts.append("\033[1;38;2;234;179;8m● 生成中")
+        parts.append("\033[1;38;2;251;191;36m● 生成中")
     else:
-        parts.append("\033[1;38;2;34;197;94m● 网页桥")
+        parts.append("\033[1;38;2;52;211;153m● 网页桥")
 
     cur_pct = off.get("currentPct")
     wk_pct = off.get("weeklyPct")
     if isinstance(cur_pct, (int, float)):
         cur_rem = max(0, int(100 - cur_pct))
-        q = f"\033[0m{BG}\033[38;2;34;197;94m网页余 \033[1m{cur_rem}%"
+        q = f"\033[0m{BG}{_quota_ansi_fg(cur_rem)}网页余 \033[1m{cur_rem}%"
         if isinstance(wk_pct, (int, float)):
             wk_rem = max(0, int(100 - wk_pct))
-            q += f"\033[0m{BG}\033[38;2;100;116;139m · \033[38;2;34;197;94m周余 {wk_rem}%"
+            q += f"\033[0m{BG}\033[38;2;71;85;105m · {_quota_ansi_fg(wk_rem)}周余 {wk_rem}%"
         parts.append(q)
     else:
-        parts.append(f"\033[0m{BG}\033[38;2;148;163;184m网页余 待同步(/usage)")
+        parts.append(f"\033[0m{BG}\033[38;2;148;163;184m配额 /usage")
 
     turns = int(sess.get("turn_count") or 0)
     if turns:
-        parts.append(f"\033[0m{BG}\033[38;2;96;165;250m上下文 {turns}轮")
+        parts.append(f"\033[0m{BG}\033[38;2;96;165;250m{turns} 轮")
 
     chat_label, chat_is_new = _format_hud_chat_label(st, max_cols=_hud_chat_budget())
     if chat_label:
@@ -1589,10 +1752,10 @@ def _render_ansi_status_bar(st: Optional[Dict[str, Any]], *, busy: bool = True) 
     think = f"·{ext['thinking_level']}" if ext.get("thinking_level") else ""
     default_mode = str(((st or {}).get("config") or {}).get("gemini_mode") or "task").title()
     mode = ext.get("chat_mode") or default_mode
-    parts.append(f"\033[0m{BG}\033[1;38;2;192;132;252m{model}{think}\033[0m{BG}\033[38;2;100;116;139m · \033[38;2;226;232;240m{mode}")
+    parts.append(f"\033[0m{BG}\033[1;38;2;167;139;250m{model}{think}\033[0m{BG}\033[38;2;71;85;105m · \033[38;2;203;213;225m{mode}")
 
-    sep = f"\033[0m{BG}\033[38;2;71;85;105m │ "
-    return f"{BG} " + sep.join(parts) + f"\033[0m{BG}\033[38;2;100;116;139m  (/help)\033[K{RESET}"
+    sep = f"\033[0m{BG}\033[38;2;51;65;85m │ "
+    return f"{BG} " + sep.join(parts) + f"\033[0m{BG}\033[38;2;100;116;139m  /help\033[K{RESET}"
 
 
 def status_bar_draw_sequence(bar: str, term_size: Any) -> str:
@@ -2234,9 +2397,18 @@ def attach_job_live(
             cols, rows = shutil.get_terminal_size((100, 30))
             with spinner_lock:
                 if spinner_active:
-                    prefix = f"Thinking ({elapsed}s)" if elapsed >= 1 else "Thinking..."
-                    hint = f"  [会话 #{session.index} · Ctrl+B 切后台 · Ctrl+C 中断]"
-                    header = f"{stars[idx % len(stars)]} \033[3;38;2;100;116;139m{prefix}{hint}\033[0m"
+                    prefix = f"Thinking {elapsed}s" if elapsed >= 1 else "Thinking…"
+                    hint_txt = f"#{session.index} · Ctrl+B 后台 · Ctrl+C 中断"
+                    head_budget = max(12, cols - 4)
+                    full_plain = f"{prefix}  ·  {hint_txt}"
+                    if cell_len(full_plain) <= head_budget:
+                        header = (
+                            f"{stars[idx % len(stars)]} "
+                            f"\033[3;38;2;148;163;184m{prefix}\033[0m"
+                            f"  \033[38;2;100;116;139m·  {hint_txt}\033[0m"
+                        )
+                    else:
+                        header = f"{stars[idx % len(stars)]} \033[3;38;2;148;163;184m{_truncate_for_cols(prefix, head_budget)}\033[0m"
                     if rolling_step:
                         avail = max(16, cols - 6)
                         preview = _truncate_for_cols(rolling_step, avail)
@@ -2429,9 +2601,11 @@ def _render_tasks_table(
             drop_stale_primary=True,
         )
     tbl = Table(
-        title=f"交互式并发任务会话 (当前: #{task_manager.active_index})",
+        title=f"[bold #7dd3fc]并发任务会话[/] [#64748b](当前 #{task_manager.active_index})[/]",
+        box=box.SIMPLE_HEAD,
         border_style="#334155",
-        header_style="bold #93c5fd",
+        header_style="bold #7dd3fc",
+        padding=(0, 1),
     )
     tbl.add_column("#", style="bold #60a5fa", no_wrap=True)
     tbl.add_column("当前", justify="center", no_wrap=True)
@@ -2779,21 +2953,33 @@ def _render_restored_transcript(
 
     if is_sync:
         console.print(
-            f"[#38bdf8]── 已 1:1 同步网页端会话（会话 #{sess.index} · {sess.title}{meta_suffix}）──[/]"
+            Rule(
+                f"[bold #38bdf8]已 1:1 同步网页端会话[/] [#94a3b8]#{sess.index} · {sess.title}{meta_suffix}[/]",
+                style="#334155",
+                align="left",
+            )
         )
     elif is_startup:
         sess_note = f" · 共 {total_sessions} 个会话" if total_sessions > 1 else ""
-        sync_tag = " · 已与网页端 1:1 同步" if web_synced else ""
+        sync_tag = " · 已同步网页" if web_synced else ""
         console.print(
-            f"[#38bdf8]── 已恢复上次退出时的会话窗口（会话 #{sess.index} · {sess.title}{sess_note}{meta_suffix}{sync_tag}）──[/]"
+            Rule(
+                f"[bold #38bdf8]已恢复上次退出时的会话窗口[/] [#94a3b8]#{sess.index} · {sess.title}{sess_note}{meta_suffix}{sync_tag}[/]",
+                style="#334155",
+                align="left",
+            )
         )
         if other_sessions:
             others_txt = " · ".join(f"#{s.index} {s.title}" for s in other_sessions)
-            console.print(f"[#94a3b8]其他已恢复会话: {others_txt}（输入 /tasks 查看 · /task <编号> 切换）[/]")
+            console.print(f"  [#64748b]其他会话:[/] [#94a3b8]{others_txt}[/] [#64748b](/tasks 查看 · /task <编号> 切换)[/]")
     else:
-        src_lbl = "网页实时状态 1:1 同步" if web_synced else "恢复上次记录"
+        src_lbl = "网页实时同步" if web_synced else "恢复上次记录"
         console.print(
-            f"[#38bdf8]── 已切换到会话 #{sess.index}（{sess.title} · {src_lbl}{meta_suffix}）──[/]"
+            Rule(
+                f"[bold #38bdf8]已切换到会话 #{sess.index}[/] [#94a3b8]{sess.title} · {src_lbl}{meta_suffix}[/]",
+                style="#334155",
+                align="left",
+            )
         )
 
     entries = sess.transcript if max_turns is None else sess.transcript[-max_turns:]
@@ -2817,7 +3003,7 @@ def _render_restored_transcript(
             console.print(Rule(style="#1e293b"))
         prompt_txt = str(entry.get("prompt") or "").strip()
         if prompt_txt:
-            console.print(Text.assemble(("❯ ", "bold #60a5fa"), (prompt_txt, "#e2e8f0")))
+            console.print(Text.assemble(("❯ ", "bold #60a5fa"), (prompt_txt, "bold #f8fafc")))
             console.print()
         steps = entry.get("thought_steps") or []
         thought_hdr = str(entry.get("thought_header") or "").strip()
@@ -2825,25 +3011,26 @@ def _render_restored_transcript(
         if steps:
             if elapsed_s > 0:
                 console.print(
-                    f"[#94a3b8]✦ Thought for {elapsed_s}s · {len(steps)} steps (Ctrl+T 查看)[/]"
+                    f"[bold #60a5fa]✦[/] [italic #94a3b8]Thought for {elapsed_s}s · {len(steps)} steps[/] [#64748b](Ctrl+T 查看)[/]"
                 )
             elif thought_hdr:
-                console.print(f"[#94a3b8]✦ {thought_hdr} · {len(steps)} steps[/]")
+                console.print(f"[bold #60a5fa]✦[/] [italic #94a3b8]{thought_hdr} · {len(steps)} steps[/]")
             else:
-                console.print(f"[#94a3b8]✦ Thought · {len(steps)} steps[/]")
+                console.print(f"[bold #60a5fa]✦[/] [italic #94a3b8]Thought · {len(steps)} steps[/]")
         elif thought_hdr:
-            console.print(f"[#94a3b8]✦ {thought_hdr}[/]")
+            console.print(f"[bold #60a5fa]✦[/] [italic #94a3b8]{thought_hdr}[/]")
         tool_cards = entry.get("tool_cards") or []
         for tc in tool_cards:
-            console.print(f"[#94a3b8]⚙ {tc}[/]")
+            console.print(f"[#64748b]  ⚙[/] [#94a3b8]{tc}[/]")
         status = str(entry.get("status") or "done")
         if status == "error":
             err_txt = str(entry.get("error") or "Task failed")
-            console.print(f"[bold #ef4444]{err_txt}[/]")
+            console.print(f"[bold #f87171]{err_txt}[/]")
         else:
             ans_md = str(entry.get("answer") or "")
             if ans_md.strip():
-                console.print(Markdown(ans_md))
+                for styled_ln in _render_answer_lines_ansi(ans_md):
+                    console.print(Text.from_ansi(styled_ln))
             elif status == "cancelled":
                 console.print("[#eab308][本轮已中断][/]")
             elif status in {"thinking", "generating", "tool_call", "waiting_approval", "waiting_response", "running"}:
@@ -3368,14 +3555,17 @@ def run_tui(
     pt_style = PTStyle.from_dict(
         {
             "prompt": "bold #60a5fa",
-            "attach": "#94a3b8",
+            "attach": "#7dd3fc",
             "task": "#38bdf8",
-            "bottom-toolbar": "noreverse bg:#0b1120 #94a3b8",
-            "bottom-toolbar.text": "noreverse bg:#0b1120 #94a3b8",
+            "bottom-toolbar": "noreverse bg:#0f172a #94a3b8",
+            "bottom-toolbar.text": "noreverse bg:#0f172a #94a3b8",
+            "completion-menu": "noreverse bg:#0f172a #e2e8f0",
             "completion-menu.completion": "noreverse bg:#1e293b #e2e8f0",
-            "completion-menu.completion.current": "noreverse bg:#2563eb #ffffff bold",
-            "completion-menu.meta.completion": "noreverse bg:#162032 #94a3b8",
-            "completion-menu.meta.completion.current": "noreverse bg:#1d4ed8 #e2e8f0",
+            "completion-menu.completion.current": "noreverse bg:#1d4ed8 #f8fafc bold",
+            "completion-menu.meta.completion": "noreverse bg:#0f172a #94a3b8",
+            "completion-menu.meta.completion.current": "noreverse bg:#1e40af #e2e8f0",
+            "scrollbar.background": "bg:#0f172a",
+            "scrollbar.button": "bg:#334155",
         }
     )
 
@@ -3575,7 +3765,8 @@ def run_tui(
                     )
             _record_job_transcript(target, job, thought_steps=steps_out)
             if ans_md.strip():
-                console.print(Markdown(ans_md))
+                for styled_ln in _render_answer_lines_ansi(ans_md):
+                    console.print(Text.from_ansi(styled_ln))
             else:
                 console.print("[#64748b](empty response)[/]")
             console.print()
@@ -3663,7 +3854,7 @@ def run_tui(
             queued_attachments.append(text)
 
     while True:
-        console.print(Rule(style="#334155"))
+        console.print(Rule(style="#1e293b"))
         try:
             user_in = session.prompt(_prompt_message).strip()
         except KeyboardInterrupt:
@@ -3771,9 +3962,11 @@ def run_tui(
                         data = r.json() if r.status_code == 200 else {}
                         slots_list = data.get("slots") or []
                         tbl = Table(
-                            title=f"并发窗口槽位 ({data.get('busy_count', 0)}/{data.get('active_count', 0)} 忙 · 上限 {data.get('max_slots', 3)})",
+                            title=f"[bold #7dd3fc]并发窗口槽位[/] [#64748b]({data.get('busy_count', 0)}/{data.get('active_count', 0)} 忙 · 上限 {data.get('max_slots', 3)})[/]",
+                            box=box.SIMPLE_HEAD,
                             border_style="#334155",
-                            header_style="bold #93c5fd",
+                            header_style="bold #7dd3fc",
+                            padding=(0, 1),
                         )
                         tbl.add_column("Slot", style="bold #60a5fa", no_wrap=True)
                         tbl.add_column("Session", style="#cbd5e1", no_wrap=True)
