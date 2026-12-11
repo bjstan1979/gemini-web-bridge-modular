@@ -785,6 +785,8 @@ public class WinVis {
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
     [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll", SetLastError=true)] public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, out RECT pvParam, uint fWinIni);
     [DllImport("user32.dll", EntryPoint="GetWindowLongPtr")] public static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll", EntryPoint="SetWindowLongPtr")] public static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowTextLength(IntPtr hWnd);
@@ -830,6 +832,33 @@ public class WinVis {
             if (attachedFg) AttachThreadInput(myTid, fgTid, false);
         }
         return GetForegroundWindow() == target;
+    }
+    public static void ShowOnMonitor(IntPtr hWnd) {
+        SetTaskbarVisible(hWnd, true);
+        RECT cur;
+        GetWindowRect(hWnd, out cur);
+        RECT work;
+        int x = 120, y = 60, w = 1280, h = 900;
+        if (SystemParametersInfo(0x0030, 0, out work, 0) && work.Right > work.Left && work.Bottom > work.Top) {
+            int workW = work.Right - work.Left;
+            int workH = work.Bottom - work.Top;
+            int curW = cur.Right - cur.Left;
+            int curH = cur.Bottom - cur.Top;
+            int maxW = (workW > 40) ? (workW - 40) : workW;
+            int maxH = (workH > 40) ? (workH - 40) : workH;
+            w = (curW >= 640 && curW <= workW) ? curW : Math.Min(1280, (workW >= 640) ? Math.Max(640, maxW) : workW);
+            h = (curH >= 480 && curH <= workH) ? curH : Math.Min(900, (workH >= 480) ? Math.Max(480, maxH) : workH);
+            int xOff = Math.Max(0, Math.Min(120, (workW - w) / 2));
+            int yOff = Math.Max(0, Math.Min(60, (workH - h) / 2));
+            x = work.Left + xOff;
+            y = work.Top + yOff;
+        }
+        SetWindowPos(hWnd, IntPtr.Zero, x, y, w, h, 0x0060);
+        if (!RestoreFocus(hWnd.ToInt64())) {
+            SetWindowPos(hWnd, new IntPtr(-1), 0, 0, 0, 0, 0x0043);
+            SetWindowPos(hWnd, new IntPtr(-2), 0, 0, 0, 0, 0x0043);
+            RestoreFocus(hWnd.ToInt64());
+        }
     }
     public static List<IntPtr> FindForPids(HashSet<uint> pids) {
         var res = new List<IntPtr>();
@@ -925,8 +954,8 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                 foreach ($h in $wins) {
                     $r = New-Object WinVis+RECT
                     [void][WinVis]::GetWindowRect($h, [ref]$r)
-                    $isOffScreen = ($r.Left -lt -2000) -and ($r.Top -lt -2000)
-                    if ((-not $isOffScreen) -and [WinVis]::IsWindowVisible($h)) {
+                    $isOffScreen = (($r.Left -lt -2000) -and ($r.Top -lt -2000)) -or ($r.Left -le -10000) -or ($r.Top -le -10000)
+                    if ((-not $isOffScreen) -and (-not [WinVis]::IsIconic($h)) -and [WinVis]::IsWindowVisible($h)) {
                         $anyOnScreen = $true
                         break
                     }
@@ -940,9 +969,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                     [void][WinVis]::SetWindowPos($h, [IntPtr](1), -2400, -2400, 1280, 900, 0x0010)
                     $hiddenNow = $true
                 } else {
-                    [WinVis]::SetTaskbarVisible($h, $true)
-                    [void][WinVis]::SetWindowPos($h, [IntPtr]::Zero, 120, 60, 1280, 900, 0x0040)
-                    [void][WinVis]::SetForegroundWindow($h)
+                    [WinVis]::ShowOnMonitor($h)
                     $hiddenNow = $false
                 }
             }

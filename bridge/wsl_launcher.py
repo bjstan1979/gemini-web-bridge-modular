@@ -790,6 +790,9 @@ def cmd_start_engine(
     ]
     if off_screen:
         browser_args.append("--window-position=-2400,-2400")
+    else:
+        # Override any poisoned off-screen window_placement saved in Chrome Preferences from an earlier -OffScreen session.
+        browser_args.append("--window-position=120,60")
     browser_args.append("https://gemini.google.com/app")
 
     try:
@@ -1013,6 +1016,33 @@ def cmd_stop_all(root: Path) -> int:
     return status
 
 
+def _hide_browser_with_retry(
+    host: str,
+    port: int,
+    extra_headers: Optional[Dict[str, str]] = None,
+    *,
+    max_attempts: int = 5,
+    retry_delay_s: float = 0.4,
+) -> bool:
+    """Hide dedicated browser windows, retrying briefly while Chrome finishes creating its top-level HWND."""
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        resp = _http_json(
+            host,
+            port,
+            "POST",
+            "/api/browser/visibility",
+            body={"action": "hide"},
+            timeout=6.0,
+            extra_headers=extra_headers,
+        )
+        if isinstance(resp, dict) and resp.get("ok") and ("windows" not in resp or int(resp.get("windows") or 0) > 0):
+            return True
+        if attempt + 1 < attempts:
+            time.sleep(retry_delay_s)
+    return False
+
+
 def cmd_launch_all(
     root: Path,
     *,
@@ -1072,15 +1102,7 @@ def cmd_launch_all(
     # Hide dedicated Windows browser (uses resident worker -> ~15ms!)，携带桥接 token 兼容严格鉴权模式
     _tok = _load_bridge_token(root)
     _vis_headers = {"x-goog-api-key": _tok} if _tok else None
-    _http_json(
-        host,
-        port,
-        "POST",
-        "/api/browser/visibility",
-        body={"action": "hide"},
-        timeout=6.0,
-        extra_headers=_vis_headers,
-    )
+    _hide_browser_with_retry(host, port, _vis_headers)
     if saved_fg_hwnd > 0:
         _win_op(host, port, {"op": "restore_focus", "hwnd": saved_fg_hwnd}, timeout=3.0, root=root)
 

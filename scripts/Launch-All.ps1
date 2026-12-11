@@ -81,29 +81,42 @@ if (-not $engineRunning -and (-not $health -or -not $health.extension_connected)
     }
 }
 
-# Always hide dedicated Edge from both desktop AND taskbar (WS_EX_TOOLWINDOW, 100% unthrottled in background)
-try {
-    $req = [System.Net.WebRequest]::Create("${baseUrl}/api/browser/visibility")
-    $req.Proxy = [System.Net.GlobalProxySelection]::GetEmptyWebProxy()
-    $req.Method = "POST"
-    $req.ContentType = "application/json"
-    $req.Timeout = 5000
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes('{"action":"hide"}')
-    $req.ContentLength = $bytes.Length
-    $visibilityToken = if ($env:GWB_TOKEN) { [string]$env:GWB_TOKEN } else { "" }
-    if (-not $visibilityToken -and (Test-Path (Join-Path $Root "secrets.json"))) {
-        try {
-            $visibilitySecrets = Get-Content -Raw -Encoding UTF8 (Join-Path $Root "secrets.json") | ConvertFrom-Json
-            $visibilityToken = [string]$visibilitySecrets.bridge_token
-        } catch {}
-    }
-    if ($visibilityToken) { $req.Headers.Add("x-goog-api-key", $visibilityToken) }
-    $st = $req.GetRequestStream()
-    $st.Write($bytes, 0, $bytes.Length)
-    $st.Close()
-    $resp = $req.GetResponse()
-    $resp.Close()
-} catch {}
+# Always hide dedicated Edge from both desktop AND taskbar (WS_EX_TOOLWINDOW, 100% unthrottled in background).
+# Retry briefly in case the browser top-level Chrome_WidgetWin_1 HWND is still initializing.
+$visibilityToken = if ($env:GWB_TOKEN) { [string]$env:GWB_TOKEN } else { "" }
+if (-not $visibilityToken -and (Test-Path (Join-Path $Root "secrets.json"))) {
+    try {
+        $visibilitySecrets = Get-Content -Raw -Encoding UTF8 (Join-Path $Root "secrets.json") | ConvertFrom-Json
+        $visibilityToken = [string]$visibilitySecrets.bridge_token
+    } catch {}
+}
+for ($hideAttempt = 0; $hideAttempt -lt 5; $hideAttempt++) {
+    $hideDone = $false
+    try {
+        $req = [System.Net.WebRequest]::Create("${baseUrl}/api/browser/visibility")
+        $req.Proxy = [System.Net.GlobalProxySelection]::GetEmptyWebProxy()
+        $req.Method = "POST"
+        $req.ContentType = "application/json"
+        $req.Timeout = 5000
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes('{"action":"hide"}')
+        $req.ContentLength = $bytes.Length
+        if ($visibilityToken) { $req.Headers.Add("x-goog-api-key", $visibilityToken) }
+        $st = $req.GetRequestStream()
+        $st.Write($bytes, 0, $bytes.Length)
+        $st.Close()
+        $resp = $req.GetResponse()
+        $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
+        $hideBody = $sr.ReadToEnd()
+        $sr.Close()
+        $resp.Close()
+        $hideJson = $hideBody | ConvertFrom-Json
+        if ($hideJson -and $hideJson.ok -and (($null -eq $hideJson.windows) -or ([int]$hideJson.windows -gt 0))) {
+            $hideDone = $true
+        }
+    } catch {}
+    if ($hideDone) { break }
+    if ($hideAttempt -lt 4) { Start-Sleep -Milliseconds 400 }
+}
 
 # 3. Companion mini-window is now opened on demand from CLI via `/ui` (or pass -WithCompanion)
 if ($WithCompanion -and -not $NoCompanion) {

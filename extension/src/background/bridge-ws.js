@@ -2878,11 +2878,132 @@
     });
   }
 
+  // Off-screen taskbar-click rescue:
+  // If a dedicated browser window was parked off-screen (e.g. -2400,-2400 or -32000,-32000)
+  // and later becomes visible on the taskbar, clicking its taskbar button focuses the window
+  // without moving it back onto the monitor. Detect that focus event after the initial startup
+  // grace window and pull the window back into a safe on-screen position.
+  const OFFSCREEN_DUAL_AXIS_THRESHOLD = -2000;
+  const OFFSCREEN_EXTREME_AXIS_THRESHOLD = -10000;
+  const STARTUP_FOCUS_RESCUE_GRACE_MS = 5000;
+  const FOCUS_RESCUE_COOLDOWN_MS = 1500;
+  const RESCUE_WINDOW_LEFT = 120;
+  const RESCUE_WINDOW_TOP = 60;
+  const RESCUE_WINDOW_WIDTH = 1280;
+  const RESCUE_WINDOW_HEIGHT = 900;
+  const FOCUS_RESCUE_BOOT_KEY = 'gwbFocusRescueBootMs';
+  const workerBootMs = Date.now();
+  let sessionBootMsPromise = null;
+  const lastFocusRescueByWin = new Map();
+  const rescuingWindowIds = new Set();
+
+  function getSessionBootMs() {
+    if (!sessionBootMsPromise) {
+      sessionBootMsPromise = (async function () {
+        try {
+          if (chrome.storage && chrome.storage.session && typeof chrome.storage.session.get === 'function') {
+            const stored = await chrome.storage.session.get(FOCUS_RESCUE_BOOT_KEY);
+            const saved = stored && Number(stored[FOCUS_RESCUE_BOOT_KEY]);
+            if (Number.isFinite(saved) && saved > 0) {
+              return saved;
+            }
+            if (typeof chrome.storage.session.set === 'function') {
+              await chrome.storage.session.set({ [FOCUS_RESCUE_BOOT_KEY]: workerBootMs });
+            }
+          }
+        } catch (e) { /* fall back to in-memory workerBootMs */ }
+        return workerBootMs;
+      })();
+    }
+    return sessionBootMsPromise;
+  }
+  // Eagerly seed the session boot timestamp once per browser session (survives MV3 worker sleep/wake).
+  getSessionBootMs();
+
+  function isWindowBoundsOffScreen(win) {
+    if (!win || typeof win !== 'object') return false;
+    const left = Number(win.left);
+    const top = Number(win.top);
+    if (!Number.isFinite(left) || !Number.isFinite(top)) return false;
+    if (left <= OFFSCREEN_EXTREME_AXIS_THRESHOLD || top <= OFFSCREEN_EXTREME_AXIS_THRESHOLD) {
+      return true;
+    }
+    return left <= OFFSCREEN_DUAL_AXIS_THRESHOLD && top <= OFFSCREEN_DUAL_AXIS_THRESHOLD;
+  }
+
+  async function rescueOffScreenFocusedWindow(windowId, nowOverride) {
+    const noneId = (chrome.windows && typeof chrome.windows.WINDOW_ID_NONE === 'number')
+      ? chrome.windows.WINDOW_ID_NONE
+      : -1;
+    if (typeof windowId !== 'number' || !Number.isFinite(windowId) || windowId < 0 || windowId === noneId) {
+      return { rescued: false, reason: 'invalid_window_id' };
+    }
+    const now = (typeof nowOverride === 'number' && Number.isFinite(nowOverride)) ? nowOverride : Date.now();
+    const bootMs = await getSessionBootMs();
+    if (now - bootMs < STARTUP_FOCUS_RESCUE_GRACE_MS) {
+      return { rescued: false, reason: 'startup_grace' };
+    }
+    const prevTs = lastFocusRescueByWin.get(windowId) || 0;
+    if (now - prevTs < FOCUS_RESCUE_COOLDOWN_MS) {
+      return { rescued: false, reason: 'cooldown' };
+    }
+    if (rescuingWindowIds.has(windowId)) {
+      return { rescued: false, reason: 'in_flight' };
+    }
+    if (!chrome.windows || typeof chrome.windows.get !== 'function' || typeof chrome.windows.update !== 'function') {
+      return { rescued: false, reason: 'api_unavailable' };
+    }
+    rescuingWindowIds.add(windowId);
+    try {
+      const win = await chrome.windows.get(windowId);
+      if (!win || (win.type && win.type !== 'normal')) {
+        return { rescued: false, reason: 'non_normal_window' };
+      }
+      if (!isWindowBoundsOffScreen(win)) {
+        return { rescued: false, reason: 'on_screen' };
+      }
+      const updateInfo = {
+        state: 'normal',
+        left: RESCUE_WINDOW_LEFT,
+        top: RESCUE_WINDOW_TOP,
+        focused: true
+      };
+      if (!Number.isFinite(Number(win.width)) || Number(win.width) < 400) {
+        updateInfo.width = RESCUE_WINDOW_WIDTH;
+      }
+      if (!Number.isFinite(Number(win.height)) || Number(win.height) < 300) {
+        updateInfo.height = RESCUE_WINDOW_HEIGHT;
+      }
+      await chrome.windows.update(windowId, updateInfo);
+      lastFocusRescueByWin.set(windowId, now);
+      return { rescued: true, reason: 'moved_on_screen', updateInfo: updateInfo };
+    } catch (e) {
+      return { rescued: false, reason: 'error', error: String((e && e.message) || e || '') };
+    } finally {
+      rescuingWindowIds.delete(windowId);
+    }
+  }
+
+  if (chrome.windows && chrome.windows.onFocusChanged && typeof chrome.windows.onFocusChanged.addListener === 'function') {
+    chrome.windows.onFocusChanged.addListener(function (windowId) {
+      rescueOffScreenFocusedWindow(windowId);
+    });
+  }
+
+  if (chrome.windows && chrome.windows.onRemoved && typeof chrome.windows.onRemoved.addListener === 'function') {
+    chrome.windows.onRemoved.addListener(function (windowId) {
+      lastFocusRescueByWin.delete(windowId);
+      rescuingWindowIds.delete(windowId);
+    });
+  }
+
   root.GeminiBridgeWS = {
     connect: connect,
     sendHello: sendHello,
     isConnected: function () { return wsConnected; },
     checkHeartbeatHealth: checkHeartbeatHealth,
-    getPendingEventCount: function () { return pendingTurnEvents.length; }
+    getPendingEventCount: function () { return pendingTurnEvents.length; },
+    isWindowBoundsOffScreen: isWindowBoundsOffScreen,
+    rescueOffScreenFocusedWindow: rescueOffScreenFocusedWindow
   };
 })(typeof globalThis !== 'undefined' ? globalThis : self);

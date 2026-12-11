@@ -240,6 +240,9 @@ $browserArgs = @(
 )
 if ($OffScreen) {
     $browserArgs += "--window-position=-2400,-2400"
+} else {
+    # Override any poisoned off-screen window_placement persisted from an earlier -OffScreen session.
+    $browserArgs += "--window-position=120,60"
 }
 $browserArgs += "https://gemini.google.com/app"
 function Quote-Arg {

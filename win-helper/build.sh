@@ -16,7 +16,14 @@ if [[ "$GO_BIN" == *.exe ]]; then
   STAGE_DIR="$(wslpath -u "$WIN_TMP")/gwb-win-helper-build-$$"
   trap 'rm -rf "$STAGE_DIR"' EXIT
   mkdir -p "$STAGE_DIR"
-  cp "$SCRIPT_DIR/go.mod" "$SCRIPT_DIR/main.go" "$STAGE_DIR/"
+  # Copy every non-test Go source (window_bounds.go etc.) so new files are always compiled.
+  cp "$SCRIPT_DIR/go.mod" "$STAGE_DIR/"
+  for src in "$SCRIPT_DIR"/*.go; do
+    case "$src" in
+      *_test.go) continue ;;
+    esac
+    cp "$src" "$STAGE_DIR/"
+  done
   (cd "$STAGE_DIR" && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 "$GO_BIN" build -trimpath -ldflags="-s -w -H=windowsgui" -o gwb-win-helper.exe . < /dev/null)
   cp "$STAGE_DIR/gwb-win-helper.exe" "$OUT_DIR/gwb-win-helper.exe"
 else

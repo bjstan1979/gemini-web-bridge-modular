@@ -47,6 +47,7 @@ var (
 	procBringWindowToTop         = modUser32.NewProc("BringWindowToTop")
 	procAllowSetForegroundWindow = modUser32.NewProc("AllowSetForegroundWindow")
 	procIsWindow                 = modUser32.NewProc("IsWindow")
+	procSystemParametersInfoW    = modUser32.NewProc("SystemParametersInfoW")
 
 	procCreateToolhelp32Snapshot  = modKernel32.NewProc("CreateToolhelp32Snapshot")
 	procProcess32FirstW           = modKernel32.NewProc("Process32FirstW")
@@ -82,18 +83,21 @@ const (
 	swShowMinimized = 2
 	swRestore       = 9
 
-	swpNoSize     = 0x0001
-	swpNoZOrder   = 0x0004
-	swpNoActivate = 0x0010
-	hwndBottom    = uintptr(1)
+	swpNoSize       = 0x0001
+	swpNoMove       = 0x0002
+	swpNoZOrder     = 0x0004
+	swpNoActivate   = 0x0010
+	swpFrameChanged = 0x0020
+	swpShowWindow   = 0x0040
+	hwndTop         = uintptr(0)
+	hwndBottom      = uintptr(1)
+	hwndTopMost     = ^uintptr(0) // -1
+	hwndNoTopMost   = ^uintptr(1) // -2
+	spiGetWorkArea  = 0x0030
 
 	gwOwner = 4
 	wmClose = 0x0010
 )
-
-type rect struct {
-	Left, Top, Right, Bottom int32
-}
 
 type processEntry32W struct {
 	Size            uint32
@@ -409,6 +413,15 @@ func findWindowsForPIDs(pids []uint32) []uintptr {
 	return out
 }
 
+func getPrimaryWorkArea() rect {
+	var work rect
+	ok, _, _ := procSystemParametersInfoW.Call(spiGetWorkArea, 0, uintptr(unsafe.Pointer(&work)), 0)
+	if ok == 0 {
+		return rect{}
+	}
+	return work
+}
+
 func setTaskbarVisible(hwnd uintptr, showOnTaskbar bool) {
 	ex, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlExStyle)
 	if showOnTaskbar {
@@ -475,11 +488,28 @@ func handleVisibility(profileDir string, profilesRoot string, action string) map
 		}
 		nowHidden = true
 	} else if act == "show" {
+		work := getPrimaryWorkArea()
 		for _, h := range hwnds {
 			setTaskbarVisible(h, true)
-			procSetWindowPos.Call(h, 0, 120, 80, 0, 0, swpNoSize|swpNoZOrder)
-			procShowWindow.Call(h, swRestore)
-			procSetForegroundWindow.Call(h)
+			var cur rect
+			procGetWindowRect.Call(h, uintptr(unsafe.Pointer(&cur)))
+			dst := computeVisibleWindowRect(work, cur)
+			// Explicitly restore Z-order out of HWND_BOTTOM (no SWP_NOZORDER) and place inside primary work area.
+			procSetWindowPos.Call(
+				h,
+				hwndTop,
+				uintptr(uint32(dst.Left)),
+				uintptr(uint32(dst.Top)),
+				uintptr(uint32(dst.Right-dst.Left)),
+				uintptr(uint32(dst.Bottom-dst.Top)),
+				swpShowWindow|swpFrameChanged,
+			)
+			if !restoreFocus(int64(h)) {
+				// Bypass Windows foreground lock with a transient TOPMOST -> NOTOPMOST Z-order bump.
+				procSetWindowPos.Call(h, hwndTopMost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow)
+				procSetWindowPos.Call(h, hwndNoTopMost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow)
+				restoreFocus(int64(h))
+			}
 		}
 		nowHidden = false
 	}
