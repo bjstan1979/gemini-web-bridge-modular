@@ -121,7 +121,7 @@ def test_switch_launch_failure_does_not_drop_the_current_extension(monkeypatch) 
 
     with TestClient(srv.app) as client:
         resp = client.post("/api/profiles/switch", json={"id": "work", "launch": True})
-    assert resp.status_code == 409
+    assert resp.status_code == 404
     assert "ext_old" in srv.state.extensions
     assert ws.closed == []
     assert srv.state.config["profiles"]["active"] == "pro2"
@@ -188,6 +188,35 @@ def test_ctrl_c_in_stream_plain_stops_the_turn() -> None:
     rc = cli.stream_plain(client, "http://127.0.0.1:9", "tok", "hello", expand_mentions=False)
     assert rc == 130
     assert client.posts == ["http://127.0.0.1:9/api/turn/stop"]
+
+
+def test_launcher_refuses_to_open_a_different_profile(tmp_path) -> None:
+    import json
+    from bridge import wsl_launcher as wl
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"profiles": {"active": "pro2", "items": {"pro2": {"label": "only"}}}}),
+        encoding="utf-8",
+    )
+    rc = wl.cmd_start_engine(tmp_path, profile="work", quiet=True)
+    assert rc == 1
+
+
+def test_cannot_add_or_switch_a_second_account(monkeypatch) -> None:
+    from bridge import server as srv
+
+    profiles = dict(srv.state.config.get("profiles") or {})
+    profiles["active"] = "pro2"
+    profiles["items"] = {"pro2": {"label": "only"}}
+    monkeypatch.setitem(srv.state.config, "profiles", profiles)
+
+    with TestClient(srv.app) as client:
+        added = client.post("/api/profiles/add", json={"id": "work", "label": "other"})
+        switched = client.post("/api/profiles/switch", json={"id": "work", "launch": True})
+    assert added.status_code == 404
+    assert switched.status_code == 404
+    assert srv.state.config["profiles"]["items"].keys() == {"pro2"}
+    assert srv.state.config["profiles"]["active"] == "pro2"
 
 
 def test_tui_session_keys_do_not_collide_and_respect_the_cap() -> None:

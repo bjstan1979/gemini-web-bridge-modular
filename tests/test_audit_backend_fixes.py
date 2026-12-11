@@ -324,8 +324,7 @@ def test_profile_switch_blocked_by_busy_secondary_slot(monkeypatch: pytest.Monke
         client.portal.call(_hold)  # type: ignore[attr-defined]
         try:
             resp = client.post("/api/profiles/switch", json={"id": "work", "launch": False})
-            assert resp.status_code == 409
-            assert "background sessions" in resp.json()["detail"]
+            assert resp.status_code == 404
         finally:
             client.portal.call(_release)  # type: ignore[attr-defined]
 
@@ -347,9 +346,9 @@ def test_profile_switch_purges_secondary_slots(monkeypatch: pytest.MonkeyPatch) 
 
     with TestClient(srv.app) as client:
         resp = client.post("/api/profiles/switch", json={"id": "work", "launch": False})
-        assert resp.status_code == 200
-    assert pool.get_slot(slot.slot_id) is None
-    assert list(pool.slots) == ["slot_0"]
+        assert resp.status_code == 404
+    assert pool.get_slot(slot.slot_id) is not None
+    assert slot.tab_id == 555
 
 
 # ------------------------------------------------------------- M5 turn/stop all

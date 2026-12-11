@@ -100,7 +100,7 @@ Zero-duplication VT100 Alternate Screen overlay — inspect every step of the cu
 ![Ctrl+T Thinking Trajectory Viewer](docs/images/trace-overlay.svg)
 
 ### 3. On-Demand Companion Mini-Window (`/ui`)
-Opened only when you type `/ui` in the CLI — manage multiple Google accounts, switch models/thinking levels/Chat↔Task mode, monitor official usage & context guard, hot-switch MCP Connectors, and **quick-upload any file by drag/drop, paste, or picker** (images via `@img:` with preview, zip/pdf/docx/xlsx/csv/txt/code via real `@attach:` attachments; multi-select and gallery open supported):
+Opened only when you type `/ui` in the CLI — shows the one logged-in account, switch models/thinking levels/Chat↔Task mode, monitor official usage & context guard, hot-switch MCP Connectors, and **quick-upload any file by drag/drop, paste, or picker** (images via `@img:` with preview, zip/pdf/docx/xlsx/csv/txt/code via real `@attach:` attachments; multi-select and gallery open supported):
 
 <p align="center">
   <img src="docs/images/companion-panel.svg" alt="Companion Control Panel" width="420" />
@@ -285,12 +285,9 @@ Beyond the built-in TUI CLI, the bridge also exposes a **local-only (`127.0.0.1`
 
 ---
 
-## Multi-Account Switching
+## One account only
 
-Each Google account uses an isolated profile folder (`profiles/<id>/`) with independent cookies, MCP bindings, and usage ledgers:
-- **GUI**: Run `/ui` → click **`+ Add`** (e.g. `work`) → select it → click **`Switch`**.
-- **CLI (Windows)**: `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Switch-Profile.ps1 -Profile work -Label "Work Account"`.
-- **CLI (macOS)**: `./scripts/mac/switch-profile.sh --profile work --label "Work Account"`.
+The bridge logs in exactly one Gemini account, the active profile in `config.json`. Adding or switching accounts is not supported. Close any other account window before starting the engine.
 
 ---
 

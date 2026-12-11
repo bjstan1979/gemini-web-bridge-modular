@@ -5,8 +5,7 @@
     [switch]$SkipBrowser,
     [switch]$Minimized,
     [switch]$OffScreen,
-    [switch]$Quiet,
-    [switch]$SwitchAccounts
+    [switch]$Quiet
 )
 
 function Write-Info {
@@ -41,6 +40,11 @@ if ([string]::IsNullOrWhiteSpace($Profile)) {
     } else {
         $Profile = "default"
     }
+}
+$configuredActive = if ($cfg.profiles -and $cfg.profiles.active) { [string]$cfg.profiles.active } else { "default" }
+if ($Profile -ne $configuredActive) {
+    Write-Error "This project only supports one logged-in account ($configuredActive). Refusing to open '$Profile'."
+    exit 1
 }
 
 # Load or generate bridge token (never print token)
@@ -183,7 +187,7 @@ function Get-DedicatedBrowsers {
     # profile, no --load-extension, --app= local UI only). Counting it would make launching the
     # engine right after opening Companion fail as "another account is logged in".
     $excludeRe = if ($ExcludeDir) { [regex]::Escape($ExcludeDir.TrimEnd('\')) + '(?=["\s]|$)' } else { $null }
-    Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" -ErrorAction SilentlyContinue | Where-Object {
+    Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" -ErrorAction Stop | Where-Object {
         if (-not $_.CommandLine) { return $false }
         if ($_.CommandLine -like "*--type=*") { return $false }
         if ($excludeRe -and ($_.CommandLine -imatch $excludeRe)) { return $false }
@@ -194,50 +198,19 @@ function Get-DedicatedBrowsers {
 }
 
 $companionDir = Join-Path $profilesRoot "_companion"
-$runningAll = @(Get-DedicatedBrowsers -RootPrefix $profilesRoot -ExactDir $profileDir -ExcludeDir $companionDir)
-$ownOnly = @(Get-DedicatedBrowsers -RootPrefix "" -ExactDir $profileDir)
-$ownIds = @($ownOnly | ForEach-Object { $_.ProcessId })
-$otherRunning = @($runningAll | Where-Object { $ownIds -notcontains $_.ProcessId })
-if ($otherRunning.Count -gt 0 -and -not $SwitchAccounts) {
-    $pids = ($otherRunning | ForEach-Object { $_.ProcessId }) -join ', '
-    Write-Error "[Engine] Error: another account's browser is already running (PID(s): $pids). Only one Gemini account may be logged in at a time. Close it first, or run Switch-Profile.ps1 to switch accounts safely."
+try {
+    $runningAll = @(Get-DedicatedBrowsers -RootPrefix $profilesRoot -ExactDir $profileDir -ExcludeDir $companionDir)
+    $ownOnly = @(Get-DedicatedBrowsers -RootPrefix "" -ExactDir $profileDir)
+} catch {
+    Write-Error "[Engine] Error: could not query Windows browser processes. Refusing to start. $($_.Exception.Message)"
     exit 1
 }
-if ($otherRunning.Count -gt 0 -and $SwitchAccounts -and $ownOnly.Count -eq 0) {
-    Write-Info "[Engine] Closing the current account's browser before switching to '$Profile'..." "Cyan"
-    $runningAll | ForEach-Object {
-        $proc = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
-        if ($proc) { $proc.CloseMainWindow() | Out-Null }
-    }
-    $deadline = (Get-Date).AddSeconds(10)
-    while ((Get-Date) -lt $deadline) {
-        if (@(Get-DedicatedBrowsers -RootPrefix $profilesRoot -ExactDir $profileDir -ExcludeDir $companionDir).Count -eq 0) { break }
-        Start-Sleep -Milliseconds 200
-    }
-    $left = @(Get-DedicatedBrowsers -RootPrefix $profilesRoot -ExactDir $profileDir -ExcludeDir $companionDir)
-    if ($left.Count -gt 0) {
-        $pids = ($left | ForEach-Object { $_.ProcessId }) -join ', '
-        Write-Error "[Engine] Error: the previous account's browser did not close (PID(s): $pids). Refusing to open a second account."
-        exit 1
-    }
-} elseif ($otherRunning.Count -gt 0 -and $SwitchAccounts -and $ownOnly.Count -gt 0) {
-    Write-Info "[Engine] Closing the other account's browser; '$Profile' is already running..." "Cyan"
-    $otherRunning | ForEach-Object {
-        $proc = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
-        if ($proc) { $proc.CloseMainWindow() | Out-Null }
-    }
-    $deadline = (Get-Date).AddSeconds(10)
-    while ((Get-Date) -lt $deadline) {
-        $still = @(Get-DedicatedBrowsers -RootPrefix $profilesRoot -ExactDir $profileDir -ExcludeDir $companionDir | Where-Object { $ownIds -notcontains $_.ProcessId })
-        if ($still.Count -eq 0) { break }
-        Start-Sleep -Milliseconds 200
-    }
-    $still = @(Get-DedicatedBrowsers -RootPrefix $profilesRoot -ExactDir $profileDir -ExcludeDir $companionDir | Where-Object { $ownIds -notcontains $_.ProcessId })
-    if ($still.Count -gt 0) {
-        $pids = ($still | ForEach-Object { $_.ProcessId }) -join ', '
-        Write-Error "[Engine] Error: the other account's browser did not close (PID(s): $pids). Refusing to leave two accounts up."
-        exit 1
-    }
+$ownIds = @($ownOnly | ForEach-Object { $_.ProcessId })
+$otherRunning = @($runningAll | Where-Object { $ownIds -notcontains $_.ProcessId })
+if ($otherRunning.Count -gt 0) {
+    $pids = ($otherRunning | ForEach-Object { $_.ProcessId }) -join ', '
+    Write-Error "[Engine] Error: another account's browser is already running (PID(s): $pids). Only one Gemini account may be logged in. Close that window first."
+    exit 1
 }
 if ($ownOnly.Count -gt 0) {
     Write-EngineBootstrap

@@ -3053,139 +3053,6 @@ async def api_update_config(request: Request) -> JSONResponse:
     return JSONResponse(snap)
 
 
-@app.post("/api/profiles/add")
-async def api_add_profile(request: Request) -> JSONResponse:
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid JSON payload.")
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="Expected JSON object.")
-    raw_id = str(body.get("id") or "").strip()
-    label = str(body.get("label") or raw_id).strip()
-    if not raw_id or not re.match(r"^[a-zA-Z0-9_-]{1,32}$", raw_id):
-        raise HTTPException(status_code=400, detail="Profile ID must match ^[a-zA-Z0-9_-]{1,32}$.")
-
-    profiles = state.config.setdefault("profiles", {"root_dir": str(PROFILES_DIR), "active": "default", "items": {}})
-    items = profiles.setdefault("items", {})
-    items[raw_id] = {
-        "label": label or raw_id,
-    }
-    (PROFILES_DIR / raw_id).mkdir(parents=True, exist_ok=True)
-    save_config(state.config)
-    snap = state.snapshot()
-    await state.broadcast_companion({"type": "STATE", "state": snap})
-    return JSONResponse(snap)
-
-
-@app.post("/api/profiles/switch")
-async def api_switch_profile(request: Request) -> JSONResponse:
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid JSON payload.")
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="Expected JSON object.")
-    profile_id = str(body.get("id") or "").strip()
-    launch_browser = bool(body.get("launch", True))
-    state.slot_pool.sync_primary_refs(state.turn_lock, state.session)
-    if state.turn_lock.locked():
-        raise HTTPException(status_code=409, detail="Wait for the current response before switching accounts.")
-    # Busy secondary slots are still driving tabs of the *old* account, so the switch must not
-    # pretend it succeeded while they keep generating in the previous profile.
-    if state.slot_pool.any_busy():
-        raise HTTPException(
-            status_code=409,
-            detail="Wait for all background sessions to finish before switching accounts.",
-        )
-    profiles = state.config.get("profiles") or {}
-    items = profiles.get("items") or {}
-    if profile_id not in items:
-        raise HTTPException(status_code=404, detail=f"Unknown profile '{profile_id}'.")
-
-    from bridge import wsl_proc
-
-    def _switch_argv() -> Optional[List[str]]:
-        if sys.platform == "darwin":
-            script = PROJECT_ROOT / "scripts" / "mac" / "switch-profile.sh"
-            if script.exists():
-                return ["bash", str(script), "--profile", profile_id, "--skip-config-write"]
-        elif wsl_proc.is_wsl():
-            script = PROJECT_ROOT / "scripts" / "wsl" / "switch-profile.sh"
-            if script.exists():
-                return ["bash", str(script), "--profile", profile_id, "--skip-config-write"]
-        elif os.name == "nt":
-            script = PROJECT_ROOT / "scripts" / "Switch-Profile.ps1"
-            if script.exists():
-                return [
-                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                    "-File", str(script), "-Profile", profile_id, "-SkipConfigWrite",
-                ]
-        return None
-
-    launched = False
-    switching = profile_id != state.active_profile_id()
-    # A launch is not successful just because Popen returned. Wait for the script. If it fails,
-    # leave the active profile and the current extension exactly as they were.
-    if launch_browser and switching:
-        argv = _switch_argv()
-        if argv:
-            try:
-                proc = await asyncio.to_thread(
-                    subprocess.run,
-                    argv,
-                    cwd=str(PROJECT_ROOT),
-                    capture_output=True,
-                    text=True,
-                    timeout=45,
-                )
-            except subprocess.TimeoutExpired:
-                raise HTTPException(
-                    status_code=504,
-                    detail="Account switch did not finish within 45s. The active account was not changed.",
-                )
-            except Exception as exc:
-                raise HTTPException(status_code=500, detail=f"Failed to run account switch: {exc}")
-            if proc.returncode != 0:
-                detail = (proc.stderr or proc.stdout or "switch script failed").strip()[:500]
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Account switch refused: {detail}",
-                )
-            launched = True
-
-    if switching:
-        state.session = SessionMetrics()
-        dropped = state.slot_pool.purge_secondary_slots()
-        if dropped:
-            logger.info("Dropped %d secondary slot(s) on profile switch: %s", len(dropped), ",".join(dropped))
-        evicted_ids = list(state.extensions)
-        for old_id in evicted_ids:
-            old_conn = state.extensions.pop(old_id, None)
-            if old_conn is None:
-                continue
-            logger.warning(
-                "Profile switch: disconnecting extension client_id=%s (profile_id=%s)",
-                old_conn.client_id, old_conn.profile_id,
-            )
-            for req_id, owner_id in list(state.pending_request_owners.items()):
-                if owner_id == old_id:
-                    fut = state.pending_requests.get(req_id)
-                    if fut is not None and not fut.done():
-                        fut.set_exception(ConnectionError("Account switched"))
-            try:
-                await old_conn.ws.close(code=4004, reason="Account switched; only one account is allowed.")
-            except Exception as exc:
-                logger.debug("Failed to close extension on profile switch: %s", exc)
-    profiles["active"] = profile_id
-    state.config["profiles"] = profiles
-    (PROFILES_DIR / profile_id).mkdir(parents=True, exist_ok=True)
-    save_config(state.config)
-
-    snap = state.snapshot()
-    await state.broadcast_companion({"type": "STATE", "state": snap})
-    return JSONResponse({"ok": True, "launched": launched, "state": snap})
-
 
 @app.post("/api/models/list")
 async def api_list_models() -> JSONResponse:
@@ -3630,6 +3497,42 @@ def _norm_win_path(raw: str) -> str:
     return cleaned.rstrip("\\").lower()
 
 
+_USER_DATA_DIR_SWITCHES = ("--user-data-dir", "-user-data-dir", "/user-data-dir")
+
+
+def _pin_user_data_dir(args: List[str], profile_dir: str) -> List[str]:
+    """Keep every non-profile flag, and force exactly one user-data-dir: ``profile_dir``.
+
+    Chromium accepts ``--user-data-dir=PATH``, a following argument, and the Windows
+    ``-`` / ``/`` spellings. Checking only the equals form let a caller omit the flag
+    (opening the user's own Chrome profile) or point another spelling at a second account.
+    """
+    kept: List[str] = []
+    named: List[str] = []
+    index = 0
+    while index < len(args):
+        token = args[index]
+        low = token.lower()
+        switch = next((name for name in _USER_DATA_DIR_SWITCHES if low == name or low.startswith(name + "=")), "")
+        if not switch:
+            kept.append(token)
+            index += 1
+            continue
+        if low.startswith(switch + "="):
+            named.append(token.split("=", 1)[1].strip().strip('"'))
+            index += 1
+            continue
+        if index + 1 >= len(args):
+            raise HTTPException(status_code=400, detail="--user-data-dir is missing its path.")
+        named.append(args[index + 1].strip().strip('"'))
+        index += 2
+    expected = _norm_win_path(profile_dir)
+    for path in named:
+        if _norm_win_path(path) != expected:
+            raise HTTPException(status_code=400, detail="--user-data-dir must match profile_dir.")
+    return [*kept, f"--user-data-dir={profile_dir}"]
+
+
 def _is_win_subpath(child: str, parent: str) -> bool:
     if not child or not parent:
         return False
@@ -3691,16 +3594,25 @@ def _validate_wsl_win_op(body: Dict[str, Any], wsl_proc_mod: Any) -> Dict[str, A
         expected_root = wsl_proc_mod.resolve_wsl_windows_profiles_root(PROJECT_ROOT, configured_root)
         if not pdir or not _is_win_subpath(pdir, expected_root):
             raise HTTPException(status_code=400, detail="profile_dir must stay within the configured profiles root.")
+        from bridge.single_account import COMPANION_PROFILE_ID
+
+        active_dir = wsl_proc_mod.resolve_wsl_windows_profile_dir(
+            PROJECT_ROOT, state.active_profile_id(), configured_root
+        )
+        companion_dir = wsl_proc_mod.resolve_wsl_windows_profile_dir(
+            PROJECT_ROOT, COMPANION_PROFILE_ID, configured_root
+        )
+        allowed = {_norm_win_path(active_dir), _norm_win_path(companion_dir)}
+        if _norm_win_path(pdir) not in allowed:
+            raise HTTPException(
+                status_code=403,
+                detail="launch_browser may only open the single active account or the Companion window.",
+            )
         raw_args = body.get("args")
         if raw_args is None:
             args_list: List[str] = []
         elif isinstance(raw_args, list) and all(isinstance(a, str) for a in raw_args):
-            args_list = list(raw_args)
-            for a in args_list:
-                if a.lower().startswith("--user-data-dir="):
-                    udd = a.split("=", 1)[1].strip()
-                    if _norm_win_path(udd) != _norm_win_path(pdir):
-                        raise HTTPException(status_code=400, detail="--user-data-dir must match profile_dir.")
+            args_list = _pin_user_data_dir(list(raw_args), pdir)
         else:
             raise HTTPException(status_code=400, detail="args must be a list of strings.")
         return {

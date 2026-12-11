@@ -165,6 +165,77 @@ def test_wsl_win_op_rejects_arbitrary_exec_and_cross_profile_stop(
     assert len(forwarded) == 4
 
 
+def test_launch_browser_pins_user_data_dir_against_alternate_spellings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Omitting the flag, or using another spelling, must not open a second account."""
+    profiles_root = r"C:\Users\Alice\AppData\Local\gemini-web-bridge-cli\profiles\proj123"
+    allowed = profiles_root + r"\default"
+    monkeypatch.setattr(wsl_proc, "is_wsl", lambda: True)
+    monkeypatch.setattr(wsl_proc, "resolve_wsl_windows_profiles_root", lambda _root, _cfg="": profiles_root)
+    monkeypatch.setattr(
+        wsl_proc,
+        "resolve_wsl_windows_profile_dir",
+        lambda _root, pid, _cfg="": profiles_root + "\\" + pid,
+    )
+    monkeypatch.setattr(
+        srv.state,
+        "config",
+        {**srv.state.config, "profiles": {"active": "default", "items": {"default": {}}}},
+    )
+    forwarded: list[dict] = []
+    monkeypatch.setattr(
+        wsl_proc.get_win_worker(),
+        "request",
+        lambda payload: forwarded.append(payload) or {"ok": True},
+    )
+    headers = {"x-goog-api-key": srv.state.token}
+    exe = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+    with TestClient(srv.app) as client:
+        omitted = client.post(
+            "/api/wsl/win-op",
+            json={"op": "launch_browser", "exe": exe, "profile_dir": allowed, "args": ["--no-first-run"]},
+            headers=headers,
+        )
+        spaced = client.post(
+            "/api/wsl/win-op",
+            json={
+                "op": "launch_browser",
+                "exe": exe,
+                "profile_dir": allowed,
+                "args": ["--user-data-dir", r"C:\Users\Alice\evil"],
+            },
+            headers=headers,
+        )
+        slashed = client.post(
+            "/api/wsl/win-op",
+            json={
+                "op": "launch_browser",
+                "exe": exe,
+                "profile_dir": allowed,
+                "args": [r"/user-data-dir=C:\Users\Alice\evil"],
+            },
+            headers=headers,
+        )
+        dashed = client.post(
+            "/api/wsl/win-op",
+            json={
+                "op": "launch_browser",
+                "exe": exe,
+                "profile_dir": allowed,
+                "args": [r"-user-data-dir=C:\Users\Alice\evil"],
+            },
+            headers=headers,
+        )
+    assert omitted.status_code == 200, omitted.text
+    assert forwarded[0]["args"][-1] == f"--user-data-dir={allowed}"
+    assert all("evil" not in arg.lower() for arg in forwarded[0]["args"])
+    assert spaced.status_code == 400
+    assert slashed.status_code == 400
+    assert dashed.status_code == 400
+    assert len(forwarded) == 1
+
+
 # ---------------------------------------------------------------------------
 # 2. Empty POST body (Content-Length: 0) & api_new_chat failure preservation
 # ---------------------------------------------------------------------------

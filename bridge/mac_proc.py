@@ -96,8 +96,12 @@ def list_macos_browser_pids(
     *,
     profile_dir: Optional[Path] = None,
     profiles_root: Optional[Path] = None,
-) -> List[int]:
-    """Query live processes via `ps` and return matching isolated browser main PIDs."""
+) -> Optional[List[int]]:
+    """Query live processes via `ps` and return matching isolated browser main PIDs.
+
+    ``[]`` means `ps` succeeded and nothing matched. ``None`` means `ps` failed, which must
+    not be treated as "no browser is running".
+    """
     try:
         proc = subprocess.run(
             ["ps", "-ax", "-o", "pid=,command="],
@@ -106,7 +110,9 @@ def list_macos_browser_pids(
             timeout=5,
         )
     except Exception:
-        return []
+        return None
+    if proc.returncode != 0:
+        return None
     return find_browser_pids_from_ps(
         proc.stdout or "",
         profile_dir=profile_dir,
@@ -275,6 +281,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             profile_dir=Path(args.profile_dir) if args.profile_dir else None,
             profiles_root=Path(args.profiles_root) if args.profiles_root else None,
         )
+        if pids is None:
+            return 1
         if pids:
             print(" ".join(str(p) for p in pids))
         return 0

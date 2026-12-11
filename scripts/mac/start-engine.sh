@@ -11,7 +11,6 @@ SKIP_BROWSER=0
 MINIMIZED=0
 OFF_SCREEN=0
 QUIET=0
-SWITCH_ACCOUNTS=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -37,10 +36,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --quiet)
       QUIET=1
-      shift
-      ;;
-    --switch-accounts)
-      SWITCH_ACCOUNTS=1
       shift
       ;;
     *)
@@ -111,6 +106,10 @@ PROFILES_ROOT="$(printf '%s\n' "$CFG_OUTPUT" | sed -n '4p')"
 
 if [[ -z "$PROFILE" ]]; then
   PROFILE="${CFG_ACTIVE_PROFILE:-default}"
+fi
+if [[ "$PROFILE" != "${CFG_ACTIVE_PROFILE:-default}" ]]; then
+  echo "[Engine] Error: this project only supports one logged-in account (${CFG_ACTIVE_PROFILE:-default}). Refusing to open '$PROFILE'." >&2
+  exit 1
 fi
 
 # Load or generate bridge token (never print token)
@@ -262,7 +261,16 @@ EXT_DIR="$ROOT/extension"
 # first; both windows then shared one bridge-bootstrap.js, so the older window's extension
 # reconnected claiming the newer profileId while still driving the older account's cookies.
 find_pids() {
-  PYTHONPATH="$ROOT" "$VENV_PYTHON" -m bridge.mac_proc find-browser-pids "$@" 2>/dev/null || true
+  local out rc
+  set +e
+  out="$(PYTHONPATH="$ROOT" "$VENV_PYTHON" -m bridge.mac_proc find-browser-pids "$@" 2>/dev/null)"
+  rc=$?
+  set -e
+  if [[ "$rc" -ne 0 ]]; then
+    echo "[Engine] Error: could not check whether another account is running. Refusing to start." >&2
+    exit 1
+  fi
+  printf '%s\n' "$out"
 }
 
 # The Companion mini-window uses its own throwaway profile under the profiles root, with no
@@ -301,81 +309,16 @@ for pid in $ALL_PIDS; do
 done
 OTHER_PIDS="${OTHER_PIDS# }"
 
-if [[ -n "$OTHER_PIDS" && "$SWITCH_ACCOUNTS" -eq 0 ]]; then
+if [[ -n "$OTHER_PIDS" ]]; then
   echo "[Engine] Error: another account's browser is already running (PID(s): $(echo $OTHER_PIDS))." >&2
-  echo "[Engine] Only one Gemini account may be logged in at a time." >&2
-  echo "[Engine] Close it first, or run switch-profile.sh --profile '$PROFILE' to switch accounts safely." >&2
+  echo "[Engine] Only one Gemini account may be logged in. Close that window first." >&2
   exit 1
 fi
 
-if [[ -n "$RUNNING_PIDS" ]]; then
-  if [[ -n "$OWN_PIDS" && -z "$OTHER_PIDS" ]]; then
-    write_bootstrap
-    log_info "[Engine] Browser profile '$PROFILE' is already running (skipping duplicate launch)."
-    exit 0
-  fi
-  KEEP_OWN=0
-  if [[ -n "$OWN_PIDS" && -n "$OTHER_PIDS" && "$SWITCH_ACCOUNTS" -eq 1 ]]; then
-    KEEP_OWN=1
-    log_info "[Engine] Closing the other account's browser; '$PROFILE' is already running..."
-    for pid in $OTHER_PIDS; do
-      kill "$pid" 2>/dev/null || true
-    done
-  elif [[ "$SWITCH_ACCOUNTS" -eq 0 ]]; then
-    echo "[Engine] Error: another account's browser is already running (PID(s): $(echo $ALL_PIDS))." >&2
-    echo "[Engine] Only one Gemini account may be logged in at a time." >&2
-    echo "[Engine] Close it first, or run switch-profile.sh --profile '$PROFILE' to switch accounts safely." >&2
-    exit 1
-  else
-    log_info "[Engine] Closing the current account's browser before switching to '$PROFILE'..."
-    for pid in $ALL_PIDS $OWN_PIDS; do
-      kill "$pid" 2>/dev/null || true
-    done
-  fi
-  # Wait for the windows we intended to close. Keeping this profile's window must not
-  # look like a failed close.
-  for _ in $(seq 1 50); do
-    LEFT="$(minus_companion "$(find_pids --profiles-root "$PROFILES_ROOT")")"
-    if [[ "$KEEP_OWN" -eq 1 ]]; then
-      LEFT_OTHER=""
-      for pid in $LEFT; do
-        skip=0
-        for opid in $OWN_PIDS; do
-          [[ "$pid" == "$opid" ]] && skip=1 && break
-        done
-        [[ "$skip" -eq 0 ]] && LEFT_OTHER="${LEFT_OTHER} ${pid}"
-      done
-      [[ -z "${LEFT_OTHER# }" ]] && break
-    else
-      [[ -z "$LEFT" ]] && break
-    fi
-    sleep 0.2
-  done
-  LEFT="$(minus_companion "$(find_pids --profiles-root "$PROFILES_ROOT")")"
-  LEFT_OWN="$(find_pids --profile-dir "$PROFILE_DIR")"
-  if [[ "$KEEP_OWN" -eq 1 ]]; then
-    LEFT_OTHER=""
-    for pid in $LEFT; do
-      skip=0
-      for opid in $OWN_PIDS; do
-        [[ "$pid" == "$opid" ]] && skip=1 && break
-      done
-      [[ "$skip" -eq 0 ]] && LEFT_OTHER="${LEFT_OTHER} ${pid}"
-    done
-    if [[ -n "${LEFT_OTHER# }" ]]; then
-      echo "[Engine] Error: the other account's browser did not close (PID(s): $(echo $LEFT_OTHER))." >&2
-      echo "[Engine] Refusing to leave two accounts up." >&2
-      exit 1
-    fi
-    write_bootstrap
-    log_info "[Engine] Browser profile '$PROFILE' is already running (skipping duplicate launch)."
-    exit 0
-  fi
-  if [[ -n "$LEFT" || -n "$LEFT_OWN" ]]; then
-    echo "[Engine] Error: the previous account's browser did not close (PID(s): $(echo $LEFT $LEFT_OWN))." >&2
-    echo "[Engine] Refusing to open a second account." >&2
-    exit 1
-  fi
+if [[ -n "$OWN_PIDS" ]]; then
+  write_bootstrap
+  log_info "[Engine] Browser profile '$PROFILE' is already running (skipping duplicate launch)."
+  exit 0
 fi
 
 write_bootstrap

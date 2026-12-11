@@ -15,11 +15,6 @@
       noTab: '未检测到已连接的 https://gemini.google.com 标签页',
       secAccountModel: '账号目录、模型与对话模式',
       lblProfile: '账号',
-      btnSwitch: '切换',
-      btnAdd: '+ 新增',
-      phProfileId: '账号 ID（如 alt1, pro2）',
-      phProfileLabel: '显示名称',
-      btnCreate: '创建',
       lblModel: '模型',
       lblThink: '思考',
       toastThinkSwitched: '已切换思考深度为 ',
@@ -84,16 +79,12 @@
       fileTypeGeneric: '文件',
       copied: '已复制 ',
       copiedUrl: '已复制 file:/// 链接',
-      toastCreatedProfile: '已创建账号目录 ',
-      toastSwitchedProfile: '已切换至账号 ',
-      toastLaunchedBrowser: ' 并拉起浏览器',
       toastModelsRefreshed: '已刷新模型列表',
       toastModelSwitched: '已切换模型为 ',
       toastModeSwitched: '已切换网页模式为 ',
       toastUsageRefreshed: '已同步官方额度',
       toastNewChat: '已开启新对话并清零计数',
       toastHandoffDone: '滚存交接完成！新对话已就绪',
-      toastNeedProfileId: '请输入账号 ID（字母/数字/-/_）',
       toastSelectModel: '请先选择一个模型',
       updateAvailable: (latest, cur) => `✦ 发现新版本 v${latest}（当前 v${cur}）· 在 CLI 输入 /update 安全升级`,
       updateReleaseNotes: '查看更新日志',
@@ -116,11 +107,6 @@
       noTab: 'No active https://gemini.google.com tab connected',
       secAccountModel: 'Account Profile, Model & Mode',
       lblProfile: 'Profile',
-      btnSwitch: 'Switch',
-      btnAdd: '+ Add',
-      phProfileId: 'Profile ID (e.g. alt1, pro2)',
-      phProfileLabel: 'Display label',
-      btnCreate: 'Create',
       lblModel: 'Model',
       lblThink: 'Think',
       toastThinkSwitched: 'Switched thinking level to ',
@@ -185,16 +171,12 @@
       fileTypeGeneric: 'File',
       copied: 'Copied ',
       copiedUrl: 'Copied file:/// link',
-      toastCreatedProfile: 'Created profile ',
-      toastSwitchedProfile: 'Switched to profile ',
-      toastLaunchedBrowser: ' & launched browser',
       toastModelsRefreshed: 'Models refreshed',
       toastModelSwitched: 'Switched model to ',
       toastModeSwitched: 'Switched web mode to ',
       toastUsageRefreshed: 'Official usage refreshed',
       toastNewChat: 'Opened new Gemini chat',
       toastHandoffDone: 'Handoff complete! Fresh chat ready.',
-      toastNeedProfileId: 'Enter a profile ID (letters/numbers/-/_)',
       toastSelectModel: 'Select a model first',
       updateAvailable: (latest, cur) => `✦ New version v${latest} available (current v${cur}) · run /update in CLI`,
       updateReleaseNotes: 'Release notes',
@@ -286,17 +268,13 @@
 
     // Profiles dropdown
     const profCfg = (st.config && st.config.profiles) || { active: 'default', items: {} };
-    const sel = $('profileSelect');
     const items = profCfg.items || {};
     const activeId = profCfg.active || 'default';
-    sel.innerHTML = '';
-    Object.keys(items).forEach((pid) => {
-      const opt = document.createElement('option');
-      opt.value = pid;
-      opt.textContent = `${pid} (${items[pid].label || pid})`;
-      if (pid === activeId) opt.selected = true;
-      sel.appendChild(opt);
-    });
+    const activeItem = items[activeId] || {};
+    const profileLabel = $('profileLabel');
+    if (profileLabel) {
+      profileLabel.textContent = activeItem.label ? `${activeItem.label} (${activeId})` : activeId;
+    }
 
     // Models dropdown
     const modelSel = $('modelSelect');
@@ -573,44 +551,6 @@
     $(id).addEventListener('change', scheduleSaveConfig);
   });
 
-  $('btnToggleAddProfile').onclick = () => $('addProfileBox').classList.toggle('hidden');
-
-  $('btnCreateProfile').onclick = async () => {
-    const id = $('newProfileId').value.trim();
-    if (!id) return showToast(tr('toastNeedProfileId'));
-    try {
-      const st = await api('/api/profiles/add', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          id: id,
-          label: $('newProfileLabel').value.trim() || id,
-        }),
-      });
-      renderState(st);
-      $('newProfileId').value = '';
-      $('newProfileLabel').value = '';
-      $('addProfileBox').classList.add('hidden');
-      showToast(tr('toastCreatedProfile') + id);
-    } catch (err) {
-      showToast(err.message);
-    }
-  };
-
-  $('btnSwitchProfile').onclick = async () => {
-    const id = $('profileSelect').value;
-    try {
-      const res = await api('/api/profiles/switch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: id, launch: true }),
-      });
-      renderState(res.state);
-      showToast(tr('toastSwitchedProfile') + id + (res.launched ? tr('toastLaunchedBrowser') : ''));
-    } catch (err) {
-      showToast(err.message);
-    }
-  };
 
   $('btnRefreshModels').onclick = async () => {
     try {

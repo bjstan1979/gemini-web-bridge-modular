@@ -107,15 +107,9 @@ def test_api_profiles_switch_macos_dispatches_shell_script(tmp_path: Path, monke
 
     with TestClient(srv.app) as client:
         resp = client.post("/api/profiles/switch", json={"id": "work", "launch": True})
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["ok"] is True
-        assert data["launched"] is True
+        assert resp.status_code == 404
 
-    assert len(run_calls) == 1
-    assert run_calls[0]["cmd"] == ["bash", str(script), "--profile", "work", "--skip-config-write"]
-    assert run_calls[0]["kwargs"].get("timeout") == 45
-    assert "creationflags" not in run_calls[0]["kwargs"]
+    assert run_calls == []
 
 
 # ---------------------------------------------------------------------------

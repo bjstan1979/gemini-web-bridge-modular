@@ -1298,8 +1298,12 @@ def find_wsl_windows_browser_pids(
     *,
     profile_dir: Optional[str] = None,
     profiles_root: Optional[str] = None,
-) -> List[int]:
-    """Query Windows host Edge/Chrome main PIDs matching the target profile scope."""
+) -> Optional[List[int]]:
+    """Query Windows host Edge/Chrome main PIDs matching the target profile scope.
+
+    ``[]`` means the query succeeded and found nothing. ``None`` means the query failed,
+    which must not be treated as "no browser is running".
+    """
     if _GLOBAL_WIN_WORKER.is_running():
         resp = _GLOBAL_WIN_WORKER.request(
             {
@@ -1308,7 +1312,7 @@ def find_wsl_windows_browser_pids(
                 "profiles_root": profiles_root or "",
             }
         )
-        if resp and resp.get("ok"):
+        if resp and resp.get("ok") and "pids" in resp:
             return [int(p) for p in (resp.get("pids") or [])]
 
     if profile_dir:
@@ -1320,21 +1324,21 @@ def find_wsl_windows_browser_pids(
         match_expr = f"$targetPrefix = '{escaped}\\'\n"
         filter_cond = "($_.CommandLine.IndexOf($targetPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)"
     else:
-        return []
+        return None
 
     ps_code = (
-        "$ErrorActionPreference = 'SilentlyContinue'\n"
+        "$ErrorActionPreference = 'Stop'\n"
         + match_expr
-        + "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe' OR Name='chrome.exe'\" | Where-Object {\n"
+        + "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe' OR Name='chrome.exe'\" -ErrorAction Stop | Where-Object {\n"
         + f"    $_.CommandLine -and {filter_cond} -and $_.CommandLine -notlike '*--type=*'\n"
         + "} | ForEach-Object { Write-Output $_.ProcessId }\n"
     )
     try:
         proc = _run_win_powershell(ps_code, timeout_s=10)
     except Exception:
-        return []
+        return None
     if not proc or proc.returncode != 0:
-        return []
+        return None
     pids: List[int] = []
     for line in (proc.stdout or "").splitlines():
         s = line.strip()
@@ -1531,6 +1535,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             profile_dir=args.profile_dir or None,
             profiles_root=args.profiles_root or None,
         )
+        if pids is None:
+            return 1
         if pids:
             print(" ".join(str(p) for p in pids))
         return 0

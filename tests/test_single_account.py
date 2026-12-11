@@ -125,8 +125,8 @@ def test_start_engine_refuses_to_open_a_second_account_window(tmp_path, launcher
     )
 
 
-def test_start_engine_closes_the_old_window_when_explicitly_switching(tmp_path, launcher, monkeypatch) -> None:
-    """Switch mode: close the previous account before the new one is launched."""
+def test_start_engine_refuses_instead_of_closing_the_other_account(tmp_path, launcher, monkeypatch) -> None:
+    """A second account window is refused. Nothing is closed and bootstrap is not rewritten."""
     wsl_launcher, wsl_proc, calls, mp = launcher
     root = _make_root(
         tmp_path, active="pro2", items={"default": {"label": "A"}, "pro2": {"label": "B"}}
@@ -141,16 +141,66 @@ def test_start_engine_closes_the_old_window_when_explicitly_switching(tmp_path, 
 
     mp.setattr(wsl_proc, "stop_wsl_windows_browsers", _stop)
 
-    rc = wsl_launcher.cmd_start_engine(root, quiet=True, switch_accounts=True)
+    rc = wsl_launcher.cmd_start_engine(root, quiet=True)
 
-    assert rc == 0
-    # Accounts are closed by their exact --user-data-dir, never by a blanket root sweep
-    # (that would also kill the Companion window).
-    assert PROFILES_ROOT_WIN + "\\default" in calls["closed"], calls["closed"]
-    assert PROFILES_ROOT_WIN + "\\_companion" not in calls["closed"], calls["closed"]
-    assert calls["launched"] == [PROFILES_ROOT_WIN + "\\pro2"], "exactly the new profile's window"
-    # Written at most once per phase and always for the new account; never for the old one.
-    assert set(calls["bootstrap"]) == {"pro2"}
+    assert rc != 0
+    assert calls["launched"] == []
+    assert calls["closed"] == []
+    assert calls["bootstrap"] == []
+
+
+def test_start_engine_refuses_when_the_browser_probe_fails(tmp_path, launcher, monkeypatch) -> None:
+    """A failed process query is not the same as 'no window is open'."""
+    wsl_launcher, wsl_proc, calls, mp = launcher
+    root = _make_root(tmp_path, active="pro2", items={"pro2": {"label": "B"}})
+    mp.setattr(wsl_launcher, "_win_op", lambda *a, **k: None)
+    mp.setattr(wsl_proc, "find_wsl_windows_browser_pids", lambda **k: None)
+
+    rc = wsl_launcher.cmd_start_engine(root, quiet=True)
+
+    assert rc != 0
+    assert calls["bootstrap"] == []
+    assert calls["launched"] == []
+
+
+def test_launch_all_refuses_when_the_browser_probe_fails(tmp_path, launcher, monkeypatch) -> None:
+    wsl_launcher, wsl_proc, calls, mp = launcher
+    root = _make_root(tmp_path, active="pro2", items={"pro2": {"label": "B"}})
+    mp.setattr(wsl_launcher, "_win_op", lambda *a, **k: None)
+    mp.setattr(wsl_proc, "find_wsl_windows_browser_pids", lambda **k: None)
+
+    rc = wsl_launcher.cmd_launch_all(root, no_companion=True)
+
+    assert rc != 0
+    assert calls["bootstrap"] == []
+    assert calls["launched"] == []
+
+
+def test_start_engine_still_launches_when_the_probe_succeeds_empty(tmp_path, launcher) -> None:
+    """A completed query that finds nothing is not a failure."""
+    wsl_launcher, _wsl_proc, calls, _mp = launcher
+    root = _make_root(tmp_path, active="pro2", items={"pro2": {"label": "B"}})
+
+    rc = wsl_launcher.cmd_start_engine(root, quiet=True)
+
+    assert rc == 0, "a successful empty scan must not block the only account"
+    assert calls["launched"] == [PROFILES_ROOT_WIN + "\\pro2"]
+    assert calls["bootstrap"] == ["pro2"]
+
+
+def test_launch_all_does_not_rewrite_bootstrap_while_another_account_is_up(tmp_path, launcher) -> None:
+    """launch-all used to write the shared identity file before start-engine could refuse."""
+    wsl_launcher, _wsl_proc, calls, _mp = launcher
+    root = _make_root(
+        tmp_path, active="pro2", items={"default": {"label": "A"}, "pro2": {"label": "B"}}
+    )
+    _fake_pids(calls, {PROFILES_ROOT_WIN: [4242]})
+
+    rc = wsl_launcher.cmd_launch_all(root, no_companion=True)
+
+    assert rc != 0
+    assert calls["bootstrap"] == []
+    assert calls["launched"] == []
 
 
 def test_start_engine_refuses_when_the_requested_account_and_another_are_both_up(tmp_path, launcher) -> None:
@@ -216,10 +266,9 @@ def test_bootstrap_profile_id_must_match_the_running_window(tmp_path, launcher, 
         lambda profiles_root: calls["closed"].append(profiles_root) or [],
     )
 
-    rc = wsl_launcher.cmd_start_engine(root, quiet=True, switch_accounts=True)
+    rc = wsl_launcher.cmd_start_engine(root, quiet=True)
 
     assert rc == 0
-    # Written at most once per phase and always for the new account; never for the old one.
     assert set(calls["bootstrap"]) == {"pro2"}
     assert calls["launched"] == [PROFILES_ROOT_WIN + "\\pro2"]
 
@@ -315,8 +364,8 @@ def test_launcher_script_checks_the_whole_profiles_root(rel_path: str) -> None:
     assert has_root_scan, (
         f"{rel_path} must scan the profiles root, otherwise other accounts are invisible to it"
     )
-    assert "switch_accounts" in src or "SwitchAccounts" in src or "SWITCH_ACCOUNTS" in src, (
-        f"{rel_path} must offer an explicit switch mode that closes the previous account first"
+    assert "switch-accounts" not in src and "SwitchAccounts" not in src, (
+        f"{rel_path} must not offer an account switch"
     )
 
 
@@ -327,16 +376,12 @@ def test_launcher_script_checks_the_whole_profiles_root(rel_path: str) -> None:
         "scripts/wsl/switch-profile.sh",
     ],
 )
-def test_switch_profile_scripts_request_a_safe_switch(rel_path: str) -> None:
-    src = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
-    assert "--switch-accounts" in src, (
-        f"{rel_path} must ask start-engine to close the previous account before launching"
-    )
+def test_switch_profile_scripts_are_gone(rel_path: str) -> None:
+    assert not (REPO_ROOT / rel_path).exists(), rel_path
 
 
-def test_switch_profile_ps1_requests_a_safe_switch() -> None:
-    src = (REPO_ROOT / "scripts" / "Switch-Profile.ps1").read_text(encoding="utf-8")
-    assert "-SwitchAccounts" in src
+def test_switch_profile_ps1_is_gone() -> None:
+    assert not (REPO_ROOT / "scripts" / "Switch-Profile.ps1").exists()
 
 
 _SINGLE_ACCOUNT_JS_PROBE = r"""
@@ -488,6 +533,9 @@ for a in args:
         scope = "root:" + a
     prev = a
 
+if os.environ.get("FAKE_PROBE_FAIL") == "1":
+    sys.exit(1)
+
 log_path = os.environ.get("FAKE_PROBE_LOG")
 if log_path:
     with open(log_path, "a", encoding="utf-8") as fh:
@@ -615,11 +663,11 @@ def test_mac_launcher_refuses_a_second_account(mac_harness) -> None:
     try:
         profiles_root = str(mac_harness["profiles_root"])
         res = mac_harness["run"](
-            ["--profile", "pro2"],
+            ["--profile", "default"],
             {"FAKE_RUNNING_SCOPE": f"root:{profiles_root}", "FAKE_RUNNING_PIDS": str(decoy.pid)},
         )
         assert res.returncode == 1, f"expected refusal\n{res.stdout}\n{res.stderr}"
-        assert "Only one Gemini account" in res.stderr
+        assert "another account" in res.stderr.lower() or "Only one Gemini account" in res.stderr
         assert not mac_harness["launched"].exists() or not mac_harness["launched"].read_text().strip(), (
             "a second account's browser was launched"
         )
@@ -652,7 +700,7 @@ def test_mac_launcher_skips_when_the_same_account_is_running(mac_harness) -> Non
 
 
 def test_mac_launcher_switch_mode_closes_the_other_account_first(mac_harness) -> None:
-    """Switch mode must kill the other account, wait for it to die, then open the new one."""
+    """A request to open a different account is refused; the other window stays up."""
     # A process that ignores SIGTERM, like a real browser finishing its shutdown, so the launcher's
     # wait loop has to actually observe the exit rather than assume it.
     decoy = subprocess.Popen(
@@ -664,20 +712,15 @@ def test_mac_launcher_switch_mode_closes_the_other_account_first(mac_harness) ->
     try:
         profiles_root = str(mac_harness["profiles_root"])
         res = mac_harness["run"](
-            ["--profile", "pro2", "--switch-accounts"],
+            ["--profile", "pro2"],
             {"FAKE_RUNNING_SCOPE": f"root:{profiles_root}", "FAKE_RUNNING_PIDS": str(decoy.pid)},
         )
-        assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
-        assert "Closing the current account's browser" in res.stdout
-        assert decoy.poll() is not None, "the previous account's browser was not closed"
-        # The browser is started with nohup in the background, so give it a moment to record argv.
+        assert res.returncode == 1, f"{res.stdout}\n{res.stderr}"
+        assert "only supports one logged-in account" in res.stderr
+        assert decoy.poll() is None, "refusing a second account must not kill the running window"
         log = mac_harness["launched"]
-        for _ in range(50):
-            if log.exists() and log.read_text().strip():
-                break
-            time.sleep(0.1)
         launched = log.read_text() if log.exists() else ""
-        assert "--user-data-dir=" in launched and "pro2" in launched, launched
+        assert "pro2" not in launched
     finally:
         decoy.terminate()
         try:
@@ -686,8 +729,18 @@ def test_mac_launcher_switch_mode_closes_the_other_account_first(mac_harness) ->
             decoy.kill()
 
 
+def test_mac_launcher_refuses_when_the_process_probe_fails(mac_harness) -> None:
+    res = mac_harness["run"](["--profile", "default"], {"FAKE_PROBE_FAIL": "1"})
+    assert res.returncode == 1, f"{res.stdout}\n{res.stderr}"
+    assert "could not check whether another account is running" in res.stderr
+    launched = mac_harness["launched"]
+    assert not launched.exists() or not launched.read_text()
+    bootstrap = mac_harness["root"] / "extension" / "src" / "shared" / "bridge-bootstrap.js"
+    assert not bootstrap.exists()
+
+
 def test_mac_launcher_queries_both_scopes(mac_harness) -> None:
-    mac_harness["run"](["--profile", "pro2"])
+    mac_harness["run"](["--profile", "default"])
     log = mac_harness["probe_log"].read_text()
     assert "root:" in log, f"profiles root was never probed:\n{log}"
     assert "dir:" in log, f"exact profile dir was never probed:\n{log}"
@@ -743,6 +796,14 @@ $p2Scan   = @(Get-DedicatedBrowsers -RootPrefix '' -ExactDir 'C:\profiles\pro2')
 $noCompanion = @(Get-DedicatedBrowsers -RootPrefix 'C:\profiles' -ExactDir '' -ExcludeDir 'C:\profiles\_companion')
 $onlyCompanion = @(Get-DedicatedBrowsers -RootPrefix '' -ExactDir 'C:\profiles\_companion' -ExcludeDir 'C:\profiles\_companion')
 
+function Get-CimInstance { throw 'cim-down' }
+$cimFailRaised = $false
+try {
+    Get-DedicatedBrowsers -RootPrefix 'C:\profiles' -ExactDir '' | Out-Null
+} catch {
+    $cimFailRaised = $true
+}
+
 $result = [ordered]@{
     rootCount = $rootScan.Count
     rootPids  = @($rootScan | ForEach-Object { $_.ProcessId })
@@ -753,6 +814,7 @@ $result = [ordered]@{
     noCompanionCount = $noCompanion.Count
     noCompanionPids  = @($noCompanion | ForEach-Object { $_.ProcessId })
     onlyCompanionExcluded = $onlyCompanion.Count
+    cimFailRaised = $cimFailRaised
 }
 Write-Output ('PROBE ' + ($result | ConvertTo-Json -Compress))
 """
@@ -814,6 +876,10 @@ def test_powershell_launcher_classifies_account_windows(tmp_path: Path) -> None:
     # Exact scans resolve to precisely one window each.
     assert r["ownCount"] == 1 and r["ownPids"] == [1001], r
     assert r["p2Count"] == 1 and r["p2Pids"] == [1002], r
+    assert r["cimFailRaised"] is True, r
+    src = (REPO_ROOT / "scripts" / "Start-Engine.ps1").read_text(encoding="utf-8")
+    guard = src.index("could not query Windows browser processes")
+    assert src.index("Write-EngineBootstrap", guard) > guard
 
 
 def test_companion_window_does_not_count_as_another_account(tmp_path, launcher) -> None:
@@ -897,10 +963,10 @@ def test_profile_switch_disconnects_the_previous_extension(monkeypatch) -> None:
             json={"id": "pro2", "launch": False},
             headers={"x-goog-api-key": srv.state.token},
         )
-        assert resp.status_code == 200, resp.text
+        assert resp.status_code == 404, resp.text
 
-    assert "ext_old" not in srv.state.extensions, "the old account's extension must be dropped"
-    assert closed and closed[0][0] == 4004, f"expected a 4004 close, got {closed}"
+    assert "ext_old" in srv.state.extensions, "a refused switch must not drop the current account"
+    assert closed == []
 
     # Restore for other tests.
     monkeypatch.setitem(srv.state.config["profiles"], "active", "default")

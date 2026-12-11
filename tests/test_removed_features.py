@@ -63,10 +63,12 @@ def test_config_patch_accepts_extra_prefix_not_mcp_prefix() -> None:
     assert "extra_prefix" in src
 
 
-def test_add_profile_no_longer_writes_mcp_fields() -> None:
-    src = inspect.getsource(srv.api_add_profile)
-    assert "mcp_app_name" not in src
-    assert "chip_query" not in src
+def test_add_profile_endpoint_is_gone() -> None:
+    assert not hasattr(srv, "api_add_profile")
+    assert not hasattr(srv, "api_switch_profile")
+    src = _read(SERVER_PY)
+    assert "/api/profiles/add" not in src
+    assert "/api/profiles/switch" not in src
 
 
 def test_content_script_has_no_chip_injection() -> None:

@@ -30,9 +30,9 @@ def test_busy_account_switch_and_untrusted_browser_origins_blocked(monkeypatch):
     monkeypatch.setattr(server.state, "config", config)
     monkeypatch.setattr(server.state, "turn_lock", SimpleNamespace(locked=lambda: True))
     with TestClient(server.app) as client:
-        # Busy turn_lock blocks profile switch with 409
+        # Account switch no longer exists.
         r = client.post("/api/profiles/switch", json={"id": "work", "launch": False})
-        assert r.status_code == 409
+        assert r.status_code == 404
         assert config["profiles"]["active"] == "default"
 
         # Untrusted Origin blocked with 403 on /api/*
@@ -43,13 +43,13 @@ def test_busy_account_switch_and_untrusted_browser_origins_blocked(monkeypatch):
         )
         assert r.status_code == 403
 
-        # Trusted Companion UI origin passes Origin check (hits 409 due to turn_lock)
+        # Trusted Companion UI origin passes Origin check, then the removed route is 404.
         r = client.post(
             "/api/profiles/switch",
             headers={"origin": "http://127.0.0.1:18765"},
             json={"id": "work", "launch": False},
         )
-        assert r.status_code == 409
+        assert r.status_code == 404
 
         # Untrusted Origin blocked on /ws/companion
         with pytest.raises(WebSocketDisconnect):
@@ -71,11 +71,11 @@ def test_profile_switch_resets_session_metrics(monkeypatch, tmp_path):
 
     with TestClient(server.app) as client:
         r = client.post("/api/profiles/switch", json={"id": "work", "launch": False})
-        assert r.status_code == 200
-        assert config["profiles"]["active"] == "work"
-        assert server.state.session.pending_handoff_brief == ""
-        assert server.state.session.last_failed_prompt == ""
-        assert server.state.session.turn_count == 0
+        assert r.status_code == 404
+        assert config["profiles"]["active"] == "default"
+        assert server.state.session.pending_handoff_brief == "sensitive brief from default"
+        assert server.state.session.last_failed_prompt == "secret prompt"
+        assert server.state.session.turn_count == 5
 
 
 def test_failed_new_chat_stops_before_sending_prompt(monkeypatch):

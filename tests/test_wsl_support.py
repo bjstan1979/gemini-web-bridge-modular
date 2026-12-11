@@ -428,13 +428,9 @@ def test_api_profiles_switch_wsl_dispatches_shell_script(tmp_path: Path, monkeyp
 
     with TestClient(srv.app) as client:
         resp = client.post("/api/profiles/switch", json={"id": "work", "launch": True})
-        assert resp.status_code == 200
-        assert resp.json()["ok"] is True
-        assert resp.json()["launched"] is True
+        assert resp.status_code == 404
 
-    assert len(run_calls) == 1
-    assert run_calls[0]["cmd"] == ["bash", str(script), "--profile", "work", "--skip-config-write"]
-    assert run_calls[0]["kwargs"].get("timeout") == 45
+    assert run_calls == []
 
 
 def test_api_browser_visibility_and_wsl_win_op(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -650,6 +646,7 @@ def test_wsl_pid_zombie_detection_and_launch_all_sigint_deferral(tmp_path: Path,
 
     monkeypatch.setattr(wsl_launcher, "_ensure_bootstrap_js", lambda *_a, **_kw: None)
     monkeypatch.setattr(wsl_launcher, "ensure_bridge_running", lambda *_a, **_kw: {"ok": True, "extension_connected": True})
+    monkeypatch.setattr(wsl_launcher, "_live_account_split", lambda *_a, **_kw: ([], []))
     monkeypatch.setattr(wsl_launcher, "_http_json", lambda *_a, **_kw: {"ok": True})
     monkeypatch.setattr(wsl_launcher, "_resolve_venv_python", lambda _root: sys.executable)
     monkeypatch.setattr(wsl_proc, "resolve_wsl_windows_profile_dir", lambda *_a, **_kw: r"C:\fake\default")
@@ -698,6 +695,7 @@ def test_launch_all_terminates_cli_child_on_sigterm(tmp_path: Path, monkeypatch:
 
     monkeypatch.setattr(wsl_launcher, "_ensure_bootstrap_js", lambda *_a, **_kw: None)
     monkeypatch.setattr(wsl_launcher, "ensure_bridge_running", lambda *_a, **_kw: {"ok": True, "extension_connected": True})
+    monkeypatch.setattr(wsl_launcher, "_live_account_split", lambda *_a, **_kw: ([], []))
     monkeypatch.setattr(wsl_launcher, "_http_json", lambda *_a, **_kw: {"ok": True})
     monkeypatch.setattr(wsl_launcher, "_resolve_venv_python", lambda _root: sys.executable)
     monkeypatch.setattr(wsl_proc, "resolve_wsl_windows_profile_dir", lambda *_a, **_kw: r"C:\fake\default")

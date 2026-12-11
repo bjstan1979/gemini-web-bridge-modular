@@ -520,14 +520,33 @@ def _win_profiles_root(root: Path, configured_root: str = "") -> str:
 COMPANION_PROFILE_ID = "_companion"
 
 
-def _profile_pids(host: str, port: int, root: Path, profile_dir: str) -> List[int]:
-    """Main PIDs whose --user-data-dir is exactly ``profile_dir``."""
+class AccountProbeError(RuntimeError):
+    """The browser-process query failed, so an empty result would be a guess."""
+
+
+def _completed_pids(resp: Optional[Dict[str, Any]]) -> Optional[List[int]]:
+    """Return PIDs only when the worker actually answered. Missing answer is not empty."""
+    if not isinstance(resp, dict) or "pids" not in resp:
+        return None
+    if resp.get("ok") is False:
+        return None
+    return [int(p) for p in (resp.get("pids") or [])]
+
+
+def _profile_pids(host: str, port: int, root: Path, profile_dir: str) -> Optional[List[int]]:
+    """Main PIDs whose --user-data-dir is exactly ``profile_dir``.
+
+    ``[]`` means the query succeeded and that directory has no window. ``None`` means the
+    query failed.
+    """
     if not profile_dir:
-        return []
-    resp = _win_op(host, port, {"op": "find_browser_pids", "profile_dir": profile_dir}, timeout=8.0, root=root)
-    if resp is not None and "pids" in resp:
-        return [int(p) for p in (resp.get("pids") or [])]
-    return [int(p) for p in (wsl_proc.find_wsl_windows_browser_pids(profile_dir=profile_dir) or [])]
+        return None
+    answered = _completed_pids(
+        _win_op(host, port, {"op": "find_browser_pids", "profile_dir": profile_dir}, timeout=8.0, root=root)
+    )
+    if answered is not None:
+        return answered
+    return wsl_proc.find_wsl_windows_browser_pids(profile_dir=profile_dir)
 
 
 def _find_running_account_windows(
@@ -536,67 +555,69 @@ def _find_running_account_windows(
     root: Path,
     profiles_root: str,
     companion_dir: str = "",
-) -> List[int]:
-    """Main PIDs of every dedicated *account* browser under ``profiles_root`` (any profile).
+) -> Optional[List[int]]:
+    """Main PIDs of every dedicated *account* browser under ``profiles_root``.
 
-    This is deliberately *not* scoped to a single ``--user-data-dir``. The single-account rule is
-    enforced here: while any account's window is alive, no other account may be launched.
-
-    The Companion mini-window is excluded: it shares the profiles root but is not an account, and
-    counting it would make launching the engine after opening Companion fail as "another account".
+    ``None`` means the scan failed. A successful scan may still be empty: some hosts keep
+    profiles outside the configured root, so the exact-directory probe is the other half of
+    the union. Companion is excluded; if that exclusion itself cannot be queried, the scan
+    is a failure rather than a guess.
     """
     if not profiles_root:
-        return []
-    resp = _win_op(host, port, {"op": "find_browser_pids", "profiles_root": profiles_root}, timeout=8.0, root=root)
-    pids = resp.get("pids") if resp else None
-    if pids is None:
-        pids = wsl_proc.find_wsl_windows_browser_pids(profiles_root=profiles_root)
-    found = [int(p) for p in (pids or [])]
+        return None
+    answered = _completed_pids(
+        _win_op(host, port, {"op": "find_browser_pids", "profiles_root": profiles_root}, timeout=8.0, root=root)
+    )
+    found = answered if answered is not None else wsl_proc.find_wsl_windows_browser_pids(profiles_root=profiles_root)
+    if found is None:
+        return None
     if found and companion_dir:
-        companion_pids = set(_profile_pids(host, port, root, companion_dir))
-        found = [p for p in found if p not in companion_pids]
+        companion_pids = _profile_pids(host, port, root, companion_dir)
+        if companion_pids is None:
+            return None
+        found = [p for p in found if p not in set(companion_pids)]
     return found
 
 
-def _close_running_account_windows(
+def _live_account_split(
     host: str,
     port: int,
     root: Path,
-    profiles_root: str,
-    companion_dir: str = "",
-    account_dirs: Optional[List[str]] = None,
-) -> List[int]:
-    """Close every *account* browser window so only one account can be authenticated.
+    active_profile: str,
+    configured_root: str,
+) -> Tuple[List[int], List[int]]:
+    """Return ``(own_pids, other_pids)``.
 
-    Closes by exact ``--user-data-dir`` where possible so the Companion mini-window (which shares
-    the profiles root but holds no Google session) is never killed by a prefix sweep.
+    The root scan and the exact ``--user-data-dir`` probe are unioned: either one can
+    legitimately come back empty. Companion is not an account and is excluded.
     """
-    if not profiles_root:
-        return []
+    profiles_root = _win_profiles_root(root, configured_root)
+    own_dir = wsl_proc.resolve_wsl_windows_profile_dir(root, active_profile, configured_root)
+    companion_dir = wsl_proc.resolve_wsl_windows_profile_dir(root, COMPANION_PROFILE_ID, configured_root)
+    root_pids = _find_running_account_windows(host, port, root, profiles_root, companion_dir)
+    own_pids = _profile_pids(host, port, root, own_dir)
+    if root_pids is None or own_pids is None:
+        raise AccountProbeError(
+            "could not query Windows browser processes, so it is not known whether another account is open"
+        )
+    own_set = set(own_pids)
+    other = [pid for pid in sorted(set(root_pids) | own_set) if pid not in own_set]
+    return own_pids, other
 
-    def _stop_scope(payload: Dict[str, Any]) -> List[int]:
-        resp = _win_op(host, port, payload, timeout=15.0, root=root)
-        if resp and resp.get("ok"):
-            return [int(p) for p in (resp.get("pids") or [])]
-        if payload.get("profile_dir"):
-            return [int(p) for p in (wsl_proc.stop_wsl_windows_browsers_by_dir(payload["profile_dir"]) or [])]
-        return [int(p) for p in (wsl_proc.stop_wsl_windows_browsers(profiles_root) or [])]
 
-    closed: List[int] = []
-    for pdir in account_dirs or []:
-        if not pdir or (companion_dir and pdir == companion_dir):
-            continue
-        closed.extend(_stop_scope({"op": "stop_browsers", "profile_dir": pdir}))
-
-    # Anything still alive under the root is an account profile we were not told about; sweep it,
-    # minus the companion window.
-    leftover = _find_running_account_windows(host, port, root, profiles_root, companion_dir)
-    if leftover:
-        closed.extend(_stop_scope({"op": "stop_browsers", "profiles_root": profiles_root}))
-        if companion_dir:
-            kept = set(_profile_pids(host, port, root, companion_dir))
-            closed = [p for p in closed if p not in kept]
-    return closed
+def _account_split_or_refuse(
+    host: str,
+    port: int,
+    root: Path,
+    active_profile: str,
+    configured_root: str,
+) -> Optional[Tuple[List[int], List[int]]]:
+    """Return the split, or ``None`` after printing a refusal. Never guesses from a failed query."""
+    try:
+        return _live_account_split(host, port, root, active_profile, configured_root)
+    except AccountProbeError as exc:
+        print(f"[Engine] Error: {exc}. Refusing to start.", file=sys.stderr)
+        return None
 
 
 def cmd_start_engine(
@@ -609,12 +630,20 @@ def cmd_start_engine(
     off_screen: bool = False,
     quiet: bool = False,
     wait_extension_s: float = 0.0,
-    switch_accounts: bool = False,
 ) -> int:
     cfg = _load_config(root)
     host, port = _get_bridge_endpoint(cfg)
     profiles_cfg = cfg.get("profiles") or {}
-    active_profile = profile or str(profiles_cfg.get("active") or "default")
+    configured_active = str(profiles_cfg.get("active") or "default")
+    requested = (profile or "").strip()
+    if requested and requested != configured_active:
+        print(
+            f"[Engine] Error: this project only supports one logged-in account ({configured_active}). "
+            f"Refusing to open '{requested}'.",
+            file=sys.stderr,
+        )
+        return 1
+    active_profile = configured_active
     configured_root = str(profiles_cfg.get("root_dir") or "").strip()
 
     _require_bridge_health(ensure_bridge_running(root, cfg, quiet=quiet))
@@ -623,14 +652,10 @@ def cmd_start_engine(
         # No browser will be started, so the extension identity must match whatever is already
         # live. Rewriting the shared bootstrap while a *different* account is still up is how the
         # old window later reconnects claiming this profile.
-        profiles_root = _win_profiles_root(root, configured_root)
-        companion_dir = wsl_proc.resolve_wsl_windows_profile_dir(
-            root, COMPANION_PROFILE_ID, configured_root
-        )
-        own_dir = wsl_proc.resolve_wsl_windows_profile_dir(root, active_profile, configured_root)
-        live = _find_running_account_windows(host, port, root, profiles_root, companion_dir)
-        own = set(_profile_pids(host, port, root, own_dir))
-        other = [pid for pid in live if pid not in own]
+        split = _account_split_or_refuse(host, port, root, active_profile, configured_root)
+        if split is None:
+            return 1
+        own_pids, other = split
         if other:
             print(
                 "[Engine] Error: another account's browser is already running "
@@ -639,7 +664,7 @@ def cmd_start_engine(
                 file=sys.stderr,
             )
             return 1
-        if own:
+        if own_pids:
             _ensure_bootstrap_js(root, host, port, active_profile)
         return 0
 
@@ -650,16 +675,7 @@ def cmd_start_engine(
         return 1
     _wsl_exe, browser_win_exe = found_browser
 
-    win_profiles_root = _win_profiles_root(root, configured_root)
     win_profile_dir = wsl_proc.resolve_wsl_windows_profile_dir(root, active_profile, configured_root)
-    # The Companion mini-window shares the profiles root but is not an account (no extension, no
-    # Google session), so it must be excluded from both the "is another account live?" probe and
-    # from the switch-mode close sweep.
-    companion_dir = wsl_proc.resolve_wsl_windows_profile_dir(root, COMPANION_PROFILE_ID, configured_root)
-    account_dirs = [
-        wsl_proc.resolve_wsl_windows_profile_dir(root, pid, configured_root)
-        for pid in (profiles_cfg.get("items") or {})
-    ]
 
     # --- Single-account enforcement ------------------------------------------------------------
     # Every dedicated browser window under profiles_root is, by construction, one authenticated
@@ -671,94 +687,19 @@ def cmd_start_engine(
     # scoped to this profile's exact --user-data-dir. The root scan can legitimately come back
     # empty on hosts that keep profiles outside the configured root, so the exact-dir probe is not
     # redundant; taking the union is what makes the "already running" answer trustworthy.
-    root_pids = _find_running_account_windows(host, port, root, win_profiles_root, companion_dir)
-    own_resp = _win_op(host, port, {"op": "find_browser_pids", "profile_dir": win_profile_dir}, timeout=8.0, root=root)
-    if own_resp is not None and "pids" in own_resp:
-        own_pids = [int(p) for p in (own_resp.get("pids") or [])]
-    else:
-        own_pids = [int(p) for p in (wsl_proc.find_wsl_windows_browser_pids(profile_dir=win_profile_dir) or [])]
-    running_pids = sorted(set(root_pids) | set(own_pids))
-
-    own_set = set(own_pids)
-    other_pids = [pid for pid in running_pids if pid not in own_set]
+    split = _account_split_or_refuse(host, port, root, active_profile, configured_root)
+    if split is None:
+        return 1
+    own_pids, other_pids = split
     already_running = False
-    if other_pids and not switch_accounts:
-        # Own window being up does not excuse leaving another account authenticated.
+    if other_pids:
         print(
             "[Engine] Error: another account's browser is already running "
             f"(PID(s): {' '.join(str(p) for p in other_pids)}).\n"
-            "Only one Gemini account may be logged in at a time. Close it first "
-            f"(or run `switch-profile.sh --profile {active_profile}` to switch accounts safely).",
+            "Only one Gemini account may be logged in. Close that window first.",
             file=sys.stderr,
         )
         return 1
-    if other_pids and switch_accounts and not own_pids:
-        if not quiet:
-            print(f"[Engine] Closing the current account's browser before switching to '{active_profile}'...")
-        closed = _close_running_account_windows(
-            host, port, root, win_profiles_root, companion_dir, account_dirs
-        )
-        if not quiet and closed:
-            print(f"[Engine] Closed PID(s): {' '.join(str(p) for p in closed)}")
-        deadline = time.monotonic() + 10.0
-        remaining: List[int] = []
-        while time.monotonic() < deadline:
-            remaining = sorted(
-                set(_find_running_account_windows(host, port, root, win_profiles_root, companion_dir))
-                | set(wsl_proc.find_wsl_windows_browser_pids(profile_dir=win_profile_dir) or [])
-            )
-            if not remaining:
-                break
-            time.sleep(0.2)
-        if not remaining:
-            remaining = sorted(
-                set(_find_running_account_windows(host, port, root, win_profiles_root, companion_dir))
-                | set(wsl_proc.find_wsl_windows_browser_pids(profile_dir=win_profile_dir) or [])
-            )
-        if remaining:
-            print(
-                "[Engine] Error: the previous account's browser did not close "
-                f"(PID(s): {' '.join(str(p) for p in remaining)}). Refusing to open a second account.",
-                file=sys.stderr,
-            )
-            return 1
-        running_pids = []
-        own_pids = []
-    elif other_pids and switch_accounts and own_pids:
-        # This profile is already up. Close every *other* account, but do not root-sweep:
-        # that would also kill the window we intend to keep.
-        if not quiet:
-            print(f"[Engine] Closing the other account's browser; '{active_profile}' is already running...")
-        other_dirs = [
-            d for d in account_dirs
-            if d and d != win_profile_dir and d != companion_dir
-        ]
-        for pdir in other_dirs:
-            resp = _win_op(
-                host, port, {"op": "stop_browsers", "profile_dir": pdir}, timeout=15.0, root=root
-            )
-            if not (resp and resp.get("ok")):
-                wsl_proc.stop_wsl_windows_browsers_by_dir(pdir)
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline:
-            still_root = _find_running_account_windows(
-                host, port, root, win_profiles_root, companion_dir
-            )
-            still_own = set(_profile_pids(host, port, root, win_profile_dir))
-            if not [pid for pid in still_root if pid not in still_own]:
-                break
-            time.sleep(0.2)
-        still_root = _find_running_account_windows(host, port, root, win_profiles_root, companion_dir)
-        still_own = set(_profile_pids(host, port, root, win_profile_dir))
-        still_other = [pid for pid in still_root if pid not in still_own]
-        if still_other:
-            print(
-                "[Engine] Error: the other account's browser did not close "
-                f"(PID(s): {' '.join(str(p) for p in still_other)}). Refusing to leave two accounts up.",
-                file=sys.stderr,
-            )
-            return 1
-        own_pids = sorted(still_own)
     if own_pids:
         _ensure_bootstrap_js(root, host, port, active_profile)
         already_running = True
@@ -1032,8 +973,22 @@ def cmd_launch_all(
     configured_root = str(profiles_cfg.get("root_dir") or "").strip()
     desired_mode = str(cfg.get("gemini_mode") or "task")
 
-    _ensure_bootstrap_js(root, host, port, active_profile)
     health = _require_bridge_health(ensure_bridge_running(root, cfg, quiet=True))
+    split = _account_split_or_refuse(host, port, root, active_profile, configured_root)
+    if split is None:
+        return 1
+    _own_pids, other_pids = split
+    if other_pids:
+        print(
+            "[Launch-All] Error: another account's browser is already running "
+            f"(PID(s): {' '.join(str(p) for p in other_pids)}).\n"
+            "Only one Gemini account may be logged in. Close that window first.",
+            file=sys.stderr,
+        )
+        return 1
+    # Shared extension identity is written only after the other-account check. Writing it
+    # first lets the still-open window reconnect as this profile.
+    _ensure_bootstrap_js(root, host, port, active_profile)
 
     # Capture the user's active terminal HWND BEFORE Chrome launches so we can
     # hand keyboard focus right back once Chrome is tucked off-screen.
@@ -1184,12 +1139,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_eng.add_argument("--off-screen", action="store_true")
     p_eng.add_argument("--quiet", action="store_true")
     p_eng.add_argument(
-        "--switch-accounts",
-        dest="switch_accounts",
-        action="store_true",
-        help="Close the currently logged-in account's browser before launching the requested one",
-    )
-    p_eng.add_argument(
         "--wait-extension",
         dest="wait_extension_s",
         nargs="?",
@@ -1224,7 +1173,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             off_screen=args.off_screen,
             quiet=args.quiet,
             wait_extension_s=float(args.wait_extension_s or 0.0),
-            switch_accounts=bool(getattr(args, "switch_accounts", False)),
         )
     if args.cmd == "open-companion":
         return cmd_open_companion(root, browser=args.browser)

@@ -100,7 +100,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Stop-All.ps1; git 
 ![Ctrl+T 思维轨迹查看层](docs/images/trace-overlay.svg)
 
 ### 3. 按需唤起的伴生小窗控制面板（`/ui`）
-平时完全隐藏，在 CLI 输入 `/ui` 才会弹出——支持多 Google 账号切换、模型/思考深度/Chat↔Task 模式切换、上下文护栏与自动滚存、官方配额与本地账本、MCP 热切换及**通用文件拖拽/粘贴/选择速传**（图片走 `@img:` 预览，zip/pdf/docx/xlsx/csv/txt/代码等走 `@attach:` 真附件，支持多选与画廊打开）：
+平时完全隐藏，在 CLI 输入 `/ui` 才会弹出——显示当前这一个账号，可切换模型/思考深度/Chat↔Task 模式、上下文护栏与自动滚存、官方配额与本地账本、MCP 热切换及**通用文件拖拽/粘贴/选择速传**（图片走 `@img:` 预览，zip/pdf/docx/xlsx/csv/txt/代码等走 `@attach:` 真附件，支持多选与画廊打开）：
 
 <p align="center">
   <img src="docs/images/companion-panel.svg" alt="伴生小窗控制面板" width="420" />
@@ -287,12 +287,9 @@ flowchart LR
 
 ---
 
-## 多账号切换
+## 只支持一个账号
 
-每个 Google 账号使用各自独立的 `profiles/<账号ID>/` 浏览器目录，Cookie、登录态、MCP 绑定与额度账本完全隔离：
-- **图形化切换**：CLI 输入 `/ui` → 顶部「账号」栏点 **`+ 新增`**（如 `work`）→ 选中后点 **`切换`**；
-- **命令行切换（Windows）**：`powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Switch-Profile.ps1 -Profile work -Label "工作号"`；
-- **命令行切换（macOS）**：`./scripts/mac/switch-profile.sh --profile work --label "工作号"`。
+桥接只登录 `config.json` 里当前这一个 Gemini 账号。不能新增，也不能切换到另一个账号。如果还有别的账号窗口开着，先关掉再启动。
 
 ---
 
