@@ -803,11 +803,37 @@
       let raw = String(el.innerText || el.textContent || '').replace(/\r\n?/g, '\n');
       raw = raw.replace(/^\s*(?:You\s+said|你说)\s*[:：]?\s*(?:\n+)?/i, '');
       raw = raw.replace(/\n{3,}/g, '\n\n');
-      return raw.trim();
+      return dedupeRepeatedPrompt(raw.trim());
     }
     let txt = normText(el.innerText || el.textContent || '');
     txt = txt.replace(/^(?:You\s+said|你说)\s*[:：]?\s*/i, '');
-    return txt.trim();
+    return dedupeRepeatedPrompt(txt.trim());
+  }
+
+  // Gemini renders the user's message twice inside one user-query (visible + visually hidden copy),
+  // so innerText is the same text back to back. Keep one copy; only applies to an exact repeat.
+  function dedupeRepeatedPrompt(text) {
+    const s = String(text || '');
+    if (!s) return '';
+    const collapsed = s.replace(/\s+/g, ' ').trim();
+    let candidate = s.trim();
+    for (let guard = 0; guard < 4; guard++) {
+      const parts = candidate.split(/\n\s*\n/).map(function (p) { return p.trim(); }).filter(Boolean);
+      if (parts.length < 2) break;
+      const half = Math.floor(parts.length / 2);
+      if (parts.length % 2 !== 0) break;
+      const first = parts.slice(0, half).join(' ').replace(/\s+/g, ' ').trim();
+      const second = parts.slice(half).join(' ').replace(/\s+/g, ' ').trim();
+      if (!first || first !== second) break;
+      candidate = parts.slice(0, half).join('\n\n');
+    }
+    if (collapsed.length >= 8 && collapsed.length % 2 === 0) {
+      const mid = collapsed.length / 2;
+      const a = collapsed.slice(0, mid);
+      const b = collapsed.slice(mid);
+      if (a === b) return a.trim();
+    }
+    return candidate;
   }
 
   function trimPreviewText(str, maxChars, fromTail) {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -540,3 +541,57 @@ def test_restore_drops_duplicate_placeholder_turns_from_old_snapshots() -> None:
     transcript = manager.active_session.transcript
     assert len(transcript) == 1, [e.get("prompt") for e in transcript]
     assert transcript[0]["answer"].startswith("部署 GemBridge")
+
+
+def test_user_prompt_duplicated_by_page_markup_is_collapsed() -> None:
+    """Gemini renders a user message twice inside one user-query, so innerText repeats it."""
+    from pathlib import Path as _Path
+
+    script = _Path(tempfile.mkdtemp()) / "prompt_dedupe_probe.cjs"
+    script.write_text(
+        """
+const fs = require('node:fs');
+const vm = require('node:vm');
+const path = require('node:path');
+const src = fs.readFileSync(path.join(process.cwd(), 'extension/src/content/bridge-dom.js'), 'utf8');
+const text = 'ask about deployment requirements';
+function el(tag, txt) {
+  return { nodeType: 1, tagName: tag.toUpperCase(), isConnected: true, hidden: false, className: '',
+    innerText: txt, textContent: txt, parentElement: null, childNodes: [],
+    style: { display: 'block', visibility: 'visible', opacity: '1' }, attrs: {},
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getBoundingClientRect() { return { left: 0, top: 0, width: 300, height: 80 }; },
+    closest() { return null; }, contains(o) { return o === this; },
+    querySelectorAll() { return []; }, querySelector() { return null; },
+    focus() {}, click() {}, dispatchEvent() { return true; }, cloneNode() { return el(tag, txt); } };
+}
+const uq = el('user-query', text + '\\n\\n' + text);
+const resp = el('model-response', 'answer');
+const doc = {
+  querySelectorAll(sel) {
+    if (sel.startsWith('user-query')) return [uq];
+    if (sel === 'model-response') return [resp];
+    return [];
+  },
+  querySelector(sel) {
+    if (sel.startsWith('user-query')) return uq;
+    if (sel === 'model-response') return resp;
+    return null;
+  },
+};
+const ctx = { chrome: { runtime: { onMessage: { addListener() {} } } }, window: { getComputedStyle: (e) => e.style },
+  document: doc, location: { href: 'https://gemini.google.com/app/x' }, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+  setTimeout() {}, setInterval() {}, clearInterval() {} };
+vm.runInNewContext(src, ctx);
+const p = ctx.GeminiBridgeDOM.collectConversationProgress({ exact: true, includeTurns: true });
+process.stdout.write(JSON.stringify(p.turns[0].userPrompt));
+        """.strip(),
+        encoding="utf-8",
+    )
+    try:
+        out = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=60, cwd=str(_Path(__file__).resolve().parent.parent))
+        assert out.returncode == 0, out.stderr
+        assert json.loads(out.stdout) == "ask about deployment requirements"
+    finally:
+        script.unlink(missing_ok=True)
