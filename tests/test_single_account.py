@@ -533,7 +533,8 @@ for a in args:
         scope = "root:" + a
     prev = a
 
-if os.environ.get("FAKE_PROBE_FAIL") == "1":
+fail_scope = os.environ.get("FAKE_PROBE_FAIL_SCOPE", "")
+if os.environ.get("FAKE_PROBE_FAIL") == "1" or (fail_scope and scope == fail_scope):
     sys.exit(1)
 
 log_path = os.environ.get("FAKE_PROBE_LOG")
@@ -731,6 +732,21 @@ def test_mac_launcher_switch_mode_closes_the_other_account_first(mac_harness) ->
 
 def test_mac_launcher_refuses_when_the_process_probe_fails(mac_harness) -> None:
     res = mac_harness["run"](["--profile", "default"], {"FAKE_PROBE_FAIL": "1"})
+    assert res.returncode == 1, f"{res.stdout}\n{res.stderr}"
+    assert "could not check whether another account is running" in res.stderr
+    launched = mac_harness["launched"]
+    assert not launched.exists() or not launched.read_text()
+    bootstrap = mac_harness["root"] / "extension" / "src" / "shared" / "bridge-bootstrap.js"
+    assert not bootstrap.exists()
+
+
+def test_mac_launcher_refuses_when_only_the_root_probe_fails(mac_harness) -> None:
+    """A failed profiles-root probe nested in another command must still stop the parent."""
+    profiles_root = str(mac_harness["profiles_root"])
+    res = mac_harness["run"](
+        ["--profile", "default"],
+        {"FAKE_PROBE_FAIL_SCOPE": f"root:{profiles_root}"},
+    )
     assert res.returncode == 1, f"{res.stdout}\n{res.stderr}"
     assert "could not check whether another account is running" in res.stderr
     launched = mac_harness["launched"]

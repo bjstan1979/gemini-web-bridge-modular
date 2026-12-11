@@ -260,7 +260,7 @@ EXT_DIR="$ROOT/extension"
 # Checking only the exact dir (the old behaviour) let a second account be launched alongside the
 # first; both windows then shared one bridge-bootstrap.js, so the older window's extension
 # reconnected claiming the newer profileId while still driving the older account's cookies.
-find_pids() {
+run_probe() {
   local out rc
   set +e
   out="$(PYTHONPATH="$ROOT" "$VENV_PYTHON" -m bridge.mac_proc find-browser-pids "$@" 2>/dev/null)"
@@ -268,7 +268,7 @@ find_pids() {
   set -e
   if [[ "$rc" -ne 0 ]]; then
     echo "[Engine] Error: could not check whether another account is running. Refusing to start." >&2
-    exit 1
+    return 1
   fi
   printf '%s\n' "$out"
 }
@@ -277,7 +277,7 @@ find_pids() {
 # --load-extension and an --app= local-UI URL. It holds no Google session, so it must not count as
 # "another account is logged in" -- otherwise opening Companion would block the engine.
 COMPANION_DIR="$PROFILES_ROOT/_companion"
-COMPANION_PIDS="$(find_pids --profile-dir "$COMPANION_DIR")"
+COMPANION_PIDS="$(run_probe --profile-dir "$COMPANION_DIR")" || exit 1
 
 minus_companion() {
   local out=()
@@ -292,8 +292,9 @@ minus_companion() {
   printf '%s\n' "${out[*]:-}"
 }
 
-ALL_PIDS="$(minus_companion "$(find_pids --profiles-root "$PROFILES_ROOT")")"
-OWN_PIDS="$(find_pids --profile-dir "$PROFILE_DIR")"
+ROOT_RAW="$(run_probe --profiles-root "$PROFILES_ROOT")" || exit 1
+ALL_PIDS="$(minus_companion "$ROOT_RAW")"
+OWN_PIDS="$(run_probe --profile-dir "$PROFILE_DIR")" || exit 1
 RUNNING_PIDS="$ALL_PIDS"
 if [[ -n "$OWN_PIDS" && -z "$RUNNING_PIDS" ]]; then
   RUNNING_PIDS="$OWN_PIDS"

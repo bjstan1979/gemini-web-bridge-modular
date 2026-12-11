@@ -872,7 +872,9 @@ function Quote-Arg {
 function Get-BrowserMainPids {
     param([string]$ProfileDir, [string]$ProfilesRoot)
     $pids = New-Object 'System.Collections.Generic.List[int]'
-    $procs = Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'"
+    # Stop, not SilentlyContinue: a failed CIM query must throw so the caller
+    # returns ok:false instead of an empty PID list that looks like "no browser".
+    $procs = @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" -ErrorAction Stop)
     if ($ProfileDir) {
         $targetRe = [regex]::Escape($ProfileDir.TrimEnd('\')) + '(?=["\s]|$)'
         foreach ($p in $procs) {

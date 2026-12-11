@@ -269,18 +269,18 @@ func listBrowsers() []map[string]any {
 //
 // Renderer/utility children ("--type=...") are skipped so callers only see main processes that
 // own a real top-level window.
-func findBrowserPIDs(profileDir string, profilesRoot string) []uint32 {
+func findBrowserPIDs(profileDir string, profilesRoot string) ([]uint32, error) {
 	scope := strings.TrimRight(strings.TrimSpace(profileDir), `\/`)
 	rootScope := strings.TrimRight(strings.TrimSpace(profilesRoot), `\/`)
 	if scope == "" && rootScope == "" {
-		return nil
+		return nil, fmt.Errorf("missing profile scope")
 	}
 	lowerScope := strings.ToLower(scope)
 	lowerRoot := strings.ToLower(rootScope)
 
 	snap, _, _ := procCreateToolhelp32Snapshot.Call(th32csSnapProcess, 0)
 	if snap == 0 || snap == ^uintptr(0) {
-		return nil
+		return nil, fmt.Errorf("process snapshot failed")
 	}
 	defer procCloseHandle.Call(snap)
 
@@ -310,7 +310,10 @@ func findBrowserPIDs(profileDir string, profilesRoot string) []uint32 {
 		}
 		r, _, _ = procProcess32NextW.Call(snap, uintptr(unsafe.Pointer(&pe)))
 	}
-	return pids
+	if pids == nil {
+		pids = []uint32{}
+	}
+	return pids, nil
 }
 
 func getWindowText(hwnd uintptr) string {
@@ -413,7 +416,15 @@ func setTaskbarVisible(hwnd uintptr, showOnTaskbar bool) {
 }
 
 func handleVisibility(profileDir string, profilesRoot string, action string) map[string]any {
-	pids := findBrowserPIDs(profileDir, profilesRoot)
+	pids, err := findBrowserPIDs(profileDir, profilesRoot)
+	if err != nil {
+		return map[string]any{
+			"ok":      false,
+			"windows": 0,
+			"hidden":  false,
+			"error":   err.Error(),
+		}
+	}
 	hwnds := findWindowsForPIDs(pids)
 	if len(hwnds) == 0 {
 		return map[string]any{
@@ -498,7 +509,10 @@ func handleLaunchBrowser(req rpcRequest) map[string]any {
 }
 
 func handleStopBrowsers(profileDir string, profilesRoot string) map[string]any {
-	pids := findBrowserPIDs(profileDir, profilesRoot)
+	pids, err := findBrowserPIDs(profileDir, profilesRoot)
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}
+	}
 	hwnds := findWindowsForPIDs(pids)
 	for _, h := range hwnds {
 		procPostMessageW.Call(h, wmClose, 0, 0)
@@ -654,9 +668,10 @@ func main() {
 		case "ping":
 			writeJSON(map[string]any{"ok": true, "pong": true, "backend": "native-go"})
 		case "find_browser_pids":
-			pids := findBrowserPIDs(req.ProfileDir, req.ProfilesRoot)
-			if pids == nil {
-				pids = []uint32{}
+			pids, err := findBrowserPIDs(req.ProfileDir, req.ProfilesRoot)
+			if err != nil {
+				writeJSON(map[string]any{"ok": false, "error": err.Error()})
+				continue
 			}
 			writeJSON(map[string]any{"ok": true, "pids": pids})
 		case "list_browsers":

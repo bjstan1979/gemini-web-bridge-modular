@@ -38,6 +38,7 @@ def test_wsl_win_op_rejects_arbitrary_exec_and_cross_profile_stop(
         "resolve_wsl_windows_profiles_root",
         lambda _root, _cfg="": profiles_root,
     )
+    monkeypatch.setattr(wsl_proc, "find_wsl_windows_browser_pids", lambda **_k: [])
     monkeypatch.setattr(wsl_proc, "wsl_to_windows_path", lambda _p: media_win_root)
     monkeypatch.setattr(
         srv.state,
@@ -173,6 +174,7 @@ def test_launch_browser_pins_user_data_dir_against_alternate_spellings(
     allowed = profiles_root + r"\default"
     monkeypatch.setattr(wsl_proc, "is_wsl", lambda: True)
     monkeypatch.setattr(wsl_proc, "resolve_wsl_windows_profiles_root", lambda _root, _cfg="": profiles_root)
+    monkeypatch.setattr(wsl_proc, "find_wsl_windows_browser_pids", lambda **_k: [])
     monkeypatch.setattr(
         wsl_proc,
         "resolve_wsl_windows_profile_dir",
@@ -227,13 +229,86 @@ def test_launch_browser_pins_user_data_dir_against_alternate_spellings(
             },
             headers=headers,
         )
+        omitted_args = client.post(
+            "/api/wsl/win-op",
+            json={"op": "launch_browser", "exe": exe, "profile_dir": allowed},
+            headers=headers,
+        )
+        end_of_options = client.post(
+            "/api/wsl/win-op",
+            json={"op": "launch_browser", "exe": exe, "profile_dir": allowed, "args": ["--", "positional"]},
+            headers=headers,
+        )
     assert omitted.status_code == 200, omitted.text
     assert forwarded[0]["args"][-1] == f"--user-data-dir={allowed}"
     assert all("evil" not in arg.lower() for arg in forwarded[0]["args"])
+    assert omitted_args.status_code == 200, omitted_args.text
+    assert forwarded[1]["args"] == [f"--user-data-dir={allowed}"]
+    assert end_of_options.status_code == 200, end_of_options.text
+    pinned = forwarded[2]["args"]
+    assert pinned.index(f"--user-data-dir={allowed}") < pinned.index("--")
     assert spaced.status_code == 400
     assert slashed.status_code == 400
     assert dashed.status_code == 400
-    assert len(forwarded) == 1
+    assert len(forwarded) == 3
+
+
+def test_launch_browser_refuses_when_another_account_is_running_or_the_probe_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profiles_root = r"C:\Users\Alice\AppData\Local\gemini-web-bridge-cli\profiles\proj123"
+    allowed = profiles_root + r"\default"
+    monkeypatch.setattr(wsl_proc, "is_wsl", lambda: True)
+    monkeypatch.setattr(wsl_proc, "resolve_wsl_windows_profiles_root", lambda _root, _cfg="": profiles_root)
+    monkeypatch.setattr(
+        wsl_proc,
+        "resolve_wsl_windows_profile_dir",
+        lambda _root, pid, _cfg="": profiles_root + "\\" + pid,
+    )
+    monkeypatch.setattr(
+        srv.state,
+        "config",
+        {**srv.state.config, "profiles": {"active": "default", "items": {"default": {}}}},
+    )
+    forwarded: list[dict] = []
+    monkeypatch.setattr(
+        wsl_proc.get_win_worker(),
+        "request",
+        lambda payload: forwarded.append(payload) or {"ok": True},
+    )
+    answers = {
+        "root": [4242],
+        "own": [],
+        "companion": [],
+    }
+
+    def _pids(*, profile_dir=None, profiles_root=None):
+        if profiles_root:
+            return answers["root"]
+        if profile_dir and profile_dir.endswith("\\_companion"):
+            return answers["companion"]
+        if profile_dir:
+            return answers["own"]
+        return None
+
+    monkeypatch.setattr(wsl_proc, "find_wsl_windows_browser_pids", _pids)
+    headers = {"x-goog-api-key": srv.state.token}
+    exe = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+    with TestClient(srv.app) as client:
+        busy = client.post(
+            "/api/wsl/win-op",
+            json={"op": "launch_browser", "exe": exe, "profile_dir": allowed, "args": ["--no-first-run"]},
+            headers=headers,
+        )
+        answers["root"] = None
+        unknown = client.post(
+            "/api/wsl/win-op",
+            json={"op": "launch_browser", "exe": exe, "profile_dir": allowed, "args": ["--no-first-run"]},
+            headers=headers,
+        )
+    assert busy.status_code == 409, busy.text
+    assert unknown.status_code == 503, unknown.text
+    assert forwarded == []
 
 
 # ---------------------------------------------------------------------------

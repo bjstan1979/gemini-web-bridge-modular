@@ -3530,7 +3530,31 @@ def _pin_user_data_dir(args: List[str], profile_dir: str) -> List[str]:
     for path in named:
         if _norm_win_path(path) != expected:
             raise HTTPException(status_code=400, detail="--user-data-dir must match profile_dir.")
+    # Chromium stops reading switches at a bare "--". The pinned directory has to
+    # come before that, or the browser opens the user's default profile.
+    if "--" in kept:
+        cut = kept.index("--")
+        return [*kept[:cut], f"--user-data-dir={profile_dir}", *kept[cut:]]
     return [*kept, f"--user-data-dir={profile_dir}"]
+
+
+def _other_account_pids(wsl_proc_mod: Any, active_dir: str, companion_dir: str, profiles_root: str) -> List[int]:
+    """PIDs of account windows that are not the active profile.
+
+    A failed query is not an empty list. Companion is excluded.
+    """
+    root_pids = wsl_proc_mod.find_wsl_windows_browser_pids(profiles_root=profiles_root)
+    own_pids = wsl_proc_mod.find_wsl_windows_browser_pids(profile_dir=active_dir)
+    companion_pids = wsl_proc_mod.find_wsl_windows_browser_pids(profile_dir=companion_dir)
+    if root_pids is None or own_pids is None or companion_pids is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Could not query Windows browser processes. Refusing to launch.",
+        )
+    companion_set = set(companion_pids)
+    accounts = [pid for pid in root_pids if pid not in companion_set]
+    own_set = set(own_pids)
+    return [pid for pid in sorted(set(accounts) | own_set) if pid not in own_set]
 
 
 def _is_win_subpath(child: str, parent: str) -> bool:
@@ -3610,11 +3634,20 @@ def _validate_wsl_win_op(body: Dict[str, Any], wsl_proc_mod: Any) -> Dict[str, A
             )
         raw_args = body.get("args")
         if raw_args is None:
-            args_list: List[str] = []
+            supplied_args: List[str] = []
         elif isinstance(raw_args, list) and all(isinstance(a, str) for a in raw_args):
-            args_list = _pin_user_data_dir(list(raw_args), pdir)
+            supplied_args = list(raw_args)
         else:
             raise HTTPException(status_code=400, detail="args must be a list of strings.")
+        # Omitted args used to skip the pin and open the user's default Chrome profile.
+        args_list = _pin_user_data_dir(supplied_args, pdir)
+        if _norm_win_path(pdir) == _norm_win_path(active_dir):
+            other = _other_account_pids(wsl_proc_mod, active_dir, companion_dir, expected_root)
+            if other:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Another account's browser is already running. Close that window first.",
+                )
         return {
             "op": "launch_browser",
             "exe": exe,
