@@ -392,9 +392,18 @@
     return secondary;
   }
 
+  function getOutermostUserTurnElements() {
+    if (typeof document.querySelectorAll !== 'function') return [];
+    const raw = Array.from(document.querySelectorAll('user-query, .user-query-container, [data-test-id="user-query"]'));
+    return raw.filter(function (el) {
+      return !raw.some(function (other) {
+        return other !== el && typeof other.contains === 'function' && other.contains(el);
+      });
+    });
+  }
+
   function countExistingUserTurns() {
-    const userTurns = document.querySelectorAll('user-query, .user-query-container, [data-test-id="user-query"]');
-    return userTurns.length;
+    return getOutermostUserTurnElements().length;
   }
 
   function isIndeterminateActiveSpinner(sp) {
@@ -862,29 +871,119 @@
     return dedupeRepeatedPrompt(txt.trim());
   }
 
-  // Gemini renders the user's message twice inside one user-query (visible + visually hidden copy),
-  // so innerText is the same text back to back. Keep one copy; only applies to an exact repeat.
+  // Gemini renders the user's message twice inside one user-query (visible copy + visually hidden
+  // accessibility copy, or a truncated "…" preview + full copy; @extension chips also drop "@" in
+  // one copy, and newlines may be collapsed in one copy). Keep only the richest single copy.
   function dedupeRepeatedPrompt(text) {
-    const s = String(text || '');
-    if (!s) return '';
-    const collapsed = s.replace(/\s+/g, ' ').trim();
-    let candidate = s.trim();
+    const s0 = String(text || '').trim();
+    if (!s0) return '';
+
+    const stripMentionAt = function (str) {
+      return String(str || '').replace(/(^|[\s(>❯「『（【])@([A-Za-z0-9_.-]{2,})/g, '$1$2');
+    };
+    const canonNoWs = function (str) {
+      return stripMentionAt(str).replace(/\s+/g, '');
+    };
+    const pickRicherCopy = function (a, b) {
+      const aAt = /(^|[\s(>❯])@[A-Za-z0-9_.-]{2,}/.test(a) ? 1 : 0;
+      const bAt = /(^|[\s(>❯])@[A-Za-z0-9_.-]{2,}/.test(b) ? 1 : 0;
+      const aNl = (a.match(/\n/g) || []).length;
+      const bNl = (b.match(/\n/g) || []).length;
+      if (aNl !== bNl) return aNl > bNl ? a : b;
+      if (aAt !== bAt) return aAt > bAt ? a : b;
+      return a.length >= b.length ? a : b;
+    };
+
+    let candidate = s0;
     for (let guard = 0; guard < 4; guard++) {
+      let reduced = null;
+
+      // 1) Paragraph-separated duplicate or truncated-preview + full-copy (handles odd paragraph counts)
       const parts = candidate.split(/\n\s*\n/).map(function (p) { return p.trim(); }).filter(Boolean);
-      if (parts.length < 2) break;
-      const half = Math.floor(parts.length / 2);
-      if (parts.length % 2 !== 0) break;
-      const first = parts.slice(0, half).join(' ').replace(/\s+/g, ' ').trim();
-      const second = parts.slice(half).join(' ').replace(/\s+/g, ' ').trim();
-      if (!first || first !== second) break;
-      candidate = parts.slice(0, half).join('\n\n');
+      if (parts.length >= 2) {
+        for (let k = 1; k < parts.length; k++) {
+          const first = parts.slice(0, k).join('\n\n');
+          const second = parts.slice(k).join('\n\n');
+          const cFirst = canonNoWs(first);
+          const cSecond = canonNoWs(second);
+          if (cFirst.length >= 4 && cFirst === cSecond) {
+            reduced = pickRicherCopy(first, second);
+            break;
+          }
+          if (/(?:…|\.{3})\s*$/.test(first)) {
+            const pref = canonNoWs(first.replace(/(?:…|\.{3})\s*$/, ''));
+            if (pref.length >= 12 && cSecond.startsWith(pref)) {
+              reduced = second;
+              break;
+            }
+          }
+          if (/(?:…|\.{3})\s*$/.test(second)) {
+            const pref = canonNoWs(second.replace(/(?:…|\.{3})\s*$/, ''));
+            if (pref.length >= 12 && cFirst.startsWith(pref)) {
+              reduced = first;
+              break;
+            }
+          }
+        }
+      }
+
+      // 2) Glued truncated preview ("…") immediately followed by full copy (no \n\n separator)
+      if (reduced === null) {
+        const ellRe = /…|\.{3}/g;
+        let m;
+        while ((m = ellRe.exec(candidate)) !== null) {
+          const before = candidate.slice(0, m.index);
+          const after = candidate.slice(m.index + m[0].length).trimStart();
+          if (!after) continue;
+          const cBefore = canonNoWs(before);
+          if (cBefore.length < 12) continue;
+          const cAfter = canonNoWs(after);
+          if (cAfter.startsWith(cBefore)) {
+            reduced = after;
+            break;
+          }
+        }
+      }
+
+      // 3) Glued full duplicate (e.g. "@Gembridge xxxGembridge xxx" or multi-line + single-line)
+      if (reduced === null) {
+        const chars = [];
+        const mapIdx = [];
+        for (let i = 0; i < candidate.length; i++) {
+          const ch = candidate[i];
+          if (/\s/.test(ch)) continue;
+          if (ch === '@') {
+            const prev = i > 0 ? candidate[i - 1] : '';
+            const rest = candidate.slice(i + 1);
+            if ((!prev || /[\s(>❯「『（【]/.test(prev)) && /^[A-Za-z0-9_.-]{2,}/.test(rest)) {
+              continue;
+            }
+          }
+          chars.push(ch);
+          mapIdx.push(i);
+        }
+        const cLen = chars.length;
+        if (cLen >= 8 && cLen % 2 === 0) {
+          const half = cLen / 2;
+          let same = true;
+          for (let j = 0; j < half; j++) {
+            if (chars[j] !== chars[half + j]) { same = false; break; }
+          }
+          if (same) {
+            const splitPos = mapIdx[half];
+            const first = candidate.slice(0, splitPos).trim();
+            const second = candidate.slice(splitPos).trim();
+            if (first && second) {
+              reduced = pickRicherCopy(first, second);
+            }
+          }
+        }
+      }
+
+      if (reduced === null || reduced === candidate) break;
+      candidate = reduced;
     }
-    if (collapsed.length >= 8 && collapsed.length % 2 === 0) {
-      const mid = collapsed.length / 2;
-      const a = collapsed.slice(0, mid);
-      const b = collapsed.slice(mid);
-      if (a === b) return a.trim();
-    }
+
     return candidate;
   }
 
@@ -1036,16 +1135,9 @@
     if (exact && lastResp && typeof lastResp.scrollIntoView === 'function') {
       try { lastResp.scrollIntoView({ block: 'end' }); } catch (e) { /* ignore */ }
     }
-    const userTurnElsRaw = (typeof document.querySelectorAll === 'function')
-      ? Array.from(document.querySelectorAll('user-query, .user-query-container, [data-test-id="user-query"]'))
-      : [];
     // The selector list can match both a wrapper and the custom element inside it, which made one
     // real prompt look like several turns. Keep only the outermost matching node of each subtree.
-    const userTurnEls = userTurnElsRaw.filter(function (el) {
-      return !userTurnElsRaw.some(function (other) {
-        return other !== el && typeof other.contains === 'function' && other.contains(el);
-      });
-    });
+    const userTurnEls = getOutermostUserTurnElements();
     const userTurnCount = userTurnEls.length;
     const firstUserText = userTurnEls.length ? cleanUserTurnText(userTurnEls[0], false) : '';
     const lastUserText = userTurnEls.length ? cleanUserTurnText(userTurnEls[userTurnEls.length - 1], exact) : '';

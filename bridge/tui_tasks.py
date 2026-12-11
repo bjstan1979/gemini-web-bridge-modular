@@ -14,6 +14,7 @@ from __future__ import annotations
 import codecs
 import json
 import threading
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -149,6 +150,31 @@ class TuiTaskSession:
 
 def _default_client_factory(headers: Dict[str, str]) -> httpx.Client:
     return httpx.Client(trust_env=False, headers=headers)
+
+
+
+def _norm_dedupe_text(text: str) -> str:
+    """Canonicalize text for duplicate-turn detection (whitespace + @mention prefix tolerant)."""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"(^|[\s(>❯「『（【])@([A-Za-z0-9_.-]{2,})", r"\1\2", s)
+    return re.sub(r"\s+", "", s)
+
+
+def _is_same_transcript_turn(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    pa = _norm_dedupe_text(str(a.get("prompt") or ""))
+    pb = _norm_dedupe_text(str(b.get("prompt") or ""))
+    aa = _norm_dedupe_text(str(a.get("answer") or ""))
+    ab = _norm_dedupe_text(str(b.get("answer") or ""))
+    if not pa and not aa:
+        return False
+    if pa == pb and aa == ab:
+        return True
+    # Also treat as same turn if prompt matches and the earlier entry was an unfinished/empty placeholder
+    if pa and pa == pb and (not aa) and ab:
+        return True
+    return False
 
 
 class TuiTaskManager:
@@ -455,7 +481,10 @@ class TuiTaskManager:
         if entry is None:
             return
         with self._lock:
-            session.transcript.append(entry)
+            if session.transcript and _is_same_transcript_turn(session.transcript[-1], entry):
+                session.transcript[-1] = entry
+            else:
+                session.transcript.append(entry)
             if len(session.transcript) > MAX_TRANSCRIPT_PER_SESSION:
                 session.transcript = session.transcript[-MAX_TRANSCRIPT_PER_SESSION:]
 
@@ -484,7 +513,8 @@ class TuiTaskManager:
                     j_status, j_unseen, j_events, j_error, j_ans, j_elapsed = "", False, [], "", "", 0.0
                 if job is not None and j_status in {"done", "error"} and j_unseen:
                     ans = j_ans
-                    if not entries or entries[-1].get("prompt") != job.prompt or entries[-1].get("answer") != ans:
+                    cand_preview = {"prompt": job.prompt, "answer": ans}
+                    if not entries or not _is_same_transcript_turn(entries[-1], cand_preview):
                         norm = normalize_transcript_entry(
                             {
                                 "prompt": job.prompt,
@@ -788,7 +818,10 @@ class TuiTaskManager:
                     }
                 )
                 if entry is not None:
-                    new_entries.append(entry)
+                    if new_entries and _is_same_transcript_turn(new_entries[-1], entry):
+                        new_entries[-1] = entry
+                    else:
+                        new_entries.append(entry)
 
         with self._lock:
             session.conversation_id = cid

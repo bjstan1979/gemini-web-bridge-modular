@@ -595,3 +595,29 @@ process.stdout.write(JSON.stringify(p.turns[0].userPrompt));
         assert json.loads(out.stdout) == "ask about deployment requirements"
     finally:
         script.unlink(missing_ok=True)
+
+
+def test_transcript_deduplicates_repeated_turns():
+    mgr = TuiTaskManager(base_url="http://127.0.0.1:18765", token="tok")
+    sess = mgr.active_session
+    mgr.record_turn(sess, prompt="@Gembridge 提交并推送吧", answer="已提交")
+    # Same turn recorded again with @ stripped or extra whitespace should update in place, not duplicate
+    mgr.record_turn(sess, prompt="Gembridge   提交并推送吧", answer="已提交")
+    assert len(sess.transcript) == 1
+
+    # apply_web_snapshot should also collapse consecutive duplicate turns
+    report = {
+        "ok": True,
+        "source": "active_tab",
+        "phase": "completed",
+        "conversation": {"id": "conv_dedup", "url": "https://gemini.google.com/app/conv_dedup", "title": "Dedup"},
+        "dom": {"user_turn_count": 2},
+        "turns": [
+            {"user_prompt": "@Gembridge 提交并推送吧", "assistant_reply": "已提交", "status": "completed"},
+            {"user_prompt": "Gembridge 提交并推送吧", "assistant_reply": "已提交", "status": "completed"},
+            {"user_prompt": "下一轮问题", "assistant_reply": "下一轮回答", "status": "completed"},
+        ],
+    }
+    assert mgr.apply_web_snapshot(sess, report) is True
+    assert len(sess.transcript) == 2
+    assert sess.transcript[1]["prompt"] == "下一轮问题"

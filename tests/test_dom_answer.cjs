@@ -1294,6 +1294,87 @@ async function testListConversationsExpandsWhenOnlyCurrentLinkVisible() {
   assert.equal(res.items[2].title, 'Python 异步并发排查');
 }
 
+
+async function testDedupeRepeatedUserPromptsAllWebVariants() {
+  const userQueries = [
+    // 1) @mention dropped in second paragraph
+    { innerText: '@Gembridge 提交并推送吧\n\nGembridge 提交并推送吧' },
+    // 2) @mention dropped AND glued directly with no newline
+    { innerText: '@Gembridge 帮我优化本地~/gemini-web-bridge-cli项目Gembridge 帮我优化本地~/gemini-web-bridge-cli项目' },
+    // 3) Truncated single-line preview ending with ellipsis + full multi-line copy (odd paragraph count)
+    { innerText: '我退出，用launch_all重启了，但是还是只有一条：❯ /history Gemini 网页端最近历史会话： AI游戏开发引擎推荐 输入 /history <序号> （例如 …\n\n我退出，用launch_all重启了，但是还是只有一条：❯ /history\n\nGemini 网页端最近历史会话：\n\nAI游戏开发引擎推荐\n\n输入 /history <序号> （例如 /history 2）即可切换。' },
+    // 4) Glued truncated preview ending with ellipsis + full copy (no newline separator)
+    { innerText: '好，接下来的问题：回复里边顺序错了，这是cli上的显示：始终允许\n\n✦ Thought · 2…好，接下来的问题：回复里边顺序错了，这是cli上的显示：始终允许\n\n✦ Thought · 27 steps\n已完成优化。' },
+    // 5) Multi-line copy glued directly to collapsed single-line copy
+    { innerText: '用/history命令看不到所有历史消息了，只剩下一条❯ /history\n\nGemini 网页端最近历史会话：\n\nAI游戏开发引擎推荐 (当前)用/history命令看不到所有历史消息了，只剩下一条❯ /historyGemini 网页端最近历史会话：AI游戏开发引擎推荐 (当前)' },
+    // 6) Legitimate non-duplicate prompt containing ellipsis in the middle must stay intact
+    { innerText: '如果文件不存在…请直接报错并退出，不要创建空文件。' },
+  ];
+  const resps = userQueries.map((_, i) => ({
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    innerText: 'Reply ' + (i + 1),
+  }));
+
+  let listener = null;
+  const sandbox = {
+    window: {
+      __GWB_DOM_INSTALLED__: false,
+      addEventListener: () => {},
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    },
+    location: { href: 'https://gemini.google.com/app/dedupe_test_conv' },
+    document: {
+      title: 'Dedupe Test',
+      querySelector: () => null,
+      querySelectorAll: (sel) => {
+        if (sel.includes('user-query')) return userQueries;
+        if (sel === 'model-response') return resps;
+        return [];
+      },
+    },
+    chrome: {
+      runtime: {
+        onMessage: { addListener: (fn) => { listener = fn; } },
+        sendMessage: () => {},
+      },
+    },
+    Node: { TEXT_NODE: 3, ELEMENT_NODE: 1 },
+    MutationObserver: function () { this.observe = () => {}; this.disconnect = () => {}; },
+    setTimeout,
+    clearTimeout,
+    console,
+  };
+  sandbox.self = sandbox;
+  sandbox.globalThis = sandbox;
+  const domCode = fs.readFileSync(path.join(__dirname, '..', 'extension', 'src', 'content', 'bridge-dom.js'), 'utf8');
+  vm.runInNewContext(domCode, sandbox, { filename: 'bridge-dom.js' });
+
+  const snap = await new Promise((resolve) =>
+    listener({ type: 'BRIDGE_GET_CONVERSATION_PROGRESS', includeTurns: true, exact: true }, {}, resolve)
+  );
+  assert.equal(snap.ok, true);
+  assert.equal(snap.turns.length, 6);
+  assert.equal(snap.turns[0].userPrompt, '@Gembridge 提交并推送吧');
+  assert.equal(snap.turns[1].userPrompt, '@Gembridge 帮我优化本地~/gemini-web-bridge-cli项目');
+  assert.equal(
+    snap.turns[2].userPrompt,
+    '我退出，用launch_all重启了，但是还是只有一条：❯ /history\n\nGemini 网页端最近历史会话：\n\nAI游戏开发引擎推荐\n\n输入 /history <序号> （例如 /history 2）即可切换。'
+  );
+  assert.equal(
+    snap.turns[3].userPrompt,
+    '好，接下来的问题：回复里边顺序错了，这是cli上的显示：始终允许\n\n✦ Thought · 27 steps\n已完成优化。'
+  );
+  assert.equal(
+    snap.turns[4].userPrompt,
+    '用/history命令看不到所有历史消息了，只剩下一条❯ /history\n\nGemini 网页端最近历史会话：\n\nAI游戏开发引擎推荐 (当前)'
+  );
+  assert.equal(
+    snap.turns[5].userPrompt,
+    '如果文件不存在…请直接报错并退出，不要创建空文件。'
+  );
+}
+
 (async () => {
   await testEarlyCancelBeforeSend();
   await testLateReflowBeforeTurnDone();
@@ -1306,6 +1387,7 @@ async function testListConversationsExpandsWhenOnlyCurrentLinkVisible() {
   await testWsStabilityAndExactOpen();
   await testStaleConfirmationCardIgnoredAfterAlwaysAllowReply();
   await testListConversationsExpandsWhenOnlyCurrentLinkVisible();
+  await testDedupeRepeatedUserPromptsAllWebVariants();
 })().catch((err) => {
   console.error(err);
   process.exit(1);
