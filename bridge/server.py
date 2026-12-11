@@ -803,6 +803,8 @@ async def query_conversation_progress(
     target: str = "",
     *,
     full: bool = False,
+    exact: bool = False,
+    include_turns: bool = False,
     open_if_closed: bool = True,
     session_key: str = "",
 ) -> Dict[str, Any]:
@@ -936,7 +938,9 @@ async def query_conversation_progress(
     inspect_req: Dict[str, Any] = {
         "type": "INSPECT_CONVERSATION_PROGRESS",
         "target": target.strip(),
-        "full": bool(full),
+        "full": bool(full or exact or include_turns),
+        "exact": bool(exact),
+        "includeTurns": bool(include_turns),
         "openIfClosed": bool(open_if_closed),
     }
     if not target.strip() and target_slot is not None and target_slot.tab_id:
@@ -1000,6 +1004,73 @@ async def query_conversation_progress(
         phase = str(bridge_turn.get("stage") or "sending")
         is_generating = True
 
+    turns_out: List[Dict[str, Any]] = []
+    raw_turns = prog.get("turns")
+    if isinstance(raw_turns, list):
+        for idx, t in enumerate(raw_turns):
+            if not isinstance(t, dict):
+                continue
+            reply_txt = str(t.get("assistantReply") or "")
+            prompt_txt = str(t.get("userPrompt") or "")
+            thought_txt = str(t.get("thought") or "")
+            turns_out.append(
+                {
+                    "turn_index": int(t.get("turnIndex") or (idx + 1)),
+                    "user_prompt": prompt_txt,
+                    "thought_header": str(t.get("thoughtHeader") or ""),
+                    "thought": thought_txt,
+                    "assistant_reply": reply_txt,
+                    "generated_files": list(t.get("generatedFiles") or []),
+                    "has_images": int(t.get("hasImages") or 0),
+                    "tool_cards": list(t.get("toolCards") or []),
+                    "status": str(t.get("status") or ("completed" if reply_txt else "empty")),
+                }
+            )
+    elif include_turns and (prog.get("lastUserPrompt") or prog.get("answerPreview")):
+        turns_out.append(
+            {
+                "turn_index": max(1, int(prog.get("userTurnCount") or prog.get("responseCount") or 1)),
+                "user_prompt": str(prog.get("lastUserPrompt") or ""),
+                "thought_header": str(prog.get("thoughtHeader") or ""),
+                "thought": str(prog.get("thoughtPreview") or ""),
+                "assistant_reply": str(prog.get("answerPreview") or ""),
+                "generated_files": list(prog.get("lastTurnGeneratedFiles") or []),
+                "has_images": int(prog.get("hasImagesInLastTurn") or 0),
+                "tool_cards": list(prog.get("toolCards") or []),
+                "status": phase,
+            }
+        )
+
+    # Keep slot / extension metadata strictly synced with live inspected Web DOM when idle.
+    source_kind = str(resp.get("source") or "active_tab")
+    if (
+        dom_ok
+        and not target.strip()
+        and target_slot is not None
+        and not target_slot.busy
+        and source_kind in {"active_tab", "slot_tab"}
+    ):
+        live_user_turns = int(prog.get("userTurnCount") or 0)
+        is_live_empty = (phase == "empty" and not conv_id and live_user_turns == 0)
+        if target_slot.is_primary:
+            _update_extension_conversation_meta(
+                ext,
+                url=conv_url or None,
+                conversation_id=conv_id,
+                conversation_title=conv_title or None,
+                is_new_chat=is_live_empty,
+                prefer_provided_title=bool(conv_title),
+            )
+            if "userTurnCount" in prog:
+                state.session.turn_count = live_user_turns
+        else:
+            target_slot.conversation_id = conv_id
+            if conv_url:
+                target_slot.url = conv_url
+            target_slot.conversation_title = "" if is_live_empty else conv_title
+            if "userTurnCount" in prog:
+                target_slot.session.turn_count = live_user_turns
+
     err_msg = str(resp.get("error") or prog.get("error") or "")
     return _finalize(
         {
@@ -1045,6 +1116,7 @@ async def query_conversation_progress(
                 "answer_chars": int(prog.get("answerChars") or 0),
                 "answer_preview": str(prog.get("answerPreview") or ""),
             },
+            "turns": turns_out,
             "bridge_turn": bridge_turn,
             "last_turn_summary": last_turn,
             "session": sess_snap,
@@ -4059,6 +4131,8 @@ async def api_conversation_progress(
     request: Request,
     target: str = "",
     full: bool = False,
+    exact: bool = False,
+    include_turns: bool = False,
     open_if_closed: bool = True,
     session: str = "",
 ) -> JSONResponse:
@@ -4067,6 +4141,8 @@ async def api_conversation_progress(
     report = await query_conversation_progress(
         target=target,
         full=full,
+        exact=exact,
+        include_turns=include_turns,
         open_if_closed=open_if_closed,
         session_key=req_session,
     )

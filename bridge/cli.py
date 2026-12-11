@@ -103,6 +103,7 @@ SLASH_COMMANDS: list[Tuple[str, str]] = [
     *V11_SLASH_COMMANDS,
     ("/history", "列出或切换历史会话 (/history 查看列表，/history 2 切到第2条)"),
     ("/progress", "实时查看 Gemini 网页端对话进度与生成状态 (/progress [序号|ID|URL|关键词] [--full])"),
+    ("/sync", "从 Gemini 网页端严格 1:1 同步并还原当前会话的全部状态与输出"),
     ("/download", "下载当前 Gemini 对话生成的文件 (/download 最新 · list 列表 · all 全部 · <序号/文件名> · --to <目录>)"),
     ("/browser", "显示或隐藏后台 Gemini 网页窗口"),
     ("/ui", "唤起伴生小窗控制面板 (账号/额度/媒体/网页显隐)"),
@@ -493,12 +494,26 @@ def _fetch_progress_report(
     target: str = "",
     *,
     full: bool = False,
+    exact: bool = False,
+    include_turns: bool = False,
+    open_if_closed: bool = True,
+    session_key: Optional[str] = None,
+    timeout_s: float = 35.0,
 ) -> Tuple[bool, Dict[str, Any]]:
     """Query Bridge `/api/progress` without touching `turn_lock`."""
+    params: Dict[str, str] = {"target": target, "full": "1" if full else "0"}
+    if exact:
+        params["exact"] = "1"
+    if include_turns:
+        params["include_turns"] = "1"
+    if not open_if_closed:
+        params["open_if_closed"] = "0"
+    if session_key is not None:
+        params["session"] = session_key
     r = client.get(
         f"{base_url}/api/progress",
-        params={"target": target, "full": "1" if full else "0"},
-        timeout=35.0,
+        params=params,
+        timeout=timeout_s,
     )
     data = r.json() if r.content else {}
     if r.status_code != 200:
@@ -2382,7 +2397,21 @@ def attach_job_live(
         _unpin_status_bar()
 
 
-def _render_tasks_table(console: Console, task_manager: TuiTaskManager) -> None:
+def _render_tasks_table(
+    console: Console,
+    task_manager: TuiTaskManager,
+    *,
+    client: Optional[httpx.Client] = None,
+    base_url: str = "",
+) -> None:
+    if client is not None and base_url:
+        _sync_sessions_meta_from_bridge(
+            client,
+            base_url,
+            task_manager,
+            fetch_slots=True,
+            drop_stale_primary=True,
+        )
     tbl = Table(
         title=f"交互式并发任务会话 (当前: #{task_manager.active_index})",
         border_style="#334155",
@@ -2410,6 +2439,12 @@ def _render_tasks_table(console: Console, task_manager: TuiTaskManager) -> None:
             st_lbl = "[#94a3b8]○ 已中断[/]"
         elif job and job.status == "error":
             st_lbl = "[#ef4444]○ 上轮出错[/]"
+        elif sess.web_phase in {"thinking", "generating", "tool_call", "waiting_response"}:
+            st_lbl = f"[bold #eab308]● 网页运行中 ({sess.web_phase})[/]"
+        elif sess.web_phase == "waiting_approval":
+            st_lbl = "[bold #f97316]⚠ 网页等待确认[/]"
+        elif sess.web_phase == "error":
+            st_lbl = "[#ef4444]○ 网页出错[/]"
         else:
             st_lbl = "[#64748b]○ 空闲[/]"
         tbl.add_row(
@@ -2474,7 +2509,7 @@ def _handle_multitask_command(
         cmd_word = user_in.split(" ", 1)[0]
         arg = user_in[len(cmd_word) :].strip()
         if not arg:
-            _render_tasks_table(console, task_manager)
+            _render_tasks_table(console, task_manager, client=client, base_url=base_url)
             return True
         parts = arg.split(None, 1)
         sub = parts[0].lower()
@@ -2492,7 +2527,7 @@ def _handle_multitask_command(
                 outgoing = _consume_queued_attachments(rest, queued_attachments, console)
                 send_turn(outgoing)
             return True
-        if sub in {"close", "rm", "del"}:
+        if sub in {"close", "rm", "del", "delete"}:
             if not rest:
                 console.print("[#eab308]用法: /task close <会话编号>[/]")
                 return True
@@ -2507,9 +2542,13 @@ def _handle_multitask_command(
             if not ok:
                 console.print(f"[bold #ef4444]{err}[/]")
                 return True
+            if err == "reset":
+                _sync_client_session_header(client, task_manager.active_session.session_key)
+                console.print(f"[#22c55e]已清空并重置会话 #{idx}[/] [#94a3b8]（已清除历史记录）[/]")
+                return True
             _close_backend_slot_for_session(client, base_url, skey)
             _sync_client_session_header(client, task_manager.active_session.session_key)
-            console.print(f"[#22c55e]已关闭会话 #{idx}[/] [#94a3b8]（当前已回到会话 #{task_manager.active_index}）[/]")
+            console.print(f"[#22c55e]已关闭会话 #{idx}[/] [#94a3b8]（当前已切到会话 #{task_manager.active_index}）[/]")
             return True
         raw_idx = sub.lstrip("#")
         if raw_idx.isdigit():
@@ -2575,50 +2614,80 @@ def _sync_sessions_meta_from_bridge(
     base_url: str,
     task_manager: TuiTaskManager,
     state_data: Optional[Dict[str, Any]] = None,
+    *,
+    fetch_slots: bool = False,
+    drop_stale_primary: bool = True,
 ) -> None:
-    """Capture latest Gemini Web conversation_id / url for each TUI session before saving."""
-    primary = task_manager.get_session(1)
+    """Reconcile TUI sessions strictly with live Bridge /api/state and /api/slots."""
     st = state_data
     if st is None:
         try:
             st = fetch_state(client, base_url)
         except Exception:
             st = None
-    # Only the primary slot's metadata is exposed by /api/state. Syncing it in
-    # standalone --session mode would overwrite the bound session's own data.
-    if primary is not None and not primary.session_key and isinstance(st, dict) and st.get("ok"):
-        ext = st.get("extension") or {}
+    ext: Optional[Dict[str, Any]] = None
+    if isinstance(st, dict) and st.get("ok") and isinstance(st.get("extension"), dict):
+        ext = st.get("extension")
+
+    slots_list: Optional[List[Dict[str, Any]]] = None
+    has_secondary = any(bool(s.session_key) for s in task_manager.list_sessions())
+    if fetch_slots or has_secondary or len(task_manager.sessions) > 1:
+        try:
+            r = client.get(f"{base_url}/api/slots", timeout=2.5)
+            if r.status_code == 200:
+                raw_slots = (r.json() or {}).get("slots")
+                if isinstance(raw_slots, list):
+                    slots_list = [s for s in raw_slots if isinstance(s, dict)]
+        except Exception:
+            slots_list = None
+
+    reconcile_fn = getattr(task_manager, "reconcile_with_bridge", None)
+    if callable(reconcile_fn):
+        reconcile_fn(
+            slots_list,
+            primary_ext=ext,
+            drop_stale_primary=drop_stale_primary,
+        )
+        return
+    primary = task_manager.get_session(1)
+    if primary is not None and not getattr(primary, "session_key", "") and isinstance(ext, dict):
         cid = str(ext.get("conversation_id") or "").strip()
         url = str(ext.get("url") or "").strip()
         if cid:
             primary.conversation_id = cid
         if url.startswith("https://gemini.google.com/"):
             primary.conversation_url = url
-    if len(task_manager.sessions) <= 1:
-        return
+
+
+def _sync_session_from_web(
+    client: httpx.Client,
+    base_url: str,
+    task_manager: TuiTaskManager,
+    sess: TuiTaskSession,
+    *,
+    open_if_closed: bool = False,
+    timeout_s: float = 12.0,
+) -> Optional[Dict[str, Any]]:
+    """Pull live Web DOM/RPC turns & status for `sess` and apply strictly 1:1."""
     try:
-        r = client.get(f"{base_url}/api/slots", timeout=2.0)
-        if r.status_code != 200:
-            return
-        by_key = {
-            str(s.get("session_key") or "").strip(): s
-            for s in ((r.json() or {}).get("slots") or [])
-            if isinstance(s, dict)
-        }
-        for sess in task_manager.list_sessions():
-            if not sess.session_key:
-                continue
-            slot_info = by_key.get(sess.session_key)
-            if not slot_info:
-                continue
-            cid = str(slot_info.get("conversation_id") or "").strip()
-            url = str(slot_info.get("url") or "").strip()
-            if cid:
-                sess.conversation_id = cid
-            if url.startswith("https://gemini.google.com/"):
-                sess.conversation_url = url
+        ok, data = _fetch_progress_report(
+            client,
+            base_url,
+            "",
+            full=True,
+            exact=True,
+            include_turns=True,
+            open_if_closed=open_if_closed,
+            session_key=sess.session_key,
+            timeout_s=timeout_s,
+        )
+        if not ok or not isinstance(data, dict):
+            return None
+        if task_manager.apply_web_snapshot(sess, data):
+            return data
     except Exception:
-        pass
+        return None
+    return None
 
 
 def _restore_sessions_on_bridge(
@@ -2648,31 +2717,78 @@ def _restore_sessions_on_bridge(
     return restored_primary
 
 
+_WEB_PHASE_LABELS = {
+    "completed": "已完成",
+    "done": "已完成",
+    "idle": "空闲",
+    "empty": "空白新对话",
+    "thinking": "思考中",
+    "generating": "生成中",
+    "tool_call": "工具调用中",
+    "waiting_approval": "等待确认",
+    "waiting_response": "等待回复",
+    "loading": "加载中",
+    "error": "页面错误",
+}
+
+
 def _render_restored_transcript(
     console: Console,
     sess: TuiTaskSession,
     *,
-    max_turns: int = 10,
+    max_turns: Optional[int] = None,
     is_startup: bool = False,
     other_sessions: Optional[list[TuiTaskSession]] = None,
+    web_report: Optional[Dict[str, Any]] = None,
+    is_sync: bool = False,
 ) -> None:
-    """Visually replay a restored session's recent turns so the window looks like where you left off."""
+    """Visually render a session's conversation state (1:1 from Web when synced, or restored snapshot)."""
     total_sessions = 1 + len(other_sessions or [])
-    if is_startup:
-        sess_note = f" · 共 {total_sessions} 个会话" if total_sessions > 1 else ""
+    web_synced = isinstance(web_report, dict) and bool(web_report.get("ok"))
+    phase = str((web_report or {}).get("phase") or sess.web_phase or "").strip()
+    phase_lbl = _WEB_PHASE_LABELS.get(phase, phase) if phase else ""
+    conv_meta = (web_report or {}).get("conversation") if isinstance((web_report or {}).get("conversation"), dict) else {}
+    dom_meta = (web_report or {}).get("dom") if isinstance((web_report or {}).get("dom"), dict) else {}
+
+    meta_bits: list[str] = []
+    if web_synced and phase_lbl:
+        meta_bits.append(f"网页状态: {phase_lbl}")
+    if conv_meta.get("active_model"):
+        meta_bits.append(str(conv_meta["active_model"]))
+    if conv_meta.get("chat_mode"):
+        meta_bits.append(str(conv_meta["chat_mode"]))
+    if sess.turn_count > 0 or web_synced:
+        meta_bits.append(f"共 {sess.turn_count} 轮")
+    meta_suffix = (" · " + " · ".join(meta_bits)) if meta_bits else ""
+
+    if is_sync:
         console.print(
-            f"[#38bdf8]── 已恢复上次退出时的会话窗口（会话 #{sess.index} · {sess.title}{sess_note}）──[/]"
+            f"[#38bdf8]── 已 1:1 同步网页端会话（会话 #{sess.index} · {sess.title}{meta_suffix}）──[/]"
+        )
+    elif is_startup:
+        sess_note = f" · 共 {total_sessions} 个会话" if total_sessions > 1 else ""
+        sync_tag = " · 已与网页端 1:1 同步" if web_synced else ""
+        console.print(
+            f"[#38bdf8]── 已恢复上次退出时的会话窗口（会话 #{sess.index} · {sess.title}{sess_note}{meta_suffix}{sync_tag}）──[/]"
         )
         if other_sessions:
             others_txt = " · ".join(f"#{s.index} {s.title}" for s in other_sessions)
             console.print(f"[#94a3b8]其他已恢复会话: {others_txt}（输入 /tasks 查看 · /task <编号> 切换）[/]")
     else:
+        src_lbl = "网页实时状态 1:1 同步" if web_synced else "恢复上次记录"
         console.print(
-            f"[#38bdf8]── 已切换到会话 #{sess.index}（{sess.title} · 恢复上次记录）──[/]"
+            f"[#38bdf8]── 已切换到会话 #{sess.index}（{sess.title} · {src_lbl}{meta_suffix}）──[/]"
         )
 
-    entries = sess.transcript[-max_turns:]
+    entries = sess.transcript if max_turns is None else sess.transcript[-max_turns:]
     if not entries:
+        if web_synced:
+            if phase == "empty":
+                console.print("[#64748b]当前网页端为空白新对话（0 轮）。[/]")
+            elif phase in {"thinking", "generating", "tool_call", "waiting_approval", "waiting_response", "loading"}:
+                console.print(f"[bold #eab308]● 网页端正在进行中（{phase_lbl}）...[/]")
+            elif dom_meta.get("page_error"):
+                console.print(f"[bold #ef4444]网页端错误:[/] {dom_meta['page_error']}")
         console.print()
         return
 
@@ -2688,12 +2804,22 @@ def _render_restored_transcript(
             console.print(Text.assemble(("❯ ", "bold #60a5fa"), (prompt_txt, "#e2e8f0")))
             console.print()
         steps = entry.get("thought_steps") or []
+        thought_hdr = str(entry.get("thought_header") or "").strip()
         elapsed_s = int(entry.get("elapsed_s") or 0)
         if steps:
-            dur = max(1, elapsed_s)
-            console.print(
-                f"[#94a3b8]✦ Thought for {dur}s · {len(steps)} steps (Ctrl+T 查看)[/]"
-            )
+            if elapsed_s > 0:
+                console.print(
+                    f"[#94a3b8]✦ Thought for {elapsed_s}s · {len(steps)} steps (Ctrl+T 查看)[/]"
+                )
+            elif thought_hdr:
+                console.print(f"[#94a3b8]✦ {thought_hdr} · {len(steps)} steps[/]")
+            else:
+                console.print(f"[#94a3b8]✦ Thought · {len(steps)} steps[/]")
+        elif thought_hdr:
+            console.print(f"[#94a3b8]✦ {thought_hdr}[/]")
+        tool_cards = entry.get("tool_cards") or []
+        for tc in tool_cards:
+            console.print(f"[#94a3b8]⚙ {tc}[/]")
         status = str(entry.get("status") or "done")
         if status == "error":
             err_txt = str(entry.get("error") or "Task failed")
@@ -2704,9 +2830,34 @@ def _render_restored_transcript(
                 console.print(Markdown(ans_md))
             elif status == "cancelled":
                 console.print("[#eab308][本轮已中断][/]")
+            elif status in {"thinking", "generating", "tool_call", "waiting_approval", "waiting_response", "running"}:
+                t_lbl = _WEB_PHASE_LABELS.get(status, status)
+                console.print(f"[bold #eab308][网页端{t_lbl}...][/]")
             else:
-                console.print("[#64748b](empty response)[/]")
+                gen_files = entry.get("generated_files") or []
+                has_imgs = int(entry.get("has_images") or 0)
+                if not gen_files and has_imgs <= 0:
+                    console.print("[#64748b](empty response)[/]")
+        gen_files = entry.get("generated_files") or []
+        if gen_files:
+            names = "、".join(str(f.get("filename") or "file") for f in gen_files if isinstance(f, dict))
+            if names:
+                console.print(f"[#38bdf8]📎 生成文件: {names}[/] [#94a3b8]（输入 /download 下载）[/]")
+        has_imgs = int(entry.get("has_images") or 0)
+        if has_imgs > 0:
+            console.print(f"[#38bdf8]🖼 包含 {has_imgs} 张图片[/]")
         console.print()
+
+    if web_synced:
+        conf_cards = dom_meta.get("confirmation_cards") or []
+        for card in conf_cards:
+            console.print(f"[bold #f97316]⚠ 网页端等待确认:[/] {card}")
+        if dom_meta.get("page_error"):
+            console.print(f"[bold #ef4444]网页端错误:[/] {dom_meta['page_error']}")
+        if web_report.get("is_generating"):
+            console.print(
+                f"[bold #eab308]● 网页端仍在生成中（{phase_lbl or phase}），输入 /sync 或 /progress 刷新最新状态[/]"
+            )
 
 
 _SHUTDOWN_DONE = False
@@ -3139,7 +3290,8 @@ def run_tui(
     displayed_restored_sessions: set[int] = set()
     if not fresh:
         saved_ws = load_workspace_state(ws_state_path)
-        if saved_ws and task_manager.restore_from_snapshot(saved_ws["tasks"]):
+        restored_ok = bool(saved_ws and task_manager.restore_from_snapshot(saved_ws["tasks"]))
+        if restored_ok and saved_ws:
             trace_mode = saved_ws["trace_mode"]
             turn_history.extend(saved_ws["turn_history"])
             queued_attachments.extend(saved_ws["queued_attachments"])
@@ -3147,15 +3299,44 @@ def run_tui(
                 if _restore_sessions_on_bridge(client, base_url, task_manager):
                     state_cache["data"] = fetch_state(client, base_url)
                     state_cache["ts"] = time.monotonic()
+        if (state_cache.get("data") or {}).get("ok"):
+            _sync_sessions_meta_from_bridge(
+                client,
+                base_url,
+                task_manager,
+                state_data=state_cache.get("data"),
+                fetch_slots=True,
+                drop_stale_primary=True,
+            )
             active_restored = task_manager.active_session
-            others = [s for s in task_manager.list_sessions() if s.index != active_restored.index]
-            if active_restored.transcript or others:
-                _render_restored_transcript(
-                    console,
-                    active_restored,
-                    is_startup=True,
-                    other_sessions=others,
-                )
+            web_rep = _sync_session_from_web(
+                client,
+                base_url,
+                task_manager,
+                active_restored,
+                open_if_closed=False,
+            )
+        else:
+            active_restored = task_manager.active_session
+            web_rep = None
+        others = [s for s in task_manager.list_sessions() if s.index != active_restored.index]
+        if restored_ok and (active_restored.transcript or others or web_rep is not None):
+            _render_restored_transcript(
+                console,
+                active_restored,
+                is_startup=True,
+                other_sessions=others,
+                web_report=web_rep,
+            )
+            displayed_restored_sessions.add(active_restored.index)
+        elif (not restored_ok) and web_rep is not None and (active_restored.transcript or web_rep.get("is_generating")):
+            _render_restored_transcript(
+                console,
+                active_restored,
+                is_sync=True,
+                other_sessions=others,
+                web_report=web_rep,
+            )
             displayed_restored_sessions.add(active_restored.index)
 
     _sync_client_session_header(client, task_manager.active_session.session_key)
@@ -3272,13 +3453,37 @@ def run_tui(
             last_trace_store=last_trace,
             state_cache=state_cache,
         )
+        low_cmd = (prompt_text or "").strip().lower()
+        cmd_head = low_cmd.split(None, 1)[0] if low_cmd else ""
+        is_history_switch = cmd_head in {"/history", "/chats", "/resume"} and len(low_cmd.split(None, 1)) > 1
+        is_control_cmd = cmd_head in {
+            "/history", "/chats", "/resume", "/models", "/model",
+            "/thinking", "/mode", "/usage", "/download", "/files",
+        }
         if outcome == "done":
-            _record_trace_history(prepared)
-            _record_job_transcript(active, job, thought_steps=list(last_trace.get("steps") or []))
+            if not is_control_cmd:
+                _record_trace_history(prepared)
+                _record_job_transcript(active, job, thought_steps=list(last_trace.get("steps") or []))
         elif outcome in {"error", "cancelled"}:
-            _record_job_transcript(active, job)
+            if not is_control_cmd:
+                _record_job_transcript(active, job)
         console.print()
         state_cache["ts"] = 0.0
+        if outcome in {"done", "error", "cancelled"}:
+            web_rep = _sync_session_from_web(
+                client,
+                base_url,
+                task_manager,
+                active,
+                open_if_closed=False,
+            )
+            if is_history_switch and web_rep is not None:
+                _render_restored_transcript(
+                    console,
+                    active,
+                    is_sync=True,
+                    web_report=web_rep,
+                )
         _save_workspace(fetch_remote=(outcome == "done"))
         rc = (
             0 if outcome == "done"
@@ -3357,12 +3562,22 @@ def run_tui(
             console.print()
             _save_workspace(fetch_remote=True)
             return
-        if target.index not in displayed_restored_sessions and target.transcript:
-            displayed_restored_sessions.add(target.index)
+        web_rep = _sync_session_from_web(
+            client,
+            base_url,
+            task_manager,
+            target,
+            open_if_closed=False,
+        )
+        displayed_restored_sessions.add(target.index)
+        if web_rep is not None:
+            _render_restored_transcript(console, target, is_startup=False, web_report=web_rep)
+            _save_workspace(fetch_remote=False)
+            return
+        if target.transcript:
             _render_restored_transcript(console, target, is_startup=False)
             _save_workspace(fetch_remote=False)
             return
-        displayed_restored_sessions.add(target.index)
         console.print(
             f"[#38bdf8]已切换到会话 #{target.index}[/] [bold]{target.title}[/] "
             f"[#94a3b8]（共 {target.turn_count} 轮，直接输入即可继续对话）[/]"
@@ -3561,6 +3776,37 @@ def run_tui(
                 continue
             if low in {"/help", "help", "?"}:
                 print_help(console)
+                continue
+            if low in {"/sync", "/refresh"}:
+                state_cache["data"] = fetch_state(client, base_url)
+                state_cache["ts"] = time.monotonic()
+                _sync_sessions_meta_from_bridge(
+                    client,
+                    base_url,
+                    task_manager,
+                    state_data=state_cache.get("data"),
+                    fetch_slots=True,
+                    drop_stale_primary=True,
+                )
+                active_sess = task_manager.active_session
+                _sync_client_session_header(client, active_sess.session_key)
+                web_rep = _sync_session_from_web(
+                    client,
+                    base_url,
+                    task_manager,
+                    active_sess,
+                    open_if_closed=False,
+                )
+                if web_rep is not None:
+                    _render_restored_transcript(
+                        console,
+                        active_sess,
+                        is_sync=True,
+                        web_report=web_rep,
+                    )
+                else:
+                    console.print("[#eab308]未能从网页端获取实时会话状态（请确认 Gemini 网页已连接并打开对应会话）。[/]")
+                _save_workspace(fetch_remote=False)
                 continue
             if low == "/clear":
                 console.clear()

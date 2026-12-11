@@ -882,9 +882,70 @@
     };
   }
 
+  function extractResponseFallbackText(respEl) {
+    if (!respEl) return '';
+    let fbRaw = '';
+    if (typeof respEl.cloneNode === 'function') {
+      const clone = respEl.cloneNode(true);
+      if (clone && typeof clone.querySelectorAll === 'function') {
+        clone.querySelectorAll(
+          'model-thoughts, tool-call-card, remy-confirmation-card-v2, remy-confirmation-card, .thoughts-header, .thought-header, button, mat-icon, svg'
+        ).forEach(function (n) { n.remove(); });
+      }
+      fbRaw = (clone && (clone.innerText || clone.textContent)) || '';
+    } else if (!(typeof respEl.querySelector === 'function' && respEl.querySelector('model-thoughts, tool-call-card, remy-confirmation-card-v2'))) {
+      fbRaw = respEl.innerText || '';
+    }
+    const fb = normText(fbRaw);
+    if (fb && !/^gemini\s*(?:说|said)\s*[:：]?$/i.test(fb)) {
+      return fb;
+    }
+    return '';
+  }
+
+  function countContentImagesInResponse(respEl) {
+    let count = 0;
+    if (respEl && typeof respEl.querySelectorAll === 'function') {
+      for (const im of respEl.querySelectorAll('img')) {
+        if (im.closest && im.closest('generated-file')) continue;
+        const src = im.currentSrc || im.src || '';
+        if (!src || src.indexOf('favicon') !== -1 || src.indexOf('avatar') !== -1) continue;
+        const w = im.naturalWidth || im.width || 0;
+        const h = im.naturalHeight || im.height || 0;
+        if (w >= 64 || h >= 64 || src.startsWith('data:image/') || src.indexOf('googleusercontent.com') !== -1) {
+          count++;
+        }
+      }
+    }
+    return count;
+  }
+
+  function extractThoughtHeader(respEl) {
+    if (!respEl || typeof respEl.querySelector !== 'function') return '';
+    const mt = respEl.querySelector('model-thoughts');
+    if (!mt) return '';
+    const hdr = (typeof mt.querySelector === 'function')
+      ? (mt.querySelector('button, [role="button"], .thoughts-header, .thought-header') || mt)
+      : mt;
+    return normText(hdr.textContent || '').slice(0, 140);
+  }
+
+  function extractToolCardsText(respEl) {
+    const toolCardEls = (respEl && typeof respEl.querySelectorAll === 'function')
+      ? Array.from(respEl.querySelectorAll('tool-call-card, remy-confirmation-card-v2'))
+      : [];
+    const cards = [];
+    for (const tc of toolCardEls.slice(-6)) {
+      const txt = normText(tc.textContent || '');
+      if (txt) cards.push(txt.slice(0, 140));
+    }
+    return cards;
+  }
+
   function collectConversationProgress(opts) {
     const exact = !!(opts && opts.exact);
-    const full = exact || !!(opts && opts.full);
+    const includeTurns = exact || !!(opts && opts.includeTurns);
+    const full = exact || includeTurns || !!(opts && opts.full);
     const maxPromptChars = exact ? 0 : (full ? 1200 : 400);
     const maxThoughtChars = exact ? 0 : (full ? 6000 : 1200);
     const maxAnswerChars = exact ? 0 : (full ? 12000 : 1800);
@@ -1001,7 +1062,43 @@
       phase = 'waiting_response';
     }
 
-    return {
+    let turns = undefined;
+    if (includeTurns) {
+      turns = [];
+      const totalTurns = Math.max(userTurnEls.length, resps.length);
+      for (let ti = 0; ti < totalTurns; ti++) {
+        const uEl = userTurnEls[ti] || null;
+        const rEl = resps[ti] || null;
+        const turnNo = ti + 1;
+        const uPrompt = uEl ? cleanUserTurnText(uEl, true) : '';
+        const tHeader = rEl ? extractThoughtHeader(rEl) : '';
+        const tThought = rEl ? extractThinkingText(rEl) : '';
+        let tAnswer = rEl ? extractResponseMarkdown(rEl) : '';
+        if (!tAnswer && rEl) {
+          tAnswer = extractResponseFallbackText(rEl);
+        }
+        const tFiles = generatedFiles.filter(function (f) { return f.turnIndex === turnNo; });
+        const tImages = countContentImagesInResponse(rEl);
+        const tToolCards = extractToolCardsText(rEl);
+        const isLast = (ti === totalTurns - 1);
+        const tStatus = isLast
+          ? phase
+          : ((tAnswer || tFiles.length > 0 || tImages > 0) ? 'completed' : 'empty');
+        turns.push({
+          turnIndex: turnNo,
+          userPrompt: uPrompt,
+          thoughtHeader: tHeader,
+          thought: tThought,
+          assistantReply: tAnswer,
+          generatedFiles: tFiles,
+          hasImages: tImages,
+          toolCards: tToolCards,
+          status: tStatus
+        });
+      }
+    }
+
+    const resultObj = {
       ok: true,
       url: url,
       conversationId: convId,
@@ -1039,6 +1136,10 @@
       } : null,
       inspectedAt: new Date().toISOString()
     };
+    if (Array.isArray(turns)) {
+      resultObj.turns = turns;
+    }
+    return resultObj;
   }
 
   async function inspectDom(action) {

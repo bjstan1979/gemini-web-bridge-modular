@@ -1485,7 +1485,8 @@
 
   async function waitForHydratedProgress(tabObj, opts) {
     const exact = !!(opts && opts.exact);
-    const full = exact || !!(opts && opts.full);
+    const includeTurns = exact || !!(opts && opts.includeTurns);
+    const full = exact || includeTurns || !!(opts && opts.full);
     const timeoutMs = Number((opts && opts.timeoutMs) || 12000);
     const expectedConvId = String((opts && opts.expectedConvId) || '');
     const excludeConvId = String((opts && opts.excludeConvId) || '');
@@ -1516,7 +1517,7 @@
       try {
         const p = await ensureContentScriptAndSend(tabObj, {
           type: 'BRIDGE_CONVERSATION_PROGRESS',
-          payload: { full: full, exact: exact }
+          payload: { full: full, exact: exact, includeTurns: includeTurns }
         });
         if (matchesExpected(p)) {
           latestProg = p;
@@ -1541,7 +1542,7 @@
               await new Promise(function (r) { setTimeout(r, 450); });
               const settled = await ensureContentScriptAndSend(tabObj, {
                 type: 'BRIDGE_CONVERSATION_PROGRESS',
-                payload: { full: full, exact: exact }
+                payload: { full: full, exact: exact, includeTurns: includeTurns }
               });
               if (matchesExpected(settled)) {
                 latestProg = settled;
@@ -1564,7 +1565,7 @@
       try {
         const fallback = await ensureContentScriptAndSend(tabObj, {
           type: 'BRIDGE_CONVERSATION_PROGRESS',
-          payload: { full: full, exact: exact }
+          payload: { full: full, exact: exact, includeTurns: includeTurns }
         });
         if (matchesExpected(fallback)) {
           latestProg = fallback;
@@ -1581,7 +1582,8 @@
     const slotRec = reqSlotId ? slotTabs.get(reqSlotId) : null;
     const explicitTabId = Number(msg && msg.tabId) || (slotRec && Number(slotRec.tabId)) || 0;
     const exact = !!(msg && msg.exact);
-    const full = exact || !!(msg && msg.full);
+    const includeTurns = exact || !!(msg && msg.includeTurns);
+    const full = exact || includeTurns || !!(msg && msg.full);
     const openIfClosed = !(msg && msg.openIfClosed === false);
 
     const allTabs = await chrome.tabs.query({
@@ -1611,7 +1613,7 @@
       }
       const prog = await ensureContentScriptAndSend(slotTab, {
         type: 'BRIDGE_CONVERSATION_PROGRESS',
-        payload: { full: full, exact: exact }
+        payload: { full: full, exact: exact, includeTurns: includeTurns }
       });
       return {
         ok: !!(prog && prog.ok),
@@ -1636,7 +1638,7 @@
       }
       const prog = await ensureContentScriptAndSend(primaryTab, {
         type: 'BRIDGE_CONVERSATION_PROGRESS',
-        payload: { full: full, exact: exact }
+        payload: { full: full, exact: exact, includeTurns: includeTurns }
       });
       return {
         ok: !!(prog && prog.ok),
@@ -1697,7 +1699,7 @@
     if (matchedTab && matchedTab.id) {
       const prog = await ensureContentScriptAndSend(matchedTab, {
         type: 'BRIDGE_CONVERSATION_PROGRESS',
-        payload: { full: full, exact: exact }
+        payload: { full: full, exact: exact, includeTurns: includeTurns }
       });
       return {
         ok: !!(prog && prog.ok),
@@ -1767,7 +1769,22 @@
               lastUserPrompt: rpcProg.lastUserPrompt || '',
               thoughtHeader: rpcProg.thoughtHeader || '',
               answerPreview: rpcProg.lastReply || '',
-              answerChars: rpcProg.lastReplyChars || 0
+              answerChars: rpcProg.lastReplyChars || 0,
+              turns: includeTurns && Array.isArray(rpcProg.turns)
+                ? rpcProg.turns.map(function (t, i) {
+                    return {
+                      turnIndex: i + 1,
+                      userPrompt: String((t && t.userPrompt) || ''),
+                      thoughtHeader: (t && t.thought) ? String(t.thought).split('\n')[0].trim().slice(0, 140) : '',
+                      thought: String((t && t.thought) || ''),
+                      assistantReply: String((t && t.assistantReply) || ''),
+                      generatedFiles: [],
+                      hasImages: 0,
+                      toolCards: [],
+                      status: (t && t.assistantReply) ? 'completed' : 'empty'
+                    };
+                  })
+                : undefined
             },
             error: ''
           };
@@ -1786,6 +1803,7 @@
       const latestProg = await waitForHydratedProgress(tempTab, {
         full: full,
         exact: exact,
+        includeTurns: includeTurns,
         expectedConvId: expectedInspectId,
         timeoutMs: 12000
       });

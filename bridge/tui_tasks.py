@@ -118,6 +118,8 @@ class TuiTaskSession:
     conversation_id: str = ""
     conversation_url: str = ""
     transcript: List[Dict[str, Any]] = field(default_factory=list)
+    web_phase: str = ""
+    web_synced: bool = False
 
     @property
     def is_running(self) -> bool:
@@ -180,6 +182,15 @@ class TuiTaskManager:
     @property
     def active_session(self) -> TuiTaskSession:
         with self._lock:
+            if self.active_index not in self.sessions:
+                if not self.sessions:
+                    first_title = self.primary_session_key or "主会话"
+                    self.sessions[1] = TuiTaskSession(
+                        index=1,
+                        session_key=self.primary_session_key,
+                        title=first_title,
+                    )
+                self.active_index = min(self.sessions.keys())
             return self.sessions[self.active_index]
 
     def get_session(self, index: int) -> Optional[TuiTaskSession]:
@@ -224,17 +235,37 @@ class TuiTaskManager:
 
     def remove_session(self, index: int) -> Tuple[bool, str]:
         with self._lock:
-            if index == 1:
-                return False, "不能关闭主会话 #1。"
             sess = self.sessions.get(index)
             if sess is None:
                 return False, f"不存在会话 #{index}。"
             if sess.is_running:
                 return False, f"会话 #{index} 仍在后台运行中，请先切回并中断后再关闭。"
-            self.sessions.pop(index, None)
-            if self.active_index == index:
-                self.active_index = 1
-            return True, ""
+            if len(self.sessions) > 1:
+                self.sessions.pop(index, None)
+                if self.active_index == index:
+                    self.active_index = min(self.sessions.keys())
+                return True, ""
+            default_title = sess.session_key or ("主会话" if index == 1 else f"会话 #{index}")
+            has_state = bool(
+                sess.turn_count > 0
+                or sess.conversation_id
+                or sess.conversation_url
+                or sess.transcript
+                or sess.current_job is not None
+                or (sess.title and sess.title != default_title)
+            )
+            if has_state:
+                sess.title = default_title
+                sess.turn_count = 0
+                sess.conversation_id = ""
+                sess.conversation_url = ""
+                sess.transcript.clear()
+                sess.history.clear()
+                sess.current_job = None
+                sess.web_phase = ""
+                sess.web_synced = False
+                return True, "reset"
+            return False, "当前仅剩一个空白会话，无需删除。"
 
     def start_turn(
         self,
@@ -372,8 +403,14 @@ class TuiTaskManager:
                     error=f"Gemini Web Error ({turn_err_code})",
                 )
                 return
+            stripped_prompt = (job.prompt or "").strip().lower()
+            is_control_directive = stripped_prompt.split(None, 1)[0] in {
+                "/history", "/chats", "/resume", "/models", "/model",
+                "/thinking", "/mode", "/usage", "/download", "/files",
+            } or stripped_prompt == "/new"
             with self._lock:
-                session.turn_count += 1
+                if not is_control_directive:
+                    session.turn_count += 1
                 session.history.append(job)
             self._finish_job(session, job, "done")
         except Exception as exc:
@@ -495,8 +532,8 @@ class TuiTaskManager:
                 continue
             max_idx = max(max_idx, idx)
             if idx == 1:
-                skey = self.primary_session_key
-                default_title = self.primary_session_key or "主会话"
+                skey = self.primary_session_key if self.primary_session_key else str(item.get("session_key") or "").strip()
+                default_title = skey or "主会话"
             else:
                 skey = str(item.get("session_key") or f"tui-{idx}").strip() or f"tui-{idx}"
                 default_title = f"会话 #{idx}"
@@ -519,7 +556,7 @@ class TuiTaskManager:
                 conversation_url=str(item.get("conversation_url") or "").strip(),
                 transcript=transcript,
             )
-        if 1 not in restored:
+        if not restored:
             restored[1] = TuiTaskSession(
                 index=1,
                 session_key=self.primary_session_key,
@@ -527,16 +564,230 @@ class TuiTaskManager:
             )
         with self._lock:
             self.sessions = restored
+            fallback_idx = min(restored.keys())
             try:
-                saved_active = int(snapshot.get("active_index") or 1)
+                saved_active = int(snapshot.get("active_index") or fallback_idx)
             except Exception:
-                saved_active = 1
-            self.active_index = saved_active if saved_active in restored else 1
+                saved_active = fallback_idx
+            self.active_index = saved_active if saved_active in restored else fallback_idx
             try:
                 saved_next = int(snapshot.get("next_session_index") or (max_idx + 1))
             except Exception:
                 saved_next = max_idx + 1
             self._next_session_index = max(max_idx + 1, saved_next)
+        return True
+
+    @staticmethod
+    def _is_generic_title(title: str) -> bool:
+        t = str(title or "").strip()
+        if not t:
+            return True
+        low = t.lower()
+        return low in {"new chat", "untitled", "untitled chat", "新对话", "发起新对话", "主会话"}
+
+    def reconcile_with_bridge(
+        self,
+        slots: Optional[List[Dict[str, Any]]] = None,
+        *,
+        primary_ext: Optional[Dict[str, Any]] = None,
+        drop_stale_primary: bool = True,
+    ) -> bool:
+        """Reconcile local TUI task sessions strictly against live bridge slots and Web state."""
+        changed = False
+        slots_list = [s for s in (slots or []) if isinstance(s, dict)]
+        slot_0: Optional[Dict[str, Any]] = None
+        sec_by_key: Dict[str, Dict[str, Any]] = {}
+        for s in slots_list:
+            skey = str(s.get("session_key") or "").strip()
+            if s.get("is_primary") or s.get("slot_id") == "slot_0" or skey in {"", "default"}:
+                slot_0 = s
+            elif skey:
+                sec_by_key[skey] = s
+
+        ext = primary_ext if isinstance(primary_ext, dict) else None
+        ext_connected = bool(ext and ext.get("connected", True))
+
+        with self._lock:
+            # 1) Reconcile primary (default, session_key == "") session if present
+            if not self.primary_session_key:
+                primary_sess = next((s for s in self.sessions.values() if not s.session_key), None)
+                if primary_sess is not None and not primary_sess.is_running:
+                    live_cid = str((ext or {}).get("conversation_id") or (slot_0 or {}).get("conversation_id") or "").strip()
+                    live_url = str((ext or {}).get("url") or (slot_0 or {}).get("url") or "").strip()
+                    live_title = str((ext or {}).get("conversation_title") or (slot_0 or {}).get("conversation_title") or "").strip()
+                    live_turns = int((slot_0 or {}).get("turn_count") or 0)
+                    live_busy = bool((slot_0 or {}).get("busy"))
+
+                    if live_cid or live_turns > 0 or live_busy:
+                        if primary_sess.conversation_id and live_cid and primary_sess.conversation_id != live_cid:
+                            primary_sess.transcript.clear()
+                            primary_sess.current_job = None
+                            changed = True
+                        if live_cid and primary_sess.conversation_id != live_cid:
+                            primary_sess.conversation_id = live_cid
+                            changed = True
+                        if live_url.startswith("https://gemini.google.com/") and primary_sess.conversation_url != live_url:
+                            primary_sess.conversation_url = live_url
+                            changed = True
+                        if live_title and not self._is_generic_title(live_title):
+                            clean_t = live_title[:40]
+                            if primary_sess.title != clean_t:
+                                primary_sess.title = clean_t
+                                changed = True
+                        if slot_0 is not None and (live_turns > 0 or primary_sess.conversation_id == live_cid):
+                            if primary_sess.turn_count != live_turns:
+                                primary_sess.turn_count = live_turns
+                                changed = True
+                    elif ext_connected:
+                        # Live primary tab is confirmed empty/New Chat (no conversation_id, 0 turns, idle).
+                        # Never keep a stale mismatched default historical task!
+                        has_stale = bool(
+                            primary_sess.conversation_id
+                            or primary_sess.conversation_url
+                            or primary_sess.turn_count > 0
+                            or primary_sess.transcript
+                            or primary_sess.title != "主会话"
+                        )
+                        if has_stale:
+                            if drop_stale_primary and len(self.sessions) > 1 and self.active_index != primary_sess.index:
+                                self.sessions.pop(primary_sess.index, None)
+                                changed = True
+                            else:
+                                primary_sess.title = "主会话"
+                                primary_sess.turn_count = 0
+                                primary_sess.conversation_id = ""
+                                primary_sess.conversation_url = ""
+                                primary_sess.transcript.clear()
+                                primary_sess.current_job = None
+                                primary_sess.web_phase = "empty"
+                                changed = True
+
+            # 2) Reconcile secondary sessions against live bridge slots
+            known_keys = {s.session_key for s in self.sessions.values() if s.session_key}
+            for sess in list(self.sessions.values()):
+                if not sess.session_key or sess.is_running:
+                    continue
+                sinfo = sec_by_key.get(sess.session_key)
+                if not sinfo:
+                    continue
+                scid = str(sinfo.get("conversation_id") or "").strip()
+                surl = str(sinfo.get("url") or "").strip()
+                stitle = str(sinfo.get("conversation_title") or "").strip()
+                sturns = int(sinfo.get("turn_count") or 0)
+                if sess.conversation_id and scid and sess.conversation_id != scid:
+                    sess.transcript.clear()
+                    sess.current_job = None
+                    changed = True
+                if scid and sess.conversation_id != scid:
+                    sess.conversation_id = scid
+                    changed = True
+                if surl.startswith("https://gemini.google.com/") and sess.conversation_url != surl:
+                    sess.conversation_url = surl
+                    changed = True
+                if stitle and not self._is_generic_title(stitle):
+                    clean_st = stitle[:40]
+                    if sess.title != clean_st:
+                        sess.title = clean_st
+                        changed = True
+                if sturns > 0 and sess.turn_count != sturns:
+                    sess.turn_count = sturns
+                    changed = True
+
+            # 3) Discover any live secondary bridge slots not yet tracked in primary TUI
+            if not self.primary_session_key:
+                for skey, sinfo in sec_by_key.items():
+                    if skey in known_keys:
+                        continue
+                    if len(self.sessions) >= self.max_sessions:
+                        break
+                    idx = self._next_session_index
+                    while idx in self.sessions:
+                        idx += 1
+                    self._next_session_index = idx + 1
+                    stitle = str(sinfo.get("conversation_title") or "").strip()
+                    title = stitle[:40] if (stitle and not self._is_generic_title(stitle)) else skey[:40]
+                    self.sessions[idx] = TuiTaskSession(
+                        index=idx,
+                        session_key=skey,
+                        title=title,
+                        turn_count=int(sinfo.get("turn_count") or 0),
+                        conversation_id=str(sinfo.get("conversation_id") or "").strip(),
+                        conversation_url=str(sinfo.get("url") or "").strip(),
+                    )
+                    known_keys.add(skey)
+                    changed = True
+
+            if self.sessions and self.active_index not in self.sessions:
+                self.active_index = min(self.sessions.keys())
+                changed = True
+        return changed
+
+    def apply_web_snapshot(self, session: TuiTaskSession, report: Dict[str, Any]) -> bool:
+        """Strictly 1-to-1 synchronize a TUI session's metadata and transcript from a live Web /api/progress report."""
+        if not isinstance(report, dict) or not report.get("ok"):
+            return False
+        source = str(report.get("source") or "").strip()
+        if source not in {"active_tab", "slot_tab", "open_tab", "rpc", "temp_tab"}:
+            return False
+        conv = report.get("conversation") if isinstance(report.get("conversation"), dict) else {}
+        dom = report.get("dom") if isinstance(report.get("dom"), dict) else {}
+        phase = str(report.get("phase") or "").strip()
+        raw_turns = report.get("turns")
+
+        cid = str(conv.get("id") or "").strip()
+        url = str(conv.get("url") or "").strip()
+        title = str(conv.get("title") or "").strip()
+        user_turns = int(dom.get("user_turn_count") or 0)
+        page_err = str(dom.get("page_error") or "").strip()
+
+        new_entries: List[Dict[str, Any]] = []
+        if isinstance(raw_turns, list):
+            for t in raw_turns:
+                if not isinstance(t, dict):
+                    continue
+                thought_raw = str(t.get("thought") or "").strip()
+                thought_hdr = str(t.get("thought_header") or "").strip()
+                steps = [ln.strip() for ln in thought_raw.splitlines() if ln.strip()][:60]
+                if not steps and thought_hdr:
+                    steps = [thought_hdr]
+                t_status = str(t.get("status") or "done").strip().lower()
+                if t_status == "completed":
+                    t_status = "done"
+                entry = normalize_transcript_entry(
+                    {
+                        "prompt": str(t.get("user_prompt") or ""),
+                        "answer": str(t.get("assistant_reply") or ""),
+                        "thought_steps": steps,
+                        "thought_header": thought_hdr,
+                        "generated_files": list(t.get("generated_files") or []),
+                        "has_images": int(t.get("has_images") or 0),
+                        "tool_cards": list(t.get("tool_cards") or []),
+                        "elapsed_s": 0,
+                        "status": t_status,
+                        "error": page_err if t_status == "error" else "",
+                        "ts": time.time(),
+                    }
+                )
+                if entry is not None:
+                    new_entries.append(entry)
+
+        with self._lock:
+            session.conversation_id = cid
+            session.conversation_url = url if url.startswith("https://gemini.google.com/") else ""
+            if title and not self._is_generic_title(title):
+                session.title = title[:40]
+            elif phase == "empty" and not cid:
+                session.title = session.session_key or ("主会话" if session.index == 1 else f"会话 #{session.index}")
+            if isinstance(raw_turns, list):
+                session.transcript = new_entries[-MAX_TRANSCRIPT_PER_SESSION:]
+                session.turn_count = max(user_turns, len(new_entries)) if (user_turns > 0 or new_entries) else 0
+            elif phase == "empty" and not cid and user_turns == 0:
+                session.transcript = []
+                session.turn_count = 0
+            elif user_turns > 0:
+                session.turn_count = user_turns
+            session.web_phase = phase
+            session.web_synced = True
         return True
 
     def has_running_jobs(self) -> bool:

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 WORKSPACE_STATE_VERSION = 1
-MAX_TRANSCRIPT_PER_SESSION = 20
+MAX_TRANSCRIPT_PER_SESSION = 100
 MAX_ANSWER_CHARS = 65_536
 MAX_PROMPT_CHARS = 16_384
 MAX_TRACE_HISTORY = 30
@@ -45,11 +45,33 @@ def normalize_transcript_entry(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return None
     prompt = str(raw.get("prompt") or "")[:MAX_PROMPT_CHARS]
     answer = str(raw.get("answer") or "")[:MAX_ANSWER_CHARS]
-    status = str(raw.get("status") or "done")
-    if status not in {"done", "error", "cancelled"}:
+    raw_status = str(raw.get("status") or "done").strip().lower()
+    if raw_status == "completed":
+        status = "done"
+    elif raw_status in {
+        "done", "error", "cancelled", "empty", "idle",
+        "thinking", "generating", "tool_call", "waiting_approval", "waiting_response", "running",
+    }:
+        status = raw_status
+    else:
         status = "done"
     error = str(raw.get("error") or "")[:2048]
-    if not prompt and not answer and not error:
+    gen_files: List[Dict[str, Any]] = []
+    for f in (raw.get("generated_files") or [])[:20]:
+        if isinstance(f, dict):
+            gen_files.append(
+                {
+                    "filename": str(f.get("filename") or ""),
+                    "fileType": str(f.get("fileType") or f.get("file_type") or ""),
+                }
+            )
+    try:
+        has_images = max(0, int(raw.get("has_images") or 0))
+    except Exception:
+        has_images = 0
+    tool_cards = [str(c)[:200] for c in (raw.get("tool_cards") or [])[:12] if str(c or "").strip()]
+    thought_header = str(raw.get("thought_header") or "").strip()[:200]
+    if not prompt and not answer and not error and not gen_files and has_images == 0 and not tool_cards:
         return None
     steps_raw = raw.get("thought_steps")
     thought_steps: List[str] = []
@@ -66,7 +88,7 @@ def normalize_transcript_entry(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         ts = float(raw.get("ts") or time.time())
     except Exception:
         ts = time.time()
-    return {
+    entry: Dict[str, Any] = {
         "prompt": prompt,
         "answer": answer,
         "thought_steps": thought_steps,
@@ -75,6 +97,15 @@ def normalize_transcript_entry(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "error": error,
         "ts": ts,
     }
+    if thought_header:
+        entry["thought_header"] = thought_header
+    if gen_files:
+        entry["generated_files"] = gen_files
+    if has_images > 0:
+        entry["has_images"] = has_images
+    if tool_cards:
+        entry["tool_cards"] = tool_cards
+    return entry
 
 
 def save_workspace_state(
