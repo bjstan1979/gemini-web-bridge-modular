@@ -307,12 +307,6 @@
       b.classList.toggle('active', b.dataset.think === liveThink);
     });
 
-    // Chat / Task mode segmented control
-    const liveMode = ((ext && ext.chat_mode) || (st.config && st.config.gemini_mode) || 'chat').toLowerCase();
-    document.querySelectorAll('#chatModeSegmented .seg-btn').forEach((b) => {
-      b.classList.toggle('active', b.dataset.chatmode === liveMode);
-    });
-
     // Session meta: only the two facts that still mean something to the user.
     const sess = st.session || {};
     const turnCount = sess.turn_count || 0;
@@ -531,23 +525,6 @@
     };
   });
 
-  // Chat / Task mode switcher
-  document.querySelectorAll('#chatModeSegmented .seg-btn').forEach((btn) => {
-    btn.onclick = async () => {
-      const target = btn.dataset.chatmode;
-      try {
-        const res = await api('/api/mode/switch', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ target }),
-        });
-        renderState(res.state);
-        showToast(res.ok ? tr('toastModeSwitched') + target.toUpperCase() : ((res.result && res.result.error) || 'Failed'));
-      } catch (err) {
-        showToast(err.message);
-      }
-    };
-  });
 
   // Event bindings
   ['cfgExtraPrefix'].forEach((id) => {

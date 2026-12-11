@@ -564,3 +564,34 @@ def test_render_restored_transcript_escapes_rich_markup_brackets():
     assert "HTTP 500: [/v1beta/models] failed" in out
     assert "Allow [/bin/sh] execution?" in out
     assert "Failed at [/api/progress]" in out
+
+
+def test_format_thought_steps_splits_glued_web_trajectory_blob():
+    from bridge.cli import format_thought_steps
+
+    blob = (
+        "Thinking it through… Running static and semantic audits across your core auth and server modules"
+        "GembridgeScanning your codebase to uncover subtle bugs in critical subsystems"
+        "GembridgeInspecting your media stream routes to verify authentication checks"
+        "Tracing browser extension code to locate thought leakage risks in fallback text processing"
+        "GembridgeAuditing bridge code for unescaped markup bugs"
+        "GembridgeGemini said"
+    )
+    steps = format_thought_steps(blob)
+    assert len(steps) == 5, f"Unexpected steps: {steps}"
+    assert steps[0] == "Running static and semantic audits across your core auth and server modules"
+    assert steps[1] == "⚙ Gembridge · Scanning your codebase to uncover subtle bugs in critical subsystems"
+    assert steps[2] == "⚙ Gembridge · Inspecting your media stream routes to verify authentication checks"
+    assert steps[3] == "Tracing browser extension code to locate thought leakage risks in fallback text processing"
+    assert steps[4] == "⚙ Gembridge · Auditing bridge code for unescaped markup bugs"
+    assert all("Gemini said" not in s and "Thinking it through" not in s for s in steps)
+
+
+def test_task_mode_locked_and_companion_mode_selector_removed():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    html = (root / "bridge" / "static" / "index.html").read_text(encoding="utf-8")
+    app_js = (root / "bridge" / "static" / "app.js").read_text(encoding="utf-8")
+    assert "chatModeSegmented" not in html
+    assert "chatModeSegmented" not in app_js

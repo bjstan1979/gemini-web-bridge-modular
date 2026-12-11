@@ -1224,6 +1224,55 @@ def _typewriter_ansi(text: str) -> None:
     sys.stdout.flush()
 
 
+
+_THOUGHT_STEP_VERB_RE = re.compile(
+    r"(?<=[a-z])(?=(?:"
+    r"Running|Scanning|Scaning|Inspecting|Tracing|Auditing|Reviewing|Investigating|"
+    r"Fixing|Checking|Reading|Writing|Searching|Analyzing|Testing|Verifying|Updating|"
+    r"Editing|Creating|Building|Compiling|Executing|Loading|Parsing|Fetching|Validating|"
+    r"Resolving|Debugging|Refactoring|Deploying|Pushing|Committing|Planning|Drafting|"
+    r"Formatting|Cleaning|Locating|Confirming|Evaluating|Comparing|Extracting|Exploring|"
+    r"Mapping|Summarizing|Applying|Patching|Reloading"
+    r")\b)"
+)
+_THOUGHT_NOISE_LINE_RE = re.compile(
+    r"^(?:thinking(?:\s+it\s+through)?[….]*|finished\s+thinking|show\s+thinking|hide\s+thinking|"
+    r"gemini\s*(?:said|说)|思考过程|已完成思考|正在思考)$",
+    re.IGNORECASE,
+)
+
+
+def format_thought_steps(raw: str) -> list[str]:
+    """Split and format raw/concatenated Gemini Web thinking & tool trajectory text into clean steps."""
+    text = str(raw or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return []
+    text = re.sub(
+        r"^(?:Thinking(?:\s+it\s+through)?[….]*|Finished\s+thinking|Show\s+thinking|Hide\s+thinking)\s*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"\s*(?:Gemini\s*(?:said|说))\s*$", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"([a-z0-9\u4e00-\u9fff.])(Gembridge)(?=[A-Z\u4e00-\u9fff]|$)", r"\1\n⚙ Gembridge · ", text)
+    text = re.sub(r"(^|\n)(Gembridge)([A-Z\u4e00-\u9fff])", r"\1⚙ Gembridge · \3", text)
+    text = re.sub(r"(^|\n)\[Gembridge\]\s*", r"\1⚙ Gembridge · ", text)
+    text = _THOUGHT_STEP_VERB_RE.sub("\n", text)
+
+    steps: list[str] = []
+    seen: set[str] = set()
+    for raw_ln in text.splitlines():
+        ln = re.sub(r"\s+", " ", raw_ln).strip()
+        ln = re.sub(r"^⚙\s*Gembridge\s*·\s*$", "", ln).strip()
+        ln = re.sub(r"\s*(?:Gembridge\s*)?(?:Gemini\s*(?:said|说))\s*$", "", ln, flags=re.IGNORECASE).strip()
+        if not ln or _THOUGHT_NOISE_LINE_RE.match(ln):
+            continue
+        if ln not in seen:
+            seen.add(ln)
+            steps.append(ln)
+    return steps
+
+
 class _StreamRenderer:
     """Stateful streaming renderer: agy-style dimmed rolling single-line thinking + Markdown + One-Dark code blocks."""
 
@@ -1246,17 +1295,8 @@ class _StreamRenderer:
         if self.thought_started_at is None:
             self.thought_started_at = time.monotonic()
         self.thought_buf += delta
-        seen: set[str] = set()
-        steps: list[str] = []
-        for raw_ln in self.thought_buf.splitlines():
-            ln = raw_ln.strip()
-            if not ln or re.match(r"^thinking(\s+it\s+through)?\.{0,3}$", ln, re.IGNORECASE):
-                continue
-            if ln not in seen:
-                seen.add(ln)
-                steps.append(ln)
-        self.thought_steps = steps
-        return steps[-1] if steps else ""
+        self.thought_steps = format_thought_steps(self.thought_buf)
+        return self.thought_steps[-1] if self.thought_steps else ""
 
     def emit_thought_expanded(self, delta: str) -> None:
         DIM_BAR = "\033[38;2;71;85;105m│ \033[0m"
@@ -1268,7 +1308,11 @@ class _StreamRenderer:
             sys.stdout.flush()
             self.in_thought = True
             self.thought_line_start = True
-        for ch in delta:
+        formatted_steps = format_thought_steps(delta)
+        rendered_delta = ("\n".join(f"• {s}" for s in formatted_steps) + "\n") if formatted_steps else ""
+        if not rendered_delta:
+            return
+        for ch in rendered_delta:
             if self.thought_line_start:
                 sys.stdout.write(DIM_BAR + DIM_ITALIC)
                 self.thought_line_start = False
@@ -1278,7 +1322,7 @@ class _StreamRenderer:
                 sys.stdout.write(RESET)
                 self.thought_line_start = True
             else:
-                time.sleep(0.004)
+                time.sleep(0.002)
         sys.stdout.write(RESET)
         sys.stdout.flush()
 
@@ -1524,8 +1568,13 @@ def toggle_trace_inplace_exact(console: Console, last_turn: Dict[str, Any], turn
         f"{star} \033[3;38;2;100;116;139mThought for {elapsed_s}s · {len(steps)} steps ({hint})\033[0m"
     ]
     if new_expanded:
-        for s in steps:
-            lines.append(f"\033[38;2;71;85;105m  │ \033[3;38;2;148;163;184m{s}\033[0m")
+        clean_steps: list[str] = []
+        for raw_s in steps:
+            for seg in (format_thought_steps(raw_s) or [raw_s.strip()]):
+                if seg and seg not in clean_steps:
+                    clean_steps.append(seg)
+        for idx, s in enumerate(clean_steps, 1):
+            lines.append(f"\033[38;2;71;85;105m  │ \033[38;2;100;116;139m{idx:2d}. \033[3;38;2;148;163;184m{s}\033[0m")
     lines.append("")
     lines.extend(_render_answer_lines_ansi(str(last_turn.get("answer") or "")))
     lines.append("")
@@ -1675,8 +1724,16 @@ def print_full_trace(console: Console, steps: list[str], elapsed_s: int) -> None
     hdr = Text.assemble(star, (f"Thinking Trajectory ({elapsed_s}s · {len(steps)} steps)", "bold #94a3b8"))
     console.print()
     console.print(hdr)
-    for step in steps:
-        console.print(Text.assemble(("│ ", "#475569"), (step, "italic #94a3b8")))
+    clean_steps: list[str] = []
+    for raw_step in steps:
+        for seg in (format_thought_steps(raw_step) or [raw_step.strip()]):
+            if seg and seg not in clean_steps:
+                clean_steps.append(seg)
+    for idx, step in enumerate(clean_steps, 1):
+        if step.startswith("⚙ "):
+            console.print(Text.assemble(("│ ", "#475569"), (f"{idx:2d}. ", "#64748b"), (step, "#7dd3fc")))
+        else:
+            console.print(Text.assemble(("│ ", "#475569"), (f"{idx:2d}. ", "#64748b"), (step, "italic #94a3b8")))
     console.print()
 
 
@@ -3030,8 +3087,18 @@ def _render_restored_transcript(
         else:
             ans_md = str(entry.get("answer") or "")
             if ans_md.strip():
-                for styled_ln in _render_answer_lines_ansi(ans_md):
-                    console.print(Text.from_ansi(styled_ln))
+                if re.match(r"^(?:Thinking(?:\s+it\s+through)?[….]*|Finished\s+thinking)\b", ans_md.strip(), re.IGNORECASE):
+                    fmt_steps = format_thought_steps(ans_md)
+                    if fmt_steps:
+                        for s_idx, s_txt in enumerate(fmt_steps, 1):
+                            style_s = "#7dd3fc" if s_txt.startswith("⚙ ") else "italic #94a3b8"
+                            console.print(Text.assemble(("│ ", "#475569"), (f"{s_idx:2d}. ", "#64748b"), (s_txt, style_s)))
+                    else:
+                        for styled_ln in _render_answer_lines_ansi(ans_md):
+                            console.print(Text.from_ansi(styled_ln))
+                else:
+                    for styled_ln in _render_answer_lines_ansi(ans_md):
+                        console.print(Text.from_ansi(styled_ln))
             elif status == "cancelled":
                 console.print("[#eab308][本轮已中断][/]")
             elif status in {"thinking", "generating", "tool_call", "waiting_approval", "waiting_response", "running"}:

@@ -1336,7 +1336,7 @@ async def execute_web_turn(
         "turnTimeoutS": max(5, int(round(timeout_s))),
         "minCapturePx": int(media_cfg.get("min_capture_px") or 128),
         "autoDownloadFiles": bool(media_cfg.get("auto_download_files", True)),
-        "preferredMode": str(state.config.get("gemini_mode") or "task").lower(),
+        "preferredMode": "task",
         "prefixConfig": {
             "apply": apply_prefix,
             "extra_prefix": mcp.get("text", ""),
@@ -1784,9 +1784,7 @@ async def apply_default_mode_to_new_chat(ext: ExtensionConnection) -> str:
     effective immediately, before the first turn.
     Returns the applied mode label (e.g. "Task") or "" when nothing was changed.
     """
-    desired = str(state.config.get("gemini_mode") or "task").lower()
-    if desired not in {"chat", "task"}:
-        return ""
+    desired = "task"
     # NOTE: don't gate on ext.url here. Right after NEW_CHAT the cached url may
     # still point at the old /app/<id>; switchChatMode() on the extension side
     # already navigates to /app and waits for the pill toggle to render.
@@ -2005,38 +2003,38 @@ async def stream_turn_chunks(
             yield build_gemini_chunk(f"Thinking level command failed: `{exc}`", finish_reason="STOP", model_version=model_alias)
         return
 
-    # 3.5) /mode or /mode chat|task
+    # 3.5) /mode — permanently locked to Task mode
     if directive.command == "mode":
         target_mode = directive.arg.strip().lower()
         if not target_mode:
             yield build_gemini_chunk(
-                f"**Active Gemini Web Mode**: `{ext.chat_mode or 'Chat'}` (default: `{state.config.get('gemini_mode', 'chat')}`).\n\nUse `/mode chat` or `/mode task` (or `!mode chat` / `!mode task`) to switch.",
+                f"**Active Gemini Web Mode**: `{ext.chat_mode or 'Task'}`（已永久锁定 **Task** 模式，已禁用 Chat 模式）。",
                 finish_reason="STOP",
                 model_version=model_alias,
             )
             return
-        if target_mode not in {"chat", "task"}:
+        if target_mode != "task":
             yield build_gemini_chunk(
-                f"Unsupported mode `{directive.arg}`. Use `chat` or `task`.",
+                "已永久锁定 **Task** 模式，不支持切换到 Chat 或其他模式。",
                 finish_reason="STOP",
                 model_version=model_alias,
             )
             return
         try:
-            resp = await state.send_ext_request(ext, {"type": "SWITCH_CHAT_MODE", "target": target_mode}, timeout_s=12.0)
+            resp = await state.send_ext_request(ext, {"type": "SWITCH_CHAT_MODE", "target": "task"}, timeout_s=12.0)
             if resp.get("ok"):
-                ext.chat_mode = resp.get("chatMode") or target_mode.title()
-                state.config["gemini_mode"] = target_mode
+                ext.chat_mode = "Task"
+                state.config["gemini_mode"] = "task"
                 save_config(state.config)
                 await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
                 yield build_gemini_chunk(
-                    f"Switched Gemini Web mode to **`{ext.chat_mode}`**.",
+                    "已锁定并确认 Gemini Web 为 **`Task`** 模式。",
                     finish_reason="STOP",
                     model_version=model_alias,
                 )
             else:
                 yield build_gemini_chunk(
-                    f"Could not switch mode to `{target_mode}`: {resp.get('error') or 'toggle button not found on page'}",
+                    f"Could not enforce Task mode: {resp.get('error') or 'toggle button not found on page'}",
                     finish_reason="STOP",
                     model_version=model_alias,
                 )
@@ -2828,7 +2826,7 @@ async def extension_websocket(ws: WebSocket) -> None:
             if c.editor_ready or c.url:
                 break
 
-        desired_mode = str(state.config.get("gemini_mode") or "task").lower()
+        desired_mode = "task"
         if (
             desired_mode in {"chat", "task"}
             and c.chat_mode.lower() != desired_mode
@@ -3213,8 +3211,8 @@ async def api_update_config(request: Request) -> JSONResponse:
             cur = dict(state.config.get(section) or {})
             cur.update(patch[section])
             state.config[section] = cur
-    if "gemini_mode" in patch and str(patch["gemini_mode"]).lower() in {"chat", "task", "keep"}:
-        state.config["gemini_mode"] = str(patch["gemini_mode"]).lower()
+    if "gemini_mode" in patch:
+        state.config["gemini_mode"] = "task"
 
     save_config(state.config)
     snap = state.snapshot()
@@ -3275,13 +3273,13 @@ async def api_switch_chat_mode(request: Request) -> JSONResponse:
     if not ext:
         raise HTTPException(status_code=503, detail="Extension not connected.")
     body = await _read_optional_json(request)
-    target = str(body.get("target") or "").strip().lower()
-    if target not in {"chat", "task"}:
-        raise HTTPException(status_code=400, detail="Mode must be 'chat' or 'task'.")
-    resp = await state.send_ext_request(ext, {"type": "SWITCH_CHAT_MODE", "target": target}, timeout_s=12.0)
+    target = str(body.get("target") or "task").strip().lower()
+    if target != "task":
+        raise HTTPException(status_code=400, detail="Task mode is permanently locked; Chat mode is disabled.")
+    resp = await state.send_ext_request(ext, {"type": "SWITCH_CHAT_MODE", "target": "task"}, timeout_s=12.0)
     if resp.get("ok"):
-        ext.chat_mode = str(resp.get("chatMode") or target.title())
-        state.config["gemini_mode"] = target
+        ext.chat_mode = "Task"
+        state.config["gemini_mode"] = "task"
         save_config(state.config)
         await state.broadcast_companion({"type": "STATE", "state": state.snapshot()})
     return JSONResponse({"ok": bool(resp.get("ok")), "result": resp, "state": state.snapshot()})

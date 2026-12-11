@@ -815,12 +815,13 @@
     return 'Chat';
   }
 
-  async function switchChatMode(target) {
-    const want = String(target || '').toLowerCase();
+  async function switchChatMode(_target) {
+    // Permanently welded to Task mode (Chat mode disabled).
+    const want = 'task';
     const appPath = location.pathname.replace(/^\/u\/\d+/, '');
     const onNewChatPage = /^\/app\/?$/.test(appPath);
     let btns = findChatModeButtons();
-    let el = want === 'task' ? btns.task : btns.chat;
+    let el = btns.task;
 
     // Gemini only renders the Chat/Task pill toggle on the New Chat landing page (/app).
     // If we are inside an existing chat, click New Chat first.
@@ -835,7 +836,7 @@
       while (Date.now() < deadline) {
         await sleep(200);
         btns = findChatModeButtons();
-        el = want === 'task' ? btns.task : btns.chat;
+        el = btns.task;
         if (el) break;
       }
     }
@@ -850,7 +851,7 @@
     }
     dispatchRealClick(el);
     await sleep(350);
-    return { ok: true, chatMode: want === 'task' ? 'Task' : 'Chat' };
+    return { ok: true, chatMode: 'Task' };
   }
 
   function extractConversationIdFromUrl(urlStr) {
@@ -2004,12 +2005,30 @@
     const seen = new Set();
     const ignoreLabelRe = /^(show\s*thinking|hide\s*thinking|thinking|thinking\s*it\s*through\.{0,3}|thought\s*for\s*\d+|显示思考过程|隐藏思考过程|思考过程|已思考|gemini\s*said)$/i;
 
+    const splitThoughtSegments = function (raw) {
+      let s = String(raw || '').replace(/\r\n?/g, '\n').trim();
+      if (!s) return [];
+      s = s.replace(/^(?:Thinking(?:\s+it\s+through)?[….]*|Finished\s+thinking|Show\s+thinking|Hide\s+thinking)\s*/i, '');
+      s = s.replace(/\s*(?:Gemini\s*(?:said|说))\s*$/i, '');
+      // Insert line breaks around glued MCP/tool badges (e.g. "...modulesGembridgeScanning...")
+      s = s.replace(/([a-z0-9\u4e00-\u9fff.])(Gembridge)(?=[A-Z\u4e00-\u9fff]|$)/g, '$1\n[Gembridge] ');
+      s = s.replace(/(^|\n)(Gembridge)([A-Z\u4e00-\u9fff])/g, '$1[Gembridge] $3');
+      // Split glued English action-step transitions (e.g. "...checksTracing...")
+      s = s.replace(
+        /([a-z])(?=(?:Running|Scanning|Scaning|Inspecting|Tracing|Auditing|Reviewing|Investigating|Fixing|Checking|Reading|Writing|Searching|Analyzing|Testing|Verifying|Updating|Editing|Creating|Building|Compiling|Executing|Loading|Parsing|Fetching|Validating|Resolving|Debugging|Refactoring|Deploying|Pushing|Committing|Planning|Drafting|Formatting|Cleaning|Locating|Confirming|Evaluating|Comparing|Extracting|Exploring|Mapping|Summarizing|Applying|Patching|Reloading)\b)/g,
+        '$1\n'
+      );
+      return s.split('\n');
+    };
+
     const pushLine = function (raw) {
-      const txt = normText(raw);
-      if (!txt || txt.length < 3 || txt.length > 320 || ignoreLabelRe.test(txt)) return;
-      if (seen.has(txt)) return;
-      seen.add(txt);
-      parts.push(txt);
+      for (const seg of splitThoughtSegments(raw)) {
+        const txt = normText(seg).replace(/^\[Gembridge\]\s*$/, '').trim();
+        if (!txt || txt.length < 3 || txt.length > 320 || ignoreLabelRe.test(txt)) continue;
+        if (seen.has(txt)) continue;
+        seen.add(txt);
+        parts.push(txt);
+      }
     };
 
     // 1) Read expanded thoughts body inside model-thoughts / reasoning blocks
@@ -2756,16 +2775,24 @@
       const beforeAnswerText = substantiveAnswerText(lastBeforeResp);
       const existingUserTurns = countExistingUserTurns();
 
-      // Auto-select preferred Chat/Task mode on a fresh chat landing page (default: task)
-      if (existingUserTurns === 0 && payload.preferredMode && payload.preferredMode !== 'keep') {
-        const want = String(payload.preferredMode).toLowerCase();
+      // Permanently weld fresh chats to Task mode before sending the first prompt
+      if (existingUserTurns === 0) {
         const curMode = getActiveChatMode().toLowerCase();
-        if ((want === 'task' || want === 'chat') && curMode !== want) {
-          const modeBtns = findChatModeButtons();
-          const modeEl = want === 'task' ? modeBtns.task : modeBtns.chat;
-          if (modeEl && !turnState.cancelled) {
+        if (curMode !== 'task') {
+          let modeBtns = findChatModeButtons();
+          let modeEl = modeBtns.task;
+          const appPathNow = location.pathname.replace(/^\/u\/\d+/, '');
+          if (!modeEl && /^\/app\/?$/.test(appPathNow)) {
+            const deadline = Date.now() + 2500;
+            while (Date.now() < deadline && !turnState.cancelled) {
+              await sleep(150);
+              modeBtns = findChatModeButtons();
+              if (modeBtns.task) { modeEl = modeBtns.task; break; }
+            }
+          }
+          if (modeEl && !turnState.cancelled && getActiveChatMode().toLowerCase() !== 'task') {
             dispatchRealClick(modeEl);
-            await sleep(220);
+            await sleep(260);
           }
         }
       }
@@ -3341,7 +3368,7 @@
     }
 
     if (msg.type === 'BRIDGE_SWITCH_CHAT_MODE') {
-      switchChatMode((msg.payload && msg.payload.target) || 'chat')
+      switchChatMode('task')
         .then(function (r) { sendResponse(r); })
         .catch(function (e) { sendResponse({ ok: false, error: String(e && e.message || e) }); });
       return true;
