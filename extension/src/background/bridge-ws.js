@@ -1276,6 +1276,52 @@
 
   let lastConversations = [];
 
+  async function listConversationsMerged(tab) {
+    let domResp = null;
+    let rpcResp = null;
+    try {
+      domResp = await ensureContentScriptAndSend(tab, { type: 'BRIDGE_LIST_CONVERSATIONS' });
+    } catch (e) { domResp = null; }
+    try {
+      rpcResp = await listConversationsViaRpc(tab);
+    } catch (e) { rpcResp = null; }
+
+    const domItems = (domResp && Array.isArray(domResp.items)) ? domResp.items : [];
+    const rpcItems = (rpcResp && Array.isArray(rpcResp.items)) ? rpcResp.items : [];
+    let mergedItems = [];
+    let source = 'dom';
+    if (domItems.length) {
+      const seenIds = new Set();
+      const seenTitles = new Set();
+      for (const it of domItems) {
+        if (!it) continue;
+        mergedItems.push(it);
+        if (it.id) seenIds.add(String(it.id).toLowerCase());
+        if (it.title) seenTitles.add(String(it.title).trim().toLowerCase());
+      }
+      let appendedRpc = false;
+      for (const it of rpcItems) {
+        if (!it) continue;
+        const idKey = it.id ? String(it.id).toLowerCase() : '';
+        const titleKey = it.title ? String(it.title).trim().toLowerCase() : '';
+        if (idKey && seenIds.has(idKey)) continue;
+        if (!idKey && titleKey && seenTitles.has(titleKey)) continue;
+        if (idKey) seenIds.add(idKey);
+        if (titleKey) seenTitles.add(titleKey);
+        mergedItems.push(it);
+        appendedRpc = true;
+      }
+      source = appendedRpc ? 'dom+rpc' : 'dom';
+    } else if (rpcItems.length) {
+      mergedItems = rpcItems;
+      source = 'rpc';
+    }
+    const ok = mergedItems.length > 0 || !!(domResp && domResp.ok) || !!(rpcResp && rpcResp.ok);
+    const currentUrl = (domResp && domResp.currentUrl) || (rpcResp && rpcResp.currentUrl) || (tab && tab.url) || '';
+    const errText = ok ? '' : ((domResp && domResp.error) || (rpcResp && rpcResp.error) || '');
+    return { ok: ok, items: mergedItems, currentUrl: currentUrl, source: source, error: errText };
+  }
+
   async function saveCachedConversations(items) {
     lastConversations = Array.isArray(items) ? items : [];
     try {
@@ -2099,79 +2145,34 @@
           error: (resp && resp.error) || ''
         });
       } else if (type === 'LIST_CONVERSATIONS') {
-        // Gemini Web's MaZiqc RPC only returns standard Chat conversations and omits
-        // Agent/Task conversations. Always read the sidebar DOM (non-destructive, does
-        // not navigate the tab) and merge with RPC results so both Task and Chat
-        // sessions appear in Web UI order, while still falling back to RPC if DOM is empty.
-        let domResp = null;
-        let rpcResp = null;
-        try {
-          domResp = await ensureContentScriptAndSend(tab, { type: 'BRIDGE_LIST_CONVERSATIONS' });
-        } catch (e) { domResp = null; }
-        try {
-          rpcResp = await listConversationsViaRpc(tab);
-        } catch (e) { rpcResp = null; }
-
-        const domItems = (domResp && Array.isArray(domResp.items)) ? domResp.items : [];
-        const rpcItems = (rpcResp && Array.isArray(rpcResp.items)) ? rpcResp.items : [];
-        let mergedItems = [];
-        let source = 'dom';
-        if (domItems.length) {
-          const seenIds = new Set();
-          const seenTitles = new Set();
-          for (const it of domItems) {
-            if (!it) continue;
-            mergedItems.push(it);
-            if (it.id) seenIds.add(String(it.id).toLowerCase());
-            if (it.title) seenTitles.add(String(it.title).trim().toLowerCase());
-          }
-          let appendedRpc = false;
-          for (const it of rpcItems) {
-            if (!it) continue;
-            const idKey = it.id ? String(it.id).toLowerCase() : '';
-            const titleKey = it.title ? String(it.title).trim().toLowerCase() : '';
-            if (idKey && seenIds.has(idKey)) continue;
-            if (!idKey && titleKey && seenTitles.has(titleKey)) continue;
-            if (idKey) seenIds.add(idKey);
-            if (titleKey) seenTitles.add(titleKey);
-            mergedItems.push(it);
-            appendedRpc = true;
-          }
-          source = appendedRpc ? 'dom+rpc' : 'dom';
-        } else if (rpcItems.length) {
-          mergedItems = rpcItems;
-          source = 'rpc';
-        }
-        const ok = mergedItems.length > 0 || !!(domResp && domResp.ok) || !!(rpcResp && rpcResp.ok);
-        const currentUrl = (domResp && domResp.currentUrl) || (rpcResp && rpcResp.currentUrl) || tab.url || '';
-        const errText = ok ? '' : ((domResp && domResp.error) || (rpcResp && rpcResp.error) || '');
-        if (mergedItems.length) {
-          await saveCachedConversations(mergedItems);
+        const merged = await listConversationsMerged(tab);
+        if (merged.items.length) {
+          await saveCachedConversations(merged.items);
         }
         wsSend({
           type: 'CONVERSATIONS_LIST',
           requestId: msg.requestId || null,
-          ok: ok,
-          items: mergedItems,
-          currentUrl: currentUrl,
-          source: source,
-          error: errText
+          ok: merged.ok,
+          items: merged.items,
+          currentUrl: merged.currentUrl,
+          source: merged.source,
+          error: merged.error
         });
       } else if (type === 'OPEN_CONVERSATION') {
         const target = String(msg.target || '').trim();
         let list = await loadCachedConversations();
         if (!list.length) {
-          const lr = await ensureContentScriptAndSend(tab, { type: 'BRIDGE_LIST_CONVERSATIONS' });
-          if (lr && Array.isArray(lr.items)) {
+          const lr = await listConversationsMerged(tab);
+          if (lr && Array.isArray(lr.items) && lr.items.length) {
             list = lr.items;
             await saveCachedConversations(list);
           }
         }
         let chosen = resolveConversationMatch(target, list);
         if (!chosen && list.length) {
-          // 缓存会话列表未命中时主动刷新一次，避免漏掉新产生的会话
-          const lr2 = await ensureContentScriptAndSend(tab, { type: 'BRIDGE_LIST_CONVERSATIONS' });
-          if (lr2 && Array.isArray(lr2.items)) {
+          // 缓存会话列表未命中时主动刷新一次（合并 DOM + RPC），避免漏掉新会话或仅存在于 RPC 的旧会话
+          const lr2 = await listConversationsMerged(tab);
+          if (lr2 && Array.isArray(lr2.items) && lr2.items.length) {
             list = lr2.items;
             await saveCachedConversations(list);
             chosen = resolveConversationMatch(target, list);

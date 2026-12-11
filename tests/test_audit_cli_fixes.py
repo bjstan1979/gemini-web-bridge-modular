@@ -522,3 +522,45 @@ def test_h1_typed_only_prompt_still_expands(tmp_path: Path) -> None:
     prompt_to_send, expand = cli_mod._prepare_non_interactive_prompt(merged, human, piped, tmp_path)
     assert expand is True
     assert prompt_to_send == f"@file:{typed}"
+
+
+def test_render_restored_transcript_escapes_rich_markup_brackets():
+    from io import StringIO
+    from rich.console import Console
+    from bridge.cli import _render_restored_transcript
+    from bridge.tui_tasks import TuiTaskSession
+
+    sess = TuiTaskSession(index=1, session_key="main", title="Fix [/api/v1] crash")
+    sess.transcript.append(
+        {
+            "prompt": "Check [/home/stan]",
+            "answer": "",
+            "thought_header": "Inspecting [/home/stan]",
+            "thought_steps": ["step 1"],
+            "tool_cards": ["shell_exec [/tmp/a]"],
+            "status": "error",
+            "error": "HTTP 500: [/v1beta/models] failed",
+        }
+    )
+    buf = StringIO()
+    c = Console(file=buf, force_terminal=False, width=120)
+    _render_restored_transcript(
+        c,
+        sess,
+        is_sync=True,
+        web_report={
+            "ok": True,
+            "phase": "waiting_approval",
+            "dom": {
+                "page_error": "Failed at [/api/progress]",
+                "confirmation_cards": ["Allow [/bin/sh] execution?"],
+            },
+        },
+    )
+    out = buf.getvalue()
+    assert "Fix [/api/v1] crash" in out
+    assert "Inspecting [/home/stan]" in out
+    assert "shell_exec [/tmp/a]" in out
+    assert "HTTP 500: [/v1beta/models] failed" in out
+    assert "Allow [/bin/sh] execution?" in out
+    assert "Failed at [/api/progress]" in out

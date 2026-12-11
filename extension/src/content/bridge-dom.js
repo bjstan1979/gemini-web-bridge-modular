@@ -1062,22 +1062,30 @@
   function extractResponseFallbackText(respEl) {
     if (!respEl) return '';
     let fbRaw = '';
+    const stripSel =
+      'model-thoughts, tool-call-card, remy-confirmation-card-v2, remy-confirmation-card, ' +
+      '.thoughts-header, .thought-header, .thoughts-container, [data-test-id*="thought"], ' +
+      '[class*="thought"], [class*="thinking"], [class*="trajectory"], ' +
+      'button, mat-icon, svg';
     if (typeof respEl.cloneNode === 'function') {
       const clone = respEl.cloneNode(true);
       if (clone && typeof clone.querySelectorAll === 'function') {
-        clone.querySelectorAll(
-          'model-thoughts, tool-call-card, remy-confirmation-card-v2, remy-confirmation-card, .thoughts-header, .thought-header, button, mat-icon, svg'
-        ).forEach(function (n) { n.remove(); });
+        clone.querySelectorAll(stripSel).forEach(function (n) { n.remove(); });
       }
       fbRaw = (clone && (clone.innerText || clone.textContent)) || '';
     } else if (!(typeof respEl.querySelector === 'function' && respEl.querySelector('model-thoughts, tool-call-card, remy-confirmation-card-v2'))) {
       fbRaw = respEl.innerText || '';
     }
     const fb = normText(fbRaw);
-    if (fb && !/^gemini\s*(?:说|said)\s*[:：]?$/i.test(fb)) {
-      return fb;
+    if (!fb || /^gemini\s*(?:说|said)\s*[:：]?$/i.test(fb)) {
+      return '';
     }
-    return '';
+    // Reject Neon / Task-mode thinking or trajectory status text leaking into assistantReply
+    // when no main <message-content> answer has rendered yet.
+    if (/^(?:Finished\s+thinking|Thinking(?:\s+it\s+through)?[….]*|Show\s+thinking|Hide\s+thinking|思考过程|已完成思考|正在思考)(?:\s|$|[….:：])/i.test(fb)) {
+      return '';
+    }
+    return fb;
   }
 
   function countContentImagesInResponse(respEl) {
@@ -1174,22 +1182,7 @@
 
     let answerFull = lastResp ? extractResponseMarkdown(lastResp) : '';
     if (!answerFull && lastResp) {
-      let fbRaw = '';
-      if (typeof lastResp.cloneNode === 'function') {
-        const clone = lastResp.cloneNode(true);
-        if (clone && typeof clone.querySelectorAll === 'function') {
-          clone.querySelectorAll(
-            'model-thoughts, tool-call-card, remy-confirmation-card-v2, remy-confirmation-card, .thoughts-header, .thought-header, button, mat-icon, svg'
-          ).forEach(function (n) { n.remove(); });
-        }
-        fbRaw = (clone && (clone.innerText || clone.textContent)) || '';
-      } else if (!(typeof lastResp.querySelector === 'function' && lastResp.querySelector('model-thoughts, tool-call-card, remy-confirmation-card-v2'))) {
-        fbRaw = lastResp.innerText || '';
-      }
-      const fb = normText(fbRaw);
-      if (fb && !/^gemini\s*(?:说|said)\s*[:：]?$/i.test(fb)) {
-        answerFull = fb;
-      }
+      answerFull = extractResponseFallbackText(lastResp);
     }
 
     const generatedFiles = collectGeneratedFilesInRoot(document).map(function (f) {

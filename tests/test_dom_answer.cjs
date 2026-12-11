@@ -1375,6 +1375,64 @@ async function testDedupeRepeatedUserPromptsAllWebVariants() {
   );
 }
 
+
+async function testFallbackRejectsNeonThinkingTrajectoryLeak() {
+  const userQueries = [{ innerText: '帮我审查代码' }, { innerText: '继续检查' }];
+  const resps = [
+    {
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      innerText: 'Finished thinking 查看项目的本地文件以优化输出格式Gembridge检查目录',
+    },
+    {
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      innerText: 'Thinking it through… 扩展工具读取浏览器桥接源码',
+    },
+  ];
+  let listener = null;
+  const sandbox = {
+    window: {
+      __GWB_DOM_INSTALLED__: false,
+      addEventListener: () => {},
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    },
+    location: { href: 'https://gemini.google.com/app/neon_leak_conv' },
+    document: {
+      title: 'Neon Leak Test',
+      querySelector: () => null,
+      querySelectorAll: (sel) => {
+        if (sel.includes('user-query')) return userQueries;
+        if (sel === 'model-response') return resps;
+        return [];
+      },
+    },
+    chrome: {
+      runtime: {
+        onMessage: { addListener: (fn) => { listener = fn; } },
+        sendMessage: () => {},
+      },
+    },
+    Node: { TEXT_NODE: 3, ELEMENT_NODE: 1 },
+    MutationObserver: function () { this.observe = () => {}; this.disconnect = () => {}; },
+    setTimeout,
+    clearTimeout,
+    console,
+  };
+  sandbox.self = sandbox;
+  sandbox.globalThis = sandbox;
+  const domCode = fs.readFileSync(path.join(__dirname, '..', 'extension', 'src', 'content', 'bridge-dom.js'), 'utf8');
+  vm.runInNewContext(domCode, sandbox, { filename: 'bridge-dom.js' });
+
+  const snap = await new Promise((resolve) =>
+    listener({ type: 'BRIDGE_GET_CONVERSATION_PROGRESS', includeTurns: true, exact: true }, {}, resolve)
+  );
+  assert.equal(snap.ok, true);
+  assert.equal(snap.turns[0].assistantReply, '', 'Finished thinking trajectory must not leak into assistantReply');
+  assert.equal(snap.turns[1].assistantReply, '', 'Thinking it through trajectory must not leak into assistantReply');
+  assert.equal(snap.answerPreview, '', 'answerPreview must not contain thinking trajectory');
+}
+
 (async () => {
   await testEarlyCancelBeforeSend();
   await testLateReflowBeforeTurnDone();
@@ -1388,6 +1446,7 @@ async function testDedupeRepeatedUserPromptsAllWebVariants() {
   await testStaleConfirmationCardIgnoredAfterAlwaysAllowReply();
   await testListConversationsExpandsWhenOnlyCurrentLinkVisible();
   await testDedupeRepeatedUserPromptsAllWebVariants();
+  await testFallbackRejectsNeonThinkingTrajectoryLeak();
 })().catch((err) => {
   console.error(err);
   process.exit(1);

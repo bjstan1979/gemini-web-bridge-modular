@@ -50,6 +50,7 @@ from prompt_toolkit.styles import Style as PTStyle
 from rich import box
 from rich.cells import cell_len, get_character_cell_size
 from rich.console import Console, Group
+from rich.markup import escape as rich_escape
 from rich.live import Live
 from rich.markdown import Markdown
 from rich.panel import Panel
@@ -1882,7 +1883,7 @@ def _handle_attach_command(
     if not arg:
         if queued_attachments:
             for i, path in enumerate(queued_attachments, 1):
-                console.print(f"[#94a3b8]{i}. {path}[/]")
+                console.print(f"[#94a3b8]{i}. {rich_escape(str(path))}[/]")
         else:
             console.print("[#94a3b8]待发送附件为空。用 /attach <路径> [问题]，或把文件拖进终端。[/]")
         return
@@ -1898,7 +1899,7 @@ def _handle_attach_command(
         if len(tokens) > 1 and not arg.startswith(('"', "'")):
             console.print(f"[bold #ef4444]找不到文件:[/] {tokens[0]} [#94a3b8]（若路径含空格请加引号）[/]")
         else:
-            console.print(f"[bold #ef4444]找不到文件:[/] {tokens[0] if tokens else arg}")
+            console.print(f"[bold #ef4444]找不到文件:[/] {rich_escape(str(tokens[0] if tokens else arg))}")
         return
 
     for path in found:
@@ -2140,7 +2141,7 @@ def stream_rich(
                     if resp.status_code != 200:
                         clear_spinner()
                         err_body = resp.read().decode("utf-8", errors="replace")
-                        console.print(f"[bold #ef4444]HTTP {resp.status_code}:[/] {err_body}")
+                        console.print(f"[bold #ef4444]HTTP {resp.status_code}:[/] {rich_escape(str(err_body))}")
                         return 1
 
                     buf = ""
@@ -2244,7 +2245,7 @@ def stream_rich(
     except Exception as exc:
         clear_spinner()
         renderer.flush()
-        console.print(f"\n[bold #ef4444]Bridge connection error:[/] {exc}")
+        console.print(f"\n[bold #ef4444]Bridge connection error:[/] {rich_escape(str(exc))}")
         return 1
     finally:
         _unpin_status_bar()
@@ -2514,7 +2515,7 @@ def attach_job_live(
 
         if final_status == "error":
             renderer.flush()
-            console.print(f"\n[bold #ef4444]{final_error or 'Task failed'}[/]")
+            console.print(f"\n[bold #ef4444]{rich_escape(str(final_error or 'Task failed'))}[/]")
             with job.cond:
                 job.attached = False
                 job.unseen_done = False
@@ -2712,7 +2713,7 @@ def _handle_multitask_command(
                 return True
             _sync_client_session_header(client, new_sess.session_key)
             note = f"（原会话 #{prev_idx} 保留，输入 /task {prev_idx} 可随时切回）"
-            console.print(f"[#38bdf8]已新开并发会话 #{new_sess.index}[/] [#94a3b8]{note}[/]")
+            console.print(f"[#38bdf8]已新开并发会话 #{new_sess.index}[/] [#94a3b8]{rich_escape(str(note))}[/]")
             if rest:
                 outgoing = _consume_queued_attachments(rest, queued_attachments, console)
                 send_turn(outgoing)
@@ -2730,7 +2731,7 @@ def _handle_multitask_command(
             skey = target.session_key if target else ""
             ok, err = task_manager.remove_session(idx)
             if not ok:
-                console.print(f"[bold #ef4444]{err}[/]")
+                console.print(f"[bold #ef4444]{rich_escape(str(err))}[/]")
                 return True
             if err == "reset":
                 _sync_client_session_header(client, task_manager.active_session.session_key)
@@ -2954,7 +2955,7 @@ def _render_restored_transcript(
     if is_sync:
         console.print(
             Rule(
-                f"[bold #38bdf8]已 1:1 同步网页端会话[/] [#94a3b8]#{sess.index} · {sess.title}{meta_suffix}[/]",
+                f"[bold #38bdf8]已 1:1 同步网页端会话[/] [#94a3b8]#{sess.index} · {rich_escape(str(sess.title))}{rich_escape(meta_suffix)}[/]",
                 style="#334155",
                 align="left",
             )
@@ -2964,19 +2965,19 @@ def _render_restored_transcript(
         sync_tag = " · 已同步网页" if web_synced else ""
         console.print(
             Rule(
-                f"[bold #38bdf8]已恢复上次退出时的会话窗口[/] [#94a3b8]#{sess.index} · {sess.title}{sess_note}{meta_suffix}{sync_tag}[/]",
+                f"[bold #38bdf8]已恢复上次退出时的会话窗口[/] [#94a3b8]#{sess.index} · {rich_escape(str(sess.title))}{rich_escape(sess_note)}{rich_escape(meta_suffix)}{rich_escape(sync_tag)}[/]",
                 style="#334155",
                 align="left",
             )
         )
         if other_sessions:
             others_txt = " · ".join(f"#{s.index} {s.title}" for s in other_sessions)
-            console.print(f"  [#64748b]其他会话:[/] [#94a3b8]{others_txt}[/] [#64748b](/tasks 查看 · /task <编号> 切换)[/]")
+            console.print(f"  [#64748b]其他会话:[/] [#94a3b8]{rich_escape(others_txt)}[/] [#64748b](/tasks 查看 · /task <编号> 切换)[/]")
     else:
         src_lbl = "网页实时同步" if web_synced else "恢复上次记录"
         console.print(
             Rule(
-                f"[bold #38bdf8]已切换到会话 #{sess.index}[/] [#94a3b8]{sess.title} · {src_lbl}{meta_suffix}[/]",
+                f"[bold #38bdf8]已切换到会话 #{sess.index}[/] [#94a3b8]{rich_escape(str(sess.title))} · {rich_escape(src_lbl)}{rich_escape(meta_suffix)}[/]",
                 style="#334155",
                 align="left",
             )
@@ -2990,7 +2991,7 @@ def _render_restored_transcript(
             elif phase in {"thinking", "generating", "tool_call", "waiting_approval", "waiting_response", "loading"}:
                 console.print(f"[bold #eab308]● 网页端正在进行中（{phase_lbl}）...[/]")
             elif dom_meta.get("page_error"):
-                console.print(f"[bold #ef4444]网页端错误:[/] {dom_meta['page_error']}")
+                console.print(f"[bold #ef4444]网页端错误:[/] {rich_escape(str(dom_meta['page_error']))}")
         console.print()
         return
 
@@ -3014,18 +3015,18 @@ def _render_restored_transcript(
                     f"[bold #60a5fa]✦[/] [italic #94a3b8]Thought for {elapsed_s}s · {len(steps)} steps[/] [#64748b](Ctrl+T 查看)[/]"
                 )
             elif thought_hdr:
-                console.print(f"[bold #60a5fa]✦[/] [italic #94a3b8]{thought_hdr} · {len(steps)} steps[/]")
+                console.print(f"[bold #60a5fa]✦[/] [italic #94a3b8]{rich_escape(thought_hdr)} · {len(steps)} steps[/]")
             else:
                 console.print(f"[bold #60a5fa]✦[/] [italic #94a3b8]Thought · {len(steps)} steps[/]")
         elif thought_hdr:
-            console.print(f"[bold #60a5fa]✦[/] [italic #94a3b8]{thought_hdr}[/]")
+            console.print(f"[bold #60a5fa]✦[/] [italic #94a3b8]{rich_escape(thought_hdr)}[/]")
         tool_cards = entry.get("tool_cards") or []
         for tc in tool_cards:
-            console.print(f"[#64748b]  ⚙[/] [#94a3b8]{tc}[/]")
+            console.print(f"[#64748b]  ⚙[/] [#94a3b8]{rich_escape(str(tc))}[/]")
         status = str(entry.get("status") or "done")
         if status == "error":
             err_txt = str(entry.get("error") or "Task failed")
-            console.print(f"[bold #f87171]{err_txt}[/]")
+            console.print(f"[bold #f87171]{rich_escape(err_txt)}[/]")
         else:
             ans_md = str(entry.get("answer") or "")
             if ans_md.strip():
@@ -3045,7 +3046,7 @@ def _render_restored_transcript(
         if gen_files:
             names = "、".join(str(f.get("filename") or "file") for f in gen_files if isinstance(f, dict))
             if names:
-                console.print(f"[#38bdf8]📎 生成文件: {names}[/] [#94a3b8]（输入 /download 下载）[/]")
+                console.print(f"[#38bdf8]📎 生成文件: {rich_escape(names)}[/] [#94a3b8]（输入 /download 下载）[/]")
         has_imgs = int(entry.get("has_images") or 0)
         if has_imgs > 0:
             console.print(f"[#38bdf8]🖼 包含 {has_imgs} 张图片[/]")
@@ -3055,9 +3056,9 @@ def _render_restored_transcript(
         conf_cards = dom_meta.get("confirmation_cards") or []
         if phase == "waiting_approval":
             for card in conf_cards:
-                console.print(f"[bold #f97316]⚠ 网页端等待确认:[/] {card}")
+                console.print(f"[bold #f97316]⚠ 网页端等待确认:[/] {rich_escape(str(card))}")
         if dom_meta.get("page_error"):
-            console.print(f"[bold #f87171]网页端错误:[/] {dom_meta['page_error']}")
+            console.print(f"[bold #f87171]网页端错误:[/] {rich_escape(str(dom_meta['page_error']))}")
         if web_report.get("is_generating"):
             console.print(
                 f"[bold #fbbf24]● 网页端仍在生成中（{phase_lbl or phase}），输入 /sync 或 /progress 刷新最新状态[/]"
@@ -3187,7 +3188,7 @@ def launch_companion_ui(console: Console, base_url: Optional[str] = None) -> Non
                 )
             console.print(f"[#22c55e]已唤起伴生小窗 ({resolved_url})[/]")
         except Exception as exc:
-            console.print(f"[bold #ef4444]唤起伴生小窗失败:[/] {exc}")
+            console.print(f"[bold #ef4444]唤起伴生小窗失败:[/] {rich_escape(str(exc))}")
         return
 
     from bridge import wsl_proc
@@ -3222,7 +3223,7 @@ def launch_companion_ui(console: Console, base_url: Optional[str] = None) -> Non
                 subprocess.Popen([cmd_exe, "/c", "start", "", resolved_url], **popen_kw)
             console.print(f"[#22c55e]已唤起伴生小窗 ({resolved_url})[/]")
         except Exception as exc:
-            console.print(f"[bold #ef4444]唤起伴生小窗失败:[/] {exc}\n[#94a3b8]手动打开 {resolved_url}[/]")
+            console.print(f"[bold #ef4444]唤起伴生小窗失败:[/] {rich_escape(str(exc))}\n[#94a3b8]手动打开 {rich_escape(str(resolved_url))}[/]")
         return
 
     if os.name != "nt":
@@ -3235,7 +3236,7 @@ def launch_companion_ui(console: Console, base_url: Optional[str] = None) -> Non
             )
             console.print(f"[#22c55e]已唤起伴生小窗 ({resolved_url})[/]")
         except Exception as exc:
-            console.print(f"[bold #ef4444]唤起伴生小窗失败:[/] {exc}\n[#94a3b8]手动打开 {resolved_url}[/]")
+            console.print(f"[bold #ef4444]唤起伴生小窗失败:[/] {rich_escape(str(exc))}\n[#94a3b8]手动打开 {rich_escape(str(resolved_url))}[/]")
         return
 
     script = PROJECT_ROOT / "scripts" / "Open-Companion.ps1"
@@ -3257,7 +3258,7 @@ def launch_companion_ui(console: Console, base_url: Optional[str] = None) -> Non
         )
         console.print(f"[#22c55e]已唤起伴生小窗 ({resolved_url})[/]")
     except Exception as exc:
-        console.print(f"[bold #ef4444]唤起伴生小窗失败:[/] {exc}")
+        console.print(f"[bold #ef4444]唤起伴生小窗失败:[/] {rich_escape(str(exc))}")
 
 
 def toggle_browser_window(console: Console, client: httpx.Client, base_url: str, action: str = "toggle") -> None:
@@ -3272,11 +3273,11 @@ def toggle_browser_window(console: Console, client: httpx.Client, base_url: str,
         else:
             err = str(data.get("error") or "").strip()
             if err:
-                console.print(f"[#eab308]{err}[/]")
+                console.print(f"[#eab308]{rich_escape(str(err))}[/]")
             else:
                 console.print("[#eab308]未找到可切换的专用 Gemini 浏览器窗口[/]")
     except Exception as exc:
-        console.print(f"[bold #ef4444]切换网页窗口失败:[/] {exc}")
+        console.print(f"[bold #ef4444]切换网页窗口失败:[/] {rich_escape(str(exc))}")
 
 
 def _is_shift_pressed_win32() -> bool:
@@ -3954,9 +3955,9 @@ def run_tui(
                         if r.status_code == 200 and data.get("ok"):
                             console.print(f"[#22c55e]已关闭后台槽位:[/] {sid}")
                         else:
-                            console.print(f"[bold #ef4444]关闭槽位失败:[/] {data.get('error') or r.text}")
+                            console.print(f"[bold #ef4444]关闭槽位失败:[/] {rich_escape(str(data.get('error') or r.text))}")
                     except Exception as exc:
-                        console.print(f"[bold #ef4444]关闭槽位失败:[/] {exc}")
+                        console.print(f"[bold #ef4444]关闭槽位失败:[/] {rich_escape(str(exc))}")
                 else:
                     try:
                         r = client.get(f"{base_url}/api/slots", timeout=8.0)
@@ -3985,7 +3986,7 @@ def run_tui(
                             )
                         console.print(tbl)
                     except Exception as exc:
-                        console.print(f"[bold #ef4444]获取槽位状态失败:[/] {exc}")
+                        console.print(f"[bold #ef4444]获取槽位状态失败:[/] {rich_escape(str(exc))}")
                 continue
             if low in {"/help", "help", "?"}:
                 print_help(console)
@@ -4038,9 +4039,9 @@ def run_tui(
                     if ok:
                         console.print(Markdown(msg))
                     else:
-                        console.print(f"[bold #ef4444]下载失败:[/] {msg}")
+                        console.print(f"[bold #ef4444]下载失败:[/] {rich_escape(str(msg))}")
                 except Exception as exc:
-                    console.print(f"[bold #ef4444]下载失败:[/] {exc}")
+                    console.print(f"[bold #ef4444]下载失败:[/] {rich_escape(str(exc))}")
                 state_cache["ts"] = 0.0
                 continue
 
@@ -4054,9 +4055,9 @@ def run_tui(
                     if md:
                         console.print(Panel(Markdown(md), title="[bold #60a5fa]Gemini Web 实时进度[/]", border_style=border, padding=(0, 1)))
                     else:
-                        console.print(f"[bold #ef4444]获取进度失败:[/] {data.get('error') or 'Unknown error'}")
+                        console.print(f"[bold #ef4444]获取进度失败:[/] {rich_escape(str(data.get('error') or 'Unknown error'))}")
                 except Exception as exc:
-                    console.print(f"[bold #ef4444]获取进度失败:[/] {exc}")
+                    console.print(f"[bold #ef4444]获取进度失败:[/] {rich_escape(str(exc))}")
                 state_cache["ts"] = 0.0
                 continue
 

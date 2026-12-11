@@ -8,7 +8,6 @@ Decouples large binary payloads (up to 50MB) from the JSON WebSocket control pla
 from __future__ import annotations
 
 from pathlib import Path
-from urllib.parse import quote
 from typing import Any, Callable, Iterator
 from urllib.parse import quote, unquote
 
